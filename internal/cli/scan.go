@@ -9,6 +9,7 @@ import (
 	"github.com/allanclempe/skein/internal/scanner"
 	// Built-in scan sources register themselves.
 	_ "github.com/allanclempe/skein/internal/scanner/claude"
+	_ "github.com/allanclempe/skein/internal/scanner/codex"
 )
 
 // scanSources is the registry `skein scan` runs; tests replace it.

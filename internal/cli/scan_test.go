@@ -130,3 +130,53 @@ func TestScanClaudeTranscripts(t *testing.T) {
 		t.Errorf("rescan = %+v", res)
 	}
 }
+
+func TestScanCodexRollouts(t *testing.T) {
+	home := initHome(t)
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS("../scanner/codex/testdata")); err != nil {
+		t.Fatal(err)
+	}
+	sessions, archived := filepath.Join(dir, "sessions"), filepath.Join(dir, "archived_sessions")
+	scan := func() scanner.SourceResult {
+		t.Helper()
+		res := decodeJSON[scanner.Result](t, mustRun(t, home, "scan", "--source", "codex",
+			"--path", sessions, "--path", archived, "--json"))
+		if len(res.Sources) != 1 {
+			t.Fatalf("scan = %+v", res)
+		}
+		return res.Sources[0]
+	}
+	// dual, legacy, parent (with its child and grandchild) and arch; ghost
+	// has no conversation. Usage per model: 2 + 1 + 2 + 1.
+	if s := scan(); s.FilesParsed != 7 || s.Sessions != 4 || s.ThreadsSeen != 4 || s.UsageReported != 6 {
+		t.Fatalf("scan = %+v", s)
+	}
+
+	// Archiving a rollout moves it: its thread's path changes, its usage
+	// does not, and a rescan records nothing.
+	name := "rollout-2026-11-20T10-00-00-dual.jsonl"
+	if err := os.Rename(filepath.Join(sessions, "2026", "11", "20", name), filepath.Join(archived, name)); err != nil {
+		t.Fatal(err)
+	}
+	if s := scan(); s.FilesParsed != 1 || s.Sessions != 1 || s.ThreadsSeen != 1 || s.UsageReported != 0 {
+		t.Errorf("after archiving = %+v", s)
+	}
+	if s := scan(); s.FilesParsed != 0 || s.ThreadsSeen != 0 || s.UsageReported != 0 {
+		t.Errorf("rescan = %+v", s)
+	}
+
+	// A partial copy of an archived rollout left in sessions/ counts once.
+	arch, err := os.ReadFile(filepath.Join(archived, "rollout-2026-11-19T08-00-00-arch.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(arch), "\n")
+	if err := os.WriteFile(filepath.Join(sessions, "rollout-2026-11-19T08-00-00-arch.jsonl"),
+		[]byte(strings.Join(lines[:3], "")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s := scan(); s.FilesParsed != 2 || s.Sessions != 1 || s.ThreadsSeen != 0 || s.UsageReported != 0 {
+		t.Errorf("with a copy = %+v", s)
+	}
+}
