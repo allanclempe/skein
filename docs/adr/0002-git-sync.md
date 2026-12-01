@@ -17,21 +17,23 @@ skein must work fully offline and sync between a user's machines (and optionally
 6. **The default remote is a dedicated private data repo** (for example `me/skein-data`), because tasks span repositories and include threads with no repository. Publishing summaries into a code repository is a later opt-in.
 7. **Raw transcripts are not synced by default**; events carry pointers (harness, session id, path, device) and summaries.
 
-Sync loop:
+Sync loop, as `skein sync` runs it ([ADR 0025](0025-sync-command.md)):
 
 ```bash
-git push origin refs/skein/dev/<me>
-git fetch origin '+refs/skein/dev/*:refs/skein/remote/*'
-skein reindex
+git push <remote_url> refs/skein/dev/<me>:refs/skein/dev/<me>         # fast-forward only
+git fetch <remote_url> '+refs/skein/dev/*:refs/skein/remote/*'        # forced: compacted refs are taken as they are
+# then an incremental reindex, which advances the HLC watermark past the fetched events
 ```
+
+With `ref_mode = "branch"` the remote side is the branch `refs/heads/skein/dev/<me>`, fetched with `+refs/heads/skein/dev/*:refs/skein/remote/*`.
 
 How the local store, clock and index are built is in [ADR 0004](0004-cli-and-local-storage.md).
 
 ## Consequences
 
 - Any git remote works, using the user's existing credentials: GitHub, GitLab, Gitea, a NAS over SSH, a bare repo in a synced folder.
-- Custom refs need explicit refspecs and are invisible in hosting UIs. Hosts that restrict ref namespaces need a fallback to branches `skein/dev/<device>`; that is only a different remote refspec, mapped into the same `refs/skein/remote/*` locally.
+- Custom refs need explicit refspecs and are invisible in hosting UIs. Hosts that restrict ref namespaces use branches `skein/dev/<device>` instead (`ref_mode = "branch"`); that is only a different remote refspec, mapped into the same `refs/skein/remote/*` locally.
 - Growth is managed by batching events per sync and compacting a device's own ref (snapshot plus fresh orphan commit), which is safe because only that device writes it. Readers detect the rewrite (the old tip is no longer an ancestor) and re-read that ref in full.
-- Custom refs on a **public** repository are public. Encryption of event files (age) stays an option.
+- Custom refs on a **public** repository are public; `skein sync remote set` refuses a remote it finds public unless `--allow-public` (ADR 0025). Encryption of event files (age) stays an option.
 - Not real time; ticket and PR status are refreshed by whichever client is online, and shared as events.
 - A future server is another sync target for the same events.

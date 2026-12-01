@@ -45,6 +45,7 @@ type Config struct {
 	Resolve   Resolve `toml:"resolve,omitempty"`
 	Summary   Summary `toml:"summary,omitempty"`
 	Inbox     Inbox   `toml:"inbox,omitempty"`
+	Sync      Sync    `toml:"sync,omitempty"`
 	// Prices overrides the price table per model ([prices."<model>"]).
 	Prices map[string]ModelPrice `toml:"prices,omitempty"`
 	// PricesErr is why Load left out the [prices] overrides, which it does
@@ -200,6 +201,74 @@ func (i Inbox) MinTurns() int {
 	return *i.PromptMinTurns
 }
 
+// Sync configures syncing the event log through a git remote (ADR 0002,
+// ADR 0025).
+type Sync struct {
+	// RemoteURL is the git remote the device's ref is pushed to and other
+	// devices' refs are fetched from; "" means sync is off.
+	RemoteURL string `toml:"remote_url,omitempty"`
+	// RefMode is RefModeCustom (the default when "") or RefModeBranch.
+	RefMode string `toml:"ref_mode,omitempty"`
+	// AutoSync lets sessions start a sync in the background when they end;
+	// nil means the default, true.
+	AutoSync *bool `toml:"auto_sync,omitempty"`
+	// MinIntervalSecs is the least time between two automatic syncs; 0
+	// means DefaultSyncMinIntervalSecs.
+	MinIntervalSecs int `toml:"min_interval_secs,omitempty"`
+}
+
+// Sync ref modes: where a device's ref lives on the remote.
+const (
+	// RefModeCustom pushes to refs/skein/dev/<device> on the remote.
+	RefModeCustom = "custom"
+	// RefModeBranch pushes to the branch skein/dev/<device>, for hosts
+	// that refuse refs outside refs/heads and refs/tags.
+	RefModeBranch = "branch"
+)
+
+// DefaultSyncMinIntervalSecs is the default min_interval_secs.
+const DefaultSyncMinIntervalSecs = 30
+
+// Mode returns ref_mode, or its default.
+func (s Sync) Mode() string {
+	if s.RefMode == "" {
+		return RefModeCustom
+	}
+	return s.RefMode
+}
+
+// AutoSyncEnabled reports whether auto_sync is on (the default).
+func (s Sync) AutoSyncEnabled() bool { return s.AutoSync == nil || *s.AutoSync }
+
+// MinInterval returns min_interval_secs, or its default.
+func (s Sync) MinInterval() int {
+	if s.MinIntervalSecs <= 0 {
+		return DefaultSyncMinIntervalSecs
+	}
+	return s.MinIntervalSecs
+}
+
+// ValidateRefMode reports whether mode is a ref mode.
+func ValidateRefMode(mode string) error {
+	switch mode {
+	case RefModeCustom, RefModeBranch:
+		return nil
+	}
+	return fmt.Errorf("invalid sync ref_mode %q: use %q or %q", mode, RefModeCustom, RefModeBranch)
+}
+
+// ValidateRemoteURL reports whether u can be a sync remote: not empty, no
+// whitespace or control characters, and not an option git would parse.
+func ValidateRemoteURL(u string) error {
+	if strings.TrimSpace(u) == "" {
+		return errors.New("empty sync remote_url")
+	}
+	if strings.HasPrefix(u, "-") || strings.ContainsFunc(u, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+		return fmt.Errorf("invalid sync remote_url %q", u)
+	}
+	return nil
+}
+
 // TicketPrefixes returns the configured prefixes in upper case, each with
 // its tracker.
 func (t Tickets) TicketPrefixes() map[string]string {
@@ -265,6 +334,19 @@ func (cfg *Config) validateSettings() error {
 	}
 	if v := cfg.Inbox.PromptMinTurns; v != nil && *v < 1 {
 		return fmt.Errorf("invalid inbox prompt_min_turns %d: use 1 or more", *v)
+	}
+	if cfg.Sync.RemoteURL != "" {
+		if err := ValidateRemoteURL(cfg.Sync.RemoteURL); err != nil {
+			return err
+		}
+	}
+	if cfg.Sync.RefMode != "" {
+		if err := ValidateRefMode(cfg.Sync.RefMode); err != nil {
+			return err
+		}
+	}
+	if cfg.Sync.MinIntervalSecs < 0 {
+		return fmt.Errorf("invalid sync min_interval_secs %d: use 1 or more", cfg.Sync.MinIntervalSecs)
 	}
 	if cfg.PricesURL != "" {
 		if err := ValidatePricesURL(cfg.PricesURL); err != nil {

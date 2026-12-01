@@ -231,6 +231,10 @@ func TestValidateSettings(t *testing.T) {
 		"negative prompt cost": {Inbox: Inbox{PromptMinCostUSD: ptr(-0.1)}},
 		"NaN prompt cost":      {Inbox: Inbox{PromptMinCostUSD: ptr(math.NaN())}},
 		"zero prompt turns":    {Inbox: Inbox{PromptMinTurns: intPtr(0)}},
+		"unknown ref mode":     {Sync: Sync{RemoteURL: "/srv/data.git", RefMode: "tags"}},
+		"remote option":        {Sync: Sync{RemoteURL: "--upload-pack=evil"}},
+		"remote with space":    {Sync: Sync{RemoteURL: "git@github.com:me/a b.git"}},
+		"negative interval":    {Sync: Sync{MinIntervalSecs: -1}},
 	} {
 		cfg.Device.ID = "laptop-7f3a"
 		if err := cfg.Validate(); err == nil {
@@ -271,6 +275,31 @@ func TestInboxSettings(t *testing.T) {
 	}
 	if _, err := Load(home); err == nil || !strings.Contains(err.Error(), "prompt_min_turns") {
 		t.Errorf("Load accepted prompt_min_turns = 0: %v", err)
+	}
+}
+
+func TestSyncSettings(t *testing.T) {
+	var s Sync
+	if s.Mode() != RefModeCustom || !s.AutoSyncEnabled() || s.MinInterval() != 30 {
+		t.Errorf("defaults = %q %v %d", s.Mode(), s.AutoSyncEnabled(), s.MinInterval())
+	}
+	home := t.TempDir()
+	if err := Save(home, &Config{Device: Device{ID: "laptop-7f3a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(Path(home)); strings.Contains(string(raw), "sync") {
+		t.Errorf("default sync settings were written:\n%s", raw)
+	}
+	data := "[device]\nid = \"laptop-7f3a\"\n\n[sync]\nremote_url = \"git@github.com:me/skein-data.git\"\nref_mode = \"branch\"\nauto_sync = false\nmin_interval_secs = 120\n"
+	if err := os.WriteFile(Path(home), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Sync.RemoteURL != "git@github.com:me/skein-data.git" || cfg.Sync.Mode() != RefModeBranch || cfg.Sync.AutoSyncEnabled() || cfg.Sync.MinInterval() != 120 {
+		t.Errorf("sync = %+v", cfg.Sync)
 	}
 }
 

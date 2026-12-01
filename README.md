@@ -143,6 +143,24 @@ Commits link to tasks by a `Skein-Task: <task id>` trailer (the full id, or a un
 
 `skein hooks install git` (or `--harness git`) opts the repository you are in into git hooks; bare `skein hooks install` never sets them up. Its `commit-msg` hook adds `Skein-Task: <task id>` to each commit whose task is known: `SKEIN_TASK`, else the task of the agent session committing (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, or `SKEIN_SESSION` with `SKEIN_HARNESS`), its branch or its linked worktree, looked up without recording anything, so a commit never creates a task. Its `post-commit` hook links the commit. Merges, rebases, cherry-picks, reverts, messages that already carry the trailer and empty messages are left alone; `git config skein.trailers false` turns it off for the repository and `SKEIN_NO_TRAILER=1` for one commit. The hooks are POSIX `sh` scripts in the repository's git hooks directory that never fail a commit; a hook already there is kept as `<name>.skein-chained` and run first with its exit code kept, and `skein hooks uninstall git` puts it back. Hooks under `core.hooksPath` (such as `.husky`) are not touched: install prints the line to add to them ([ADR 0022](docs/adr/0022-git-hooks.md)).
 
+Sync between your machines through a private git repository you create for it (for example `me/skein-data`), with the credentials git already uses ([ADR 0002](docs/adr/0002-git-sync.md), [ADR 0025](docs/adr/0025-sync-command.md)):
+
+```bash
+skein sync remote set git@github.com:me/skein-data.git   # --ref-mode branch for hosts that accept only branches
+skein sync                                               # push this device's events, fetch the others', update the index
+skein sync remote show                                   # and skein sync remote remove
+```
+
+`skein sync` pushes `refs/skein/dev/<device>` (fast-forward only) and fetches every device's ref into `refs/skein/remote/*`; `--push-only`, `--fetch-only` and `--quiet` narrow it. git never prompts and each call times out after 30 seconds. `remote set` refuses a repository that answers an anonymous clone (public) unless `--allow-public`, says when it could not tell, and warns when the remote holds branches that are not skein's. When a host refuses the custom refs, the error says to switch to `--ref-mode branch`, which pushes branches `skein/dev/<device>` instead.
+
+```toml
+[sync]
+remote_url = "git@github.com:me/skein-data.git"
+ref_mode = "custom"      # or "branch"
+auto_sync = true         # reserved for background sync after sessions end
+min_interval_secs = 30
+```
+
 `skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
 
 ## The model in one picture
@@ -182,6 +200,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0022: Opt-in git hooks that add Skein-Task trailers](docs/adr/0022-git-hooks.md)
 - [ADR 0023: Triaging unattached threads in batches](docs/adr/0023-inbox-triage.md)
 - [ADR 0024: A one-time nudge to attach a substantial unattached session](docs/adr/0024-attach-nudge.md)
+- [ADR 0025: Syncing through one git remote](docs/adr/0025-sync-command.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 

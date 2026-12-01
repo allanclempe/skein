@@ -36,6 +36,10 @@ func InitRepo(ctx context.Context, home string) (string, error) {
 	return path, nil
 }
 
+// GitEnv returns the environment without the variables that point git at
+// another repository, for git commands other packages run on the store.
+func GitEnv() []string { return gitEnv() }
+
 // gitEnv returns the environment without the variables that point git at
 // another repository, which are set when skein runs inside a git hook.
 func gitEnv() []string {
