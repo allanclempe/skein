@@ -91,6 +91,11 @@ func cleanTitle(title string) (string, error) {
 
 // Create creates a task titled title.
 func (s *Service) Create(ctx context.Context, title string) (Task, error) {
+	return s.CreateLinked(ctx, title, Refs{})
+}
+
+// CreateLinked creates a task titled title linked to refs, in one batch.
+func (s *Service) CreateLinked(ctx context.Context, title string, refs Refs) (Task, error) {
 	title, err := cleanTitle(title)
 	if err != nil {
 		return Task{}, err
@@ -100,7 +105,11 @@ func (s *Service) Create(ctx context.Context, title string) (Task, error) {
 	if err != nil {
 		return Task{}, err
 	}
-	if err := s.append(ctx, e); err != nil {
+	links, _, err := linkEvents(id, refs, Refs{})
+	if err != nil {
+		return Task{}, err
+	}
+	if err := s.append(ctx, append([]event.Event{e}, links...)...); err != nil {
 		return Task{}, err
 	}
 	return s.get(ctx, id)
@@ -338,7 +347,8 @@ func (s *Service) List(ctx context.Context, opts ListOptions) ([]Task, error) {
 }
 
 // Tickets returns the keys of the tickets linked to task, as
-// "provider:key", oldest link first, each once.
+// "provider:key" (the key alone when the provider is unspecified), oldest
+// link first, each once.
 func (s *Service) Tickets(ctx context.Context, task string) ([]string, error) {
 	links, err := s.index.TicketLinks(ctx, task)
 	if err != nil {
@@ -346,10 +356,246 @@ func (s *Service) Tickets(ctx context.Context, task string) ([]string, error) {
 	}
 	var out []string
 	for _, l := range links {
-		k := l.Provider + ":" + l.Key
+		k := TicketName(l.Provider, l.Key)
 		if !slices.Contains(out, k) {
 			out = append(out, k)
 		}
 	}
 	return out, nil
+}
+
+// LinkResult is what Link or Unlink did to a task.
+type LinkResult struct {
+	Task
+	// Changed are the refs linked, or unlinked.
+	Changed Refs `json:"changed"`
+	// Unchanged are the refs left as they were: already linked, for Link;
+	// not linked, for Unlink.
+	Unchanged Refs `json:"unchanged"`
+}
+
+// Link links the task ref names to refs, in one batch. A ref the task is
+// already linked to is left as it is (relinking writes nothing), whatever
+// URL it was given.
+func (s *Service) Link(ctx context.Context, ref string, refs Refs) (LinkResult, error) {
+	t, err := s.Resolve(ctx, ref)
+	if err != nil {
+		return LinkResult{}, err
+	}
+	active, err := s.activeLinks(ctx, t.ID)
+	if err != nil {
+		return LinkResult{}, err
+	}
+	have := Refs{}
+	for _, l := range active.tickets {
+		have.Tickets = append(have.Tickets, TicketRef{Provider: l.Provider, Key: l.Key})
+	}
+	for _, l := range active.prs {
+		have.PullRequests = append(have.PullRequests, PRRef{Provider: l.Provider, Repo: l.Repo, Number: l.Number})
+	}
+	for _, l := range active.commits {
+		have.Commits = append(have.Commits, CommitRef{Repo: l.Repo, SHA: l.SHA})
+	}
+	events, res, err := linkEvents(t.ID, refs, have)
+	if err != nil {
+		return LinkResult{}, err
+	}
+	return s.finish(ctx, t, events, res)
+}
+
+// linkEvents returns the *.linked events that link task to every ref in
+// refs not in have, each once, and what is linked and left.
+func linkEvents(task string, refs, have Refs) ([]event.Event, LinkResult, error) {
+	var (
+		events []event.Event
+		res    LinkResult
+	)
+	res.Changed.init()
+	res.Unchanged.init()
+	add := func(p event.Payload) error {
+		e, err := newEvent(task, p)
+		if err == nil {
+			events = append(events, e)
+		}
+		return err
+	}
+	for _, r := range refs.Tickets {
+		if slices.ContainsFunc(have.Tickets, r.same) || slices.ContainsFunc(res.Changed.Tickets, r.same) {
+			res.Unchanged.Tickets = append(res.Unchanged.Tickets, r)
+			continue
+		}
+		if err := add(event.TicketLinkedData{Provider: r.Provider, Key: r.Key, URL: r.URL}); err != nil {
+			return nil, LinkResult{}, err
+		}
+		res.Changed.Tickets = append(res.Changed.Tickets, r)
+	}
+	for _, r := range refs.PullRequests {
+		if slices.ContainsFunc(have.PullRequests, r.same) || slices.ContainsFunc(res.Changed.PullRequests, r.same) {
+			res.Unchanged.PullRequests = append(res.Unchanged.PullRequests, r)
+			continue
+		}
+		if err := add(event.PRLinkedData{Provider: r.Provider, Repo: r.Repo, Number: r.Number, URL: r.URL}); err != nil {
+			return nil, LinkResult{}, err
+		}
+		res.Changed.PullRequests = append(res.Changed.PullRequests, r)
+	}
+	for _, r := range refs.Commits {
+		if slices.Contains(have.Commits, r) || slices.Contains(res.Changed.Commits, r) {
+			res.Unchanged.Commits = append(res.Unchanged.Commits, r)
+			continue
+		}
+		if err := add(event.CommitLinkedData{Repo: r.Repo, SHA: r.SHA}); err != nil {
+			return nil, LinkResult{}, err
+		}
+		res.Changed.Commits = append(res.Changed.Commits, r)
+	}
+	return events, res, nil
+}
+
+// same reports whether o is the same ticket: same provider and key, the key
+// in any case.
+func (r TicketRef) same(o TicketRef) bool {
+	return r.Provider == o.Provider && strings.EqualFold(r.Key, o.Key)
+}
+
+// matches reports whether the linked ticket l is the one r names: a ref
+// without a provider matches the key from any provider.
+func (r TicketRef) matches(l TicketRef) bool {
+	return (r.Provider == "" || r.Provider == l.Provider) && strings.EqualFold(r.Key, l.Key)
+}
+
+func (r PRRef) same(o PRRef) bool {
+	return r.Provider == o.Provider && r.Repo == o.Repo && r.Number == o.Number
+}
+
+// Unlink removes refs from the task ref names. Every active link to a ref
+// is cancelled, including duplicates that devices added concurrently, in
+// one batch; links of other tasks to the same ref are left. A ticket given
+// without a provider unlinks that key from any provider. A ref the task is
+// not linked to is reported in Unchanged and writes nothing.
+func (s *Service) Unlink(ctx context.Context, ref string, refs Refs) (LinkResult, error) {
+	t, err := s.Resolve(ctx, ref)
+	if err != nil {
+		return LinkResult{}, err
+	}
+	active, err := s.activeLinks(ctx, t.ID)
+	if err != nil {
+		return LinkResult{}, err
+	}
+	var (
+		res       LinkResult
+		events    []event.Event
+		cancelled = map[string]bool{}
+	)
+	res.Changed.init()
+	res.Unchanged.init()
+	cancel := func(link string, p event.Payload) (bool, error) {
+		if cancelled[link] {
+			return false, nil
+		}
+		cancelled[link] = true
+		e, err := newEvent(t.ID, p)
+		if err == nil {
+			events = append(events, e)
+		}
+		return true, err
+	}
+
+	for _, r := range refs.Tickets {
+		found := false
+		for _, l := range active.tickets {
+			lr := TicketRef{Provider: l.Provider, Key: l.Key}
+			if !r.matches(lr) {
+				continue
+			}
+			found = true
+			first, err := cancel(l.LinkID, event.TicketUnlinkedData{Link: l.LinkID})
+			if err != nil {
+				return LinkResult{}, err
+			}
+			if first && !slices.ContainsFunc(res.Changed.Tickets, lr.same) {
+				res.Changed.Tickets = append(res.Changed.Tickets, lr)
+			}
+		}
+		if !found {
+			res.Unchanged.Tickets = append(res.Unchanged.Tickets, r)
+		}
+	}
+	for _, r := range refs.PullRequests {
+		found := false
+		for _, l := range active.prs {
+			lr := PRRef{Provider: l.Provider, Repo: l.Repo, Number: l.Number}
+			if !r.same(lr) {
+				continue
+			}
+			found = true
+			first, err := cancel(l.LinkID, event.PRUnlinkedData{Link: l.LinkID})
+			if err != nil {
+				return LinkResult{}, err
+			}
+			if first && !slices.ContainsFunc(res.Changed.PullRequests, lr.same) {
+				res.Changed.PullRequests = append(res.Changed.PullRequests, lr)
+			}
+		}
+		if !found {
+			res.Unchanged.PullRequests = append(res.Unchanged.PullRequests, r)
+		}
+	}
+	for _, r := range refs.Commits {
+		found := false
+		for _, l := range active.commits {
+			lr := CommitRef{Repo: l.Repo, SHA: l.SHA}
+			if r != lr {
+				continue
+			}
+			found = true
+			first, err := cancel(l.LinkID, event.CommitUnlinkedData{Link: l.LinkID})
+			if err != nil {
+				return LinkResult{}, err
+			}
+			if first && !slices.Contains(res.Changed.Commits, lr) {
+				res.Changed.Commits = append(res.Changed.Commits, lr)
+			}
+		}
+		if !found {
+			res.Unchanged.Commits = append(res.Unchanged.Commits, r)
+		}
+	}
+	return s.finish(ctx, t, events, res)
+}
+
+// links are a task's active links.
+type links struct {
+	tickets []index.TicketLink
+	prs     []index.PRLink
+	commits []index.CommitLink
+}
+
+func (s *Service) activeLinks(ctx context.Context, task string) (links, error) {
+	var (
+		l   links
+		err error
+	)
+	if l.tickets, err = s.index.TicketLinks(ctx, task); err != nil {
+		return links{}, err
+	}
+	if l.prs, err = s.index.PRLinks(ctx, task); err != nil {
+		return links{}, err
+	}
+	if l.commits, err = s.index.CommitLinks(ctx, task); err != nil {
+		return links{}, err
+	}
+	return l, nil
+}
+
+// finish appends events, if any, as one batch and returns res for t.
+func (s *Service) finish(ctx context.Context, t Task, events []event.Event, res LinkResult) (LinkResult, error) {
+	res.Task = t
+	if len(events) == 0 {
+		return res, nil
+	}
+	if err := s.append(ctx, events...); err != nil {
+		return LinkResult{}, err
+	}
+	return res, nil
 }

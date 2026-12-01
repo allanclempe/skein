@@ -51,7 +51,7 @@ func decodeJSON[T any](t *testing.T, out string) T {
 
 func TestTaskCommandsNeedInit(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "skein")
-	for _, args := range [][]string{{"new", "x"}, {"list"}, {"ls"}, {"show", "abcd"}, {"rename", "abcd", "x"}, {"close", "abcd"}, {"reopen", "abcd"}} {
+	for _, args := range [][]string{{"new", "x"}, {"list"}, {"ls"}, {"show", "abcd"}, {"rename", "abcd", "x"}, {"close", "abcd"}, {"reopen", "abcd"}, {"link", "abcd", "--ticket", "A-1"}, {"unlink", "abcd", "--ticket", "A-1"}} {
 		if r := run(t, home, args...); r.code == 0 || !strings.Contains(r.stderr, "skein init") {
 			t.Errorf("%v before init = %d, stderr %q", args, r.code, r.stderr)
 		}

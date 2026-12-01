@@ -64,6 +64,7 @@ type TaskReopenedData struct{}
 
 // TicketLinkedData is the data of ticket.linked.
 type TicketLinkedData struct {
+	// Provider is "" when unspecified: a bare key with no prefix mapping.
 	Provider string `json:"provider"`
 	Key      string `json:"key"`
 	URL      string `json:"url,omitempty"`
@@ -211,8 +212,14 @@ func (p ThreadDismissedData) check() []error {
 func (p ThreadRestoredData) check() []error { return thread(p.Harness, p.Session) }
 func (p SegmentStartedData) check() []error { return thread(p.Harness, p.Session) }
 
+// A ticket.linked provider may be "": a bare key with no configured prefix
+// mapping, provider unspecified.
 func (p TicketLinkedData) check() []error {
-	return join(required("provider", p.Provider), required("key", p.Key))
+	errs := required("key", p.Key)
+	if p.Provider != strings.TrimSpace(p.Provider) {
+		errs = append(errs, fmt.Errorf("provider %q has surrounding space", p.Provider))
+	}
+	return errs
 }
 
 func (p TicketRefreshedData) check() []error {

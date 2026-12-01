@@ -204,6 +204,7 @@ func TestInvalidPayloadsAreRejectedOnWrite(t *testing.T) {
 	negative := -1.0
 	cases := map[string]Payload{
 		"ticket without key":       TicketLinkedData{Provider: "linear"},
+		"ticket blank provider":    TicketLinkedData{Provider: " ", Key: "BLA-1"},
 		"unlink without link":      TicketUnlinkedData{},
 		"pr unlink bad link":       PRUnlinkedData{Link: "nope"},
 		"commit unlink bad link":   CommitUnlinkedData{Link: "x"},
@@ -229,6 +230,13 @@ func TestInvalidPayloadsAreRejectedOnWrite(t *testing.T) {
 		if _, err := New(hlc.New("laptop"), p.EventType(), taskFor(p.EventType()), p); err == nil {
 			t.Errorf("%s: New succeeded, want error", name)
 		}
+	}
+}
+
+func TestTicketWithoutProviderIsValid(t *testing.T) {
+	p := TicketLinkedData{Key: "BLA-733"}
+	if _, err := New(hlc.New("laptop"), TicketLinked, testTask, p); err != nil {
+		t.Fatalf("ticket without provider: %v", err)
 	}
 }
 

@@ -52,7 +52,12 @@ skein list                          # open tasks, newest first (--all, --closed,
 skein show 1v6r4xna                 # tickets, PRs, commits, threads, tokens and cost
 skein rename 4xna CSV invoice export
 skein close 1v6r4xna                # and skein reopen 1v6r4xna
+skein link 4xna --ticket linear:BLA-733 --pr '#88' --commit HEAD
+skein unlink 4xna --pr '#88'
+skein new Timezone fix --ticket BLA-740  # create and link at once
 ```
+
+`--ticket` takes `provider:key`, a bare key or a Linear or Jira issue URL; `--pr` a pull request URL, `owner/repo#N` or `#N`; `--commit` a SHA, `HEAD`, a branch or `<repo>@<sha>`. `#N` and bare commits refer to the git repository you run in, or to `--repo`.
 
 A task is named by its full id or any unique suffix of 4 or more characters. Every command takes `--json`.
 
@@ -78,6 +83,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0005: Folding the event log into the index](docs/adr/0005-index-fold.md)
 - [ADR 0006: Full-text search in the index](docs/adr/0006-full-text-search.md)
 - [ADR 0007: Task commands and short ids](docs/adr/0007-task-commands-and-short-ids.md)
+- [ADR 0008: Linking tickets, pull requests and commits](docs/adr/0008-linking-refs.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 
 ## Development

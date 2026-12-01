@@ -37,7 +37,7 @@ v0.1 is the first contract that store, index, CLI, scanners, hooks and sync buil
 | `task.created` | `title` |
 | `task.renamed` | `title` |
 | `task.closed` / `task.reopened` | — |
-| `ticket.linked` | `provider`, `key`, `url?` |
+| `ticket.linked` | `provider` (may be `""`), `key`, `url?` |
 | `ticket.unlinked` | `link` (id of the `ticket.linked` event it cancels) |
 | `ticket.refreshed` | `provider`, `key`, `title?`, `status?` |
 | `pr.linked` | `provider`, `repo`, `number`, `url?` |
@@ -56,7 +56,9 @@ v0.1 is the first contract that store, index, CLI, scanners, hooks and sync buil
 
 - **`harness`:** canonical lowercase name. Registered: `claude` (Claude Code), `codex` (Codex CLI). A new harness is added here before anything writes it.
 - **`session`:** the harness's own session id. `(harness, session)` identifies a thread.
-- **`repo`:** `host/owner/repo` for a repository with a remote (for example `github.com/allanclempe/skein`; nested groups keep their full path), else `local:<root-sha-12>/<basename>`, where `<root-sha-12>` is the first 12 hex digits of the repository's root commit and `<basename>` the name of its top-level directory.
+- **`provider`:** lowercase name of a tracker (`linear`, `jira`) or forge (`github`, `gitlab`, `bitbucket`). In `ticket.linked` it is `""` (unspecified) for a bare key no configured prefix maps to a tracker; such a link is a different ticket from the same key with a provider.
+- **`key`:** the ticket's key in its tracker; Linear and Jira style keys (`BLA-733`) are written in upper case and match in any case.
+- **`repo`:** `host/owner/repo` for a repository with a remote, in lowercase, without user, port, scheme or `.git` (for example `github.com/allanclempe/skein`; nested groups keep their full path), from the `origin` remote, else the first remote by name that has one, else `local:<root-sha-12>/<basename>`, where `<root-sha-12>` is the first 12 hex digits of the repository's root commit and `<basename>` the name of its top-level directory.
 - **`started_at`:** RFC 3339 timestamp in UTC (`Z` suffix), when the harness session started.
 - **`cwd`**, **`path`**, **`worktree`:** absolute paths on the writing device: the session's working directory, its transcript file, and the root of the git worktree it runs in.
 - **`segment`:** id of the `segment.started` event the usage belongs to, or `""` while the thread has no segment (unattached usage).
@@ -81,7 +83,7 @@ Cost estimates are computed at read time from the current price table and are ne
 
 - **Order:** events are applied in `hlc` order; ties cannot happen because the device id is part of the clock. The result must not depend on the order in which events arrive.
 - **Scalar fields** (task title, closed; ticket and PR state from `*.refreshed`): last writer wins by `hlc`, field by field. A `ticket.refreshed` that omits `title` or `status` leaves that field as it was.
-- **Links** (tickets, PRs, commits): an add/remove set. A link is present when its `*.linked` event has no `*.unlinked` event pointing at it, so a concurrent add and remove never lose the add silently, and a removed link never comes back.
+- **Links** (tickets, PRs, commits): an add/remove set. A link is present when its `*.linked` event has no `*.unlinked` event pointing at it, so a concurrent add and remove never lose the add silently, and a removed link never comes back. The natural key of a link is `(task, provider, key)` for a ticket, `(task, provider, repo, number)` for a pull request and `(task, repo, sha)` for a commit; devices adding the same one concurrently leave several active `*.linked` events for it. A writer that removes a link writes one `*.unlinked` for every active `*.linked` event of its natural key, in one batch, and a writer does not add a link that is already active.
 - **Threads:** `thread.seen` facts are last writer wins per `(harness, session)`. Dismissal is last writer wins between `thread.dismissed` and `thread.restored`; a dismissed thread is hidden from triage, not deleted.
 - **Segments:** a thread's segment is the latest `segment.started` for its `(harness, session)` by `hlc`; it belongs to the task in its envelope.
 - **Usage:** latest cumulative report per `(harness, session, segment, model)`; totals per task are sums over its segments.

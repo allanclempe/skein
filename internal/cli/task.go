@@ -23,6 +23,8 @@ func newTaskCmds(opts *options) []*cobra.Command {
 		newRenameCmd(opts),
 		newCloseCmd(opts, true),
 		newCloseCmd(opts, false),
+		newLinkCmd(opts, true),
+		newLinkCmd(opts, false),
 	}
 }
 
@@ -51,17 +53,28 @@ func explain(err error) error {
 }
 
 func newNewCmd(opts *options) *cobra.Command {
-	var asJSON bool
+	var (
+		asJSON bool
+		rf     refFlags
+	)
 	cmd := &cobra.Command{
 		Use:     "new <title>...",
 		Aliases: []string{"create"},
 		Short:   "Create a task",
 		Long: `Create a task with the given title. The words of the title may be given as
-separate arguments. Prints the task's short id and title.`,
+separate arguments. Prints the task's short id and title.
+
+--ticket, --pr and --commit link the new task to them, as skein link does.
+
+` + refFlagsHelp,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			refs, err := rf.parse(cmd.Context())
+			if err != nil {
+				return err
+			}
 			return withTasks(cmd, opts, func(ctx context.Context, s *task.Service) error {
-				t, err := s.Create(ctx, strings.Join(args, " "))
+				t, err := s.CreateLinked(ctx, strings.Join(args, " "), refs)
 				if err != nil {
 					return err
 				}
@@ -73,6 +86,7 @@ separate arguments. Prints the task's short id and title.`,
 			})
 		},
 	}
+	rf.register(cmd)
 	jsonFlag(cmd, &asJSON)
 	return cmd
 }

@@ -87,7 +87,7 @@ func writeDetail(w io.Writer, d task.Detail) error {
 
 	section(w, "Tickets", len(d.Tickets), func(tw *tabwriter.Writer) {
 		for _, t := range d.Tickets {
-			fmt.Fprintf(tw, "  %s:%s\t%s\t%s\t%s\n", t.Provider, t.Key, orNone(t.Title), orNone(t.Status), t.URL)
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", task.TicketName(t.Provider, t.Key), orNone(t.Title), orNone(t.Status), t.URL)
 		}
 	})
 	section(w, "Pull requests", len(d.PullRequests), func(tw *tabwriter.Writer) {
