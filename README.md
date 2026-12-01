@@ -48,8 +48,8 @@ Work with tasks:
 
 ```bash
 skein new Export invoices as CSV   # prints the task's short id, e.g. 1v6r4xna
-skein list                          # open tasks, newest first, with cost and runtime (--all, --closed, --ticket BLA-733, -q "invoice timezone", --limit 10)
-skein show 1v6r4xna                 # tickets, PRs, commits, threads, tokens, runtime and cost per model and thread
+skein list                          # open tasks, newest first, with status, cost and runtime (--all, --closed, --state in-review, --ticket BLA-733, -q "invoice timezone", --limit 10)
+skein show 1v6r4xna                 # status, tickets, PRs and their status, commits, threads, tokens, runtime and cost per model and thread
 skein cost                          # tokens, runtime and cost per task (--by thread|model, --task 4xna, --since 7d)
 skein rename 4xna CSV invoice export
 skein close 1v6r4xna                # and skein reopen 1v6r4xna
@@ -57,6 +57,8 @@ skein link 4xna --ticket linear:BLA-733 --pr '#88' --commit HEAD
 skein unlink 4xna --pr '#88'
 skein new Timezone fix --ticket BLA-740  # create and link at once
 ```
+
+Each task has a status derived from its lifecycle events and its pull requests' last refreshed status (`pr.refreshed`): `done` when closed, or when a linked pull request is merged, none is open or a draft, and no session has started work on it since; `in review` while a linked pull request is open and not a draft; `active` otherwise. It is computed from the local index on every read, never written as an event, and never closes a task: a merged task stays open, and hooks and `skein resolve` still treat it as open, until `skein close` ([ADR 0027](docs/adr/0027-derived-task-state.md)).
 
 Triage the threads no task claims in batches:
 

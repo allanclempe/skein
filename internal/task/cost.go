@@ -250,7 +250,7 @@ func (s *Service) Cost(ctx context.Context, opts CostOptions) (CostReport, error
 	rep.Total = total(rows)
 	rep.Models = byModel(rows)
 	for id, sp := range sumBy(rows, func(r pricedRow) string { return r.Task }) {
-		rep.Tasks = append(rep.Tasks, TaskCost{ID: id, ShortID: short[id], Title: titles[id], Spend: sp})
+		rep.Tasks = append(rep.Tasks, TaskCost{ID: id, ShortID: short.short[id], Title: titles[id], Spend: sp})
 	}
 	slices.SortFunc(rep.Tasks, func(a, b TaskCost) int { return cmp.Or(byCost(a.Spend, b.Spend), strings.Compare(a.ID, b.ID)) })
 	type thread struct{ task, harness, session string }
@@ -262,7 +262,7 @@ func (s *Service) Cost(ctx context.Context, opts CostOptions) (CostReport, error
 		threads[k] = sp
 	}
 	for k, sp := range threads {
-		rep.Threads = append(rep.Threads, ThreadCost{Task: k.task, TaskShortID: short[k.task], Harness: k.harness, Session: k.session, Spend: sp})
+		rep.Threads = append(rep.Threads, ThreadCost{Task: k.task, TaskShortID: short.short[k.task], Harness: k.harness, Session: k.session, Spend: sp})
 	}
 	slices.SortFunc(rep.Threads, func(a, b ThreadCost) int {
 		return cmp.Or(byCost(a.Spend, b.Spend), strings.Compare(a.Task, b.Task),

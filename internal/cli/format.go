@@ -54,13 +54,14 @@ type changedJSON struct {
 	Changed bool `json:"changed"`
 }
 
-// writeTaskTable prints one line per task: short id, state, creation time,
+// writeTaskTable prints one line per task: short id, open or closed state,
+// derived state, creation time,
 // when costs is not nil cost and runtime, title and, when tickets is not
 // nil, linked tickets.
 func writeTaskTable(w io.Writer, tasks []task.Task, tickets map[string][]string, costs map[string]task.Spend, header bool) error {
 	tw := newTable(w)
 	if header {
-		h := "ID\tSTATE\tCREATED\t"
+		h := "ID\tSTATE\tSTATUS\tCREATED\t"
 		if costs != nil {
 			h += "COST\tRUNTIME\t"
 		}
@@ -71,7 +72,7 @@ func writeTaskTable(w io.Writer, tasks []task.Task, tickets map[string][]string,
 		fmt.Fprintln(tw, h)
 	}
 	for _, t := range tasks {
-		cols := []string{t.ShortID, t.State(), timeOrNone(t.CreatedAt)}
+		cols := []string{t.ShortID, t.State(), string(t.Status), timeOrNone(t.CreatedAt)}
 		if costs != nil {
 			c, ok := costs[t.ID]
 			cols = append(cols, costOrNone(c, ok), runtimeOrNone(c, ok))
@@ -91,6 +92,7 @@ func writeDetail(w io.Writer, d task.Detail) error {
 	fmt.Fprintf(tw, "%s\t%s\n", d.ShortID, orNone(d.Title))
 	fmt.Fprintf(tw, "ID:\t%s\n", d.ID)
 	fmt.Fprintf(tw, "State:\t%s\n", d.State())
+	fmt.Fprintf(tw, "Status:\t%s\n", d.Status)
 	fmt.Fprintf(tw, "Created:\t%s\n", timeOrNone(d.CreatedAt))
 	used := len(d.Usage) > 0
 	fmt.Fprintf(tw, "Cost:\t%s\n", costOrNone(d.Cost, used))
@@ -106,7 +108,7 @@ func writeDetail(w io.Writer, d task.Detail) error {
 	})
 	section(w, "Pull requests", len(d.PullRequests), func(tw *tabwriter.Writer) {
 		for _, p := range d.PullRequests {
-			fmt.Fprintf(tw, "  %s#%d\t%s\t%s\t%s\n", p.Repo, p.Number, p.Provider, orNone(p.State), p.URL)
+			fmt.Fprintf(tw, "  %s#%d\t%s\t%s\t%s\t%s\n", p.Repo, p.Number, p.Provider, orNone(p.Status), orNone(p.Title), p.URL)
 		}
 	})
 	section(w, "Commits", len(d.Commits), func(tw *tabwriter.Writer) {

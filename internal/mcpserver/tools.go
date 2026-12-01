@@ -30,12 +30,14 @@ func (h *handlers) register(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "find_tasks",
 		Description: "Find skein tasks: full-text search over task titles, linked ticket keys and titles, and thread summaries, " +
-			"best match first; without a query, the newest tasks. Each task comes with its 3 most recent threads and their summaries.",
+			"best match first; without a query, the newest tasks. Each task comes with its state (open or closed), its status derived " +
+			"from its pull requests (active, in review or done), and its 3 most recent threads and their summaries.",
 		Annotations: readOnly("Find tasks"),
 	}, call(h, "find_tasks", findTasks))
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "show_task",
-		Description: "Show one task, by id, short id or linked ticket key (BLA-733): its tickets, pull requests, commits, " +
+		Description: "Show one task, by id, short id or linked ticket key (BLA-733): its status (active, in review or done), " +
+			"its tickets, pull requests with their status (open, draft, merged or closed), commits, " +
 			"cost so far, and every thread with its handoff summary and whether it can be resumed on this machine.",
 		Annotations: readOnly("Show task"),
 	}, call(h, "show_task", showTask))

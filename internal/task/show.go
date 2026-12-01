@@ -33,13 +33,20 @@ type Ticket struct {
 	Status   string `json:"status,omitempty"`
 }
 
-// PullRequest is a linked pull request, with its last refreshed state.
+// PullRequest is a linked pull request, with its last refreshed state
+// (empty until refreshed).
 type PullRequest struct {
 	Provider string `json:"provider"`
 	Repo     string `json:"repo"`
 	Number   int    `json:"number"`
 	URL      string `json:"url,omitempty"`
-	State    string `json:"state,omitempty"`
+	Title    string `json:"title,omitempty"`
+	// State is open, merged or closed, and Draft whether an open pull
+	// request is a draft, as last refreshed.
+	State string `json:"state,omitempty"`
+	Draft bool   `json:"draft,omitempty"`
+	// Status is open, draft, merged or closed; empty until refreshed.
+	Status string `json:"status,omitempty"`
 }
 
 // Commit is a linked commit.
@@ -95,7 +102,10 @@ func (s *Service) Show(ctx context.Context, ref string) (Detail, error) {
 		return Detail{}, err
 	}
 	for _, l := range prs {
-		d.PullRequests = append(d.PullRequests, PullRequest{Provider: l.Provider, Repo: l.Repo, Number: l.Number, URL: l.URL, State: l.State})
+		d.PullRequests = append(d.PullRequests, PullRequest{
+			Provider: l.Provider, Repo: l.Repo, Number: l.Number, URL: l.URL, Title: l.Title,
+			State: l.State, Draft: l.Draft, Status: l.Status(),
+		})
 	}
 	commits, err := s.index.CommitLinks(ctx, t.ID)
 	if err != nil {

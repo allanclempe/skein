@@ -290,6 +290,24 @@ func TestTools(t *testing.T) {
 		t.Errorf("show_task of an unknown ticket = %q", msg)
 	}
 
+	// Both carry the status derived from the task's pull requests.
+	if shown.Status != index.StateActive {
+		t.Errorf("show_task status before any pull request = %q", shown.Status)
+	}
+	appendRaw(t, home,
+		ev(t, first.ID, event.PRLinkedData{Provider: "github", Repo: "github.com/acme/app", Number: 7}),
+		ev(t, first.ID, event.PRRefreshedData{Provider: "github", Repo: "github.com/acme/app", Number: 7, State: "open", Title: "Export"}),
+	)
+	mustCall(t, cs, "show_task", map[string]any{"task": first.ID}, &shown)
+	if shown.Status != index.StateInReview || len(shown.PullRequests) != 1 ||
+		shown.PullRequests[0].Status != "open" || shown.PullRequests[0].Title != "Export" {
+		t.Errorf("show_task with an open pull request = %+v, %+v", shown.Status, shown.PullRequests)
+	}
+	mustCall(t, cs, "find_tasks", map[string]any{"query": "invoices"}, &found)
+	if len(found.Tasks) != 1 || found.Tasks[0].Status != index.StateInReview || found.Tasks[0].State != "open" {
+		t.Errorf("find_tasks with an open pull request = %+v", found.Tasks)
+	}
+
 	// switch_task moves the session, once, and fails closed.
 	var sw SwitchTaskOutput
 	mustCall(t, cs, "switch_task", map[string]any{"task": forced.ShortID, "session": "session:s-local"}, &sw)

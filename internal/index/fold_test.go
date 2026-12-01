@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
@@ -123,9 +124,11 @@ func multiDeviceCorpus(t *testing.T) []event.Event {
 	pr := c.add(laptop, 200, event.PRLinked, taskA, event.PRLinkedData{Provider: "github", Repo: gh, Number: 7})
 	c.add(desktop, 210, event.PRLinked, taskA, event.PRLinkedData{Provider: "github", Repo: gh, Number: 8, URL: "https://github.com/allanclempe/skein/pull/8"})
 	c.add(phone, 220, event.PRUnlinked, taskA, event.PRUnlinkedData{Link: pr.ID})
-	c.add(laptop, 300, event.PRRefreshed, taskA, event.PRRefreshedData{Provider: "github", Repo: gh, Number: 8, State: "open"})
+	// Refreshes: state and draft are one field; a refresh without a title
+	// keeps the latest title.
+	c.add(laptop, 300, event.PRRefreshed, taskA, event.PRRefreshedData{Provider: "github", Repo: gh, Number: 8, State: "open", Draft: true, Title: "WIP"})
 	c.add(desktop, 500, event.PRRefreshed, taskA, event.PRRefreshedData{Provider: "github", Repo: gh, Number: 8, State: "merged"})
-	c.add(phone, 400, event.PRRefreshed, taskA, event.PRRefreshedData{Provider: "github", Repo: gh, Number: 8, State: "closed"})
+	c.add(phone, 400, event.PRRefreshed, taskA, event.PRRefreshedData{Provider: "github", Repo: gh, Number: 8, State: "closed", Title: "Ready"})
 
 	// Commits: the same sha linked twice, one copy unlinked: still linked.
 	sha := strings.Repeat("ab", 20)
@@ -319,8 +322,18 @@ func checkCorpusState(t *testing.T, ix *Index) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(prs) != 1 || prs[0].Number != 8 || prs[0].State != "merged" {
-		t.Errorf("task A prs = %+v, want #8 merged", prs)
+	if len(prs) != 1 || prs[0].Number != 8 || prs[0].State != "merged" || prs[0].Draft || prs[0].Title != "Ready" || prs[0].Status() != "merged" {
+		t.Errorf("task A prs = %+v, want #8 merged, titled Ready", prs)
+	}
+
+	// Task A's PR merged at 500, but it was reopened at 700: active. Task B
+	// is closed: done.
+	states, err := ix.TaskStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]TaskState{taskA: StateActive, taskB: StateDone, taskC: StateActive}; !maps.Equal(states, want) {
+		t.Errorf("task states = %v, want %v", states, want)
 	}
 
 	commits, err := ix.CommitLinks(ctx, taskA)

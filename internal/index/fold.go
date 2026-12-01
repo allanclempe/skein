@@ -393,9 +393,13 @@ const (
 	upsertTicketStatus = `INSERT INTO tickets (provider, key, status, status_hlc) VALUES (?1, ?2, ?3, ?4)
 		ON CONFLICT (provider, key) DO UPDATE SET status = excluded.status, status_hlc = excluded.status_hlc
 		WHERE excluded.status_hlc > tickets.status_hlc`
-	upsertPRState = `INSERT INTO pull_requests (provider, repo, number, state, state_hlc) VALUES (?1, ?2, ?3, ?4, ?5)
-		ON CONFLICT (provider, repo, number) DO UPDATE SET state = excluded.state, state_hlc = excluded.state_hlc
+	upsertPRState = `INSERT INTO pull_requests (provider, repo, number, state, draft, state_hlc) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+		ON CONFLICT (provider, repo, number) DO UPDATE SET
+			state = excluded.state, draft = excluded.draft, state_hlc = excluded.state_hlc
 		WHERE excluded.state_hlc > pull_requests.state_hlc`
+	upsertPRTitle = `INSERT INTO pull_requests (provider, repo, number, title, title_hlc) VALUES (?1, ?2, ?3, ?4, ?5)
+		ON CONFLICT (provider, repo, number) DO UPDATE SET title = excluded.title, title_hlc = excluded.title_hlc
+		WHERE excluded.title_hlc > pull_requests.title_hlc`
 	insertTicketLink   = `INSERT OR IGNORE INTO ticket_links (id, task, provider, key, url, hlc) VALUES (?, ?, ?, ?, ?, ?)`
 	insertTicketUnlink = `INSERT OR IGNORE INTO ticket_unlinks (id, link, task, hlc) VALUES (?, ?, ?, ?)`
 	insertPRLink       = `INSERT OR IGNORE INTO pr_links (id, task, provider, repo, number, url, hlc) VALUES (?, ?, ?, ?, ?, ?, ?)`
@@ -511,7 +515,17 @@ func (f *folder) apply(e event.Event) error {
 		if err != nil {
 			return err
 		}
-		return f.exec(upsertPRState, p.Provider, p.Repo, p.Number, p.State, e.HLC)
+		// Per-field last writer wins: state and draft are one field (a
+		// draft is an open pull request); an omitted title leaves it.
+		if p.Title != "" {
+			if err := f.exec(upsertPRTitle, p.Provider, p.Repo, p.Number, p.Title, e.HLC); err != nil {
+				return err
+			}
+		}
+		if p.State != "" {
+			return f.exec(upsertPRState, p.Provider, p.Repo, p.Number, p.State, p.Draft && p.State == event.PROpen, e.HLC)
+		}
+		return nil
 
 	case event.CommitLinked:
 		p, err := decode[event.CommitLinkedData](e)

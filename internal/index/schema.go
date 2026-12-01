@@ -24,7 +24,7 @@ const FileName = "index.db"
 // SchemaVersion is the version of the schema below. Bump it whenever the
 // schema or the fold changes: an index of another version is rebuilt from
 // the log on the next Sync rather than migrated.
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 // Path returns the index's path in the data directory home.
 func Path(home string) string {
@@ -90,7 +90,10 @@ CREATE TABLE pull_requests (
 	repo      TEXT NOT NULL,
 	number    INTEGER NOT NULL,
 	state     TEXT NOT NULL DEFAULT '',
+	draft     INTEGER NOT NULL DEFAULT 0,
 	state_hlc TEXT NOT NULL DEFAULT '',
+	title     TEXT NOT NULL DEFAULT '',
+	title_hlc TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (provider, repo, number)
 );
 

@@ -114,6 +114,7 @@ separate arguments. Prints the task's short id and title.
 func newListCmd(opts *options) *cobra.Command {
 	var (
 		asJSON, all, closed bool
+		state               string
 		lo                  task.ListOptions
 	)
 	cmd := &cobra.Command{
@@ -127,14 +128,28 @@ price (skein cost explains).
 --all lists closed tasks too, --closed only closed ones. --ticket keeps the
 tasks linked to a ticket key (BLA-733, or linear:BLA-733 for one tracker).
 -q searches task titles, ticket keys and titles, and thread summaries, and
-lists the matches best first.`,
+lists the matches best first.
+
+STATUS is the task's state derived from its pull requests and lifecycle
+events: done when closed, or when a linked pull request is merged and none is
+open or a draft with no work started on the task since; in review while a
+linked pull request is open and not a draft; active otherwise. --state keeps
+the tasks in one of them (active, in-review or done); with --state, closed
+tasks are listed too unless --closed is given.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if state != "" {
+				st, err := task.ParseTaskState(state)
+				if err != nil {
+					return err
+				}
+				lo.State = st
+			}
 			switch {
-			case all:
-				lo.Status = task.All
 			case closed:
 				lo.Status = task.Closed
+			case all, lo.State != "":
+				lo.Status = task.All
 			}
 			if lo.Limit < 0 {
 				return fmt.Errorf("--limit must be 0 or more")
@@ -169,6 +184,7 @@ lists the matches best first.`,
 	f.BoolVarP(&all, "all", "a", false, "include closed tasks")
 	f.BoolVar(&closed, "closed", false, "list closed tasks only")
 	f.StringVar(&lo.Ticket, "ticket", "", "only tasks linked to this ticket key")
+	f.StringVar(&state, "state", "", "only tasks in this derived state: active, in-review or done")
 	f.StringVarP(&lo.Query, "query", "q", "", "full-text search, best match first")
 	f.IntVarP(&lo.Limit, "limit", "n", 0, "list at most this many tasks (0 for all)")
 	cmd.MarkFlagsMutuallyExclusive("all", "closed")
@@ -183,6 +199,11 @@ func newShowCmd(opts *options) *cobra.Command {
 		Short: "Show a task with its links, threads and cost",
 		Long: `Show a task: its tickets, pull requests, commits, threads with their latest
 summaries, runtime and cost, and token usage, runtime and cost per model.
+
+Status is the task's state derived from its pull requests and lifecycle events
+(active, in review or done; skein list --help explains). Each pull request
+shows its status as last refreshed: open, draft, merged or closed. Everything
+is read from the local index; nothing is fetched.
 
 Cost is priced when shown: the cost a harness reported, else an estimate from
 the price table marked "~" (skein prices), else "?" for a model the table

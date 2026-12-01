@@ -32,6 +32,7 @@ func samples() []Payload {
 		PRLinkedData{Provider: "github", Repo: "github.com/acme/portal", Number: 88, URL: "https://github.com/acme/portal/pull/88"},
 		PRUnlinkedData{Link: testLink},
 		PRRefreshedData{Provider: "github", Repo: "github.com/acme/portal", Number: 88, State: "merged"},
+		PRRefreshedData{Provider: "github", Repo: "github.com/acme/portal", Number: 89, State: "open", Draft: true, Title: "Export"},
 		CommitLinkedData{Repo: "local:0123456789ab/portal", SHA: "62d39d9a0c1b2e3f4a5b6c7d8e9f0a1b2c3d4e5f"},
 		CommitUnlinkedData{Link: testLink},
 		ThreadSeenData{
@@ -211,6 +212,8 @@ func TestInvalidPayloadsAreRejectedOnWrite(t *testing.T) {
 		"pr without number":        PRLinkedData{Provider: "github", Repo: "github.com/acme/portal"},
 		"pr with bad repo":         PRLinkedData{Provider: "github", Repo: "acme/portal", Number: 1},
 		"pr refresh without state": PRRefreshedData{Provider: "github", Repo: "github.com/acme/portal", Number: 1},
+		"pr refresh unknown state": PRRefreshedData{Provider: "github", Repo: "github.com/acme/portal", Number: 1, State: "OPEN"},
+		"pr refresh merged draft":  PRRefreshedData{Provider: "github", Repo: "github.com/acme/portal", Number: 1, State: "merged", Draft: true},
 		"short sha":                CommitLinkedData{Repo: "github.com/acme/portal", SHA: "62d39d9"},
 		"unknown harness":          ThreadDismissedData{Harness: "cursor", Session: "s"},
 		"restore without session":  ThreadRestoredData{Harness: HarnessClaude},

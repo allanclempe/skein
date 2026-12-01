@@ -102,12 +102,23 @@ type PRUnlinkedData struct {
 	Link string `json:"link"`
 }
 
-// PRRefreshedData is the data of pr.refreshed.
+// PR states a pr.refreshed reports.
+const (
+	PROpen   = "open"
+	PRMerged = "merged"
+	PRClosed = "closed" // closed without being merged
+)
+
+// PRRefreshedData is the data of pr.refreshed. Draft qualifies an open pull
+// request and folds together with State; Title, when empty, was not
+// reported.
 type PRRefreshedData struct {
 	Provider string `json:"provider"`
 	Repo     string `json:"repo"`
 	Number   int    `json:"number"`
 	State    string `json:"state"`
+	Draft    bool   `json:"draft,omitempty"`
+	Title    string `json:"title,omitempty"`
 }
 
 // CommitLinkedData is the data of commit.linked.
@@ -235,7 +246,18 @@ func (p PRLinkedData) check() []error {
 }
 
 func (p PRRefreshedData) check() []error {
-	return join(required("provider", p.Provider), repo(p.Repo), prNumber(p.Number), required("state", p.State))
+	errs := join(required("provider", p.Provider), repo(p.Repo), prNumber(p.Number))
+	switch p.State {
+	case PROpen, PRMerged, PRClosed:
+	case "":
+		errs = append(errs, errors.New("missing state"))
+	default:
+		errs = append(errs, fmt.Errorf("state %q is not open, merged or closed", p.State))
+	}
+	if p.Draft && p.State != PROpen {
+		errs = append(errs, fmt.Errorf("a %s pull request cannot be a draft", p.State))
+	}
+	return errs
 }
 
 var shaPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)

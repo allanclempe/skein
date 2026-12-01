@@ -135,6 +135,13 @@ func TestResolve(t *testing.T) {
 	f.add(closed, event.TicketLinkedData{Provider: "linear", Key: "BLA-9"})
 	f.add(closed, event.TaskClosedData{})
 	f.add(tk, event.TicketLinkedData{Provider: "linear", Key: "BLA-7"})
+	// The branch task's pull request is merged, so its derived state is
+	// done, but it is still open: it resolves as before (ADR 0027).
+	f.add(br, event.PRLinkedData{Provider: "github", Repo: repo, Number: 5})
+	f.add(br, event.PRRefreshedData{Provider: "github", Repo: repo, Number: 5, State: event.PRMerged})
+	if st, err := f.index.TaskState(ctx, br); err != nil || st != index.StateDone {
+		t.Fatalf("branch task state = %q, %v; want done", st, err)
+	}
 	f.thread("s-wt", "other", "/wt/app-linked", wt) // newest activity
 
 	primary := func(branch string) gitrepo.Info {

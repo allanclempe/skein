@@ -37,8 +37,8 @@ Every tool reads the latest log: each call folds what other processes and device
 
 | Tool | Annotations | What it does |
 |---|---|---|
-| `find_tasks` | read-only | Full-text search (`query`) over task titles, linked ticket keys and titles, and thread summaries, best match first; without a query, the newest tasks. `status` is `open` (default), `closed` or `all`; `ticket` keeps tasks linked to a key; `limit` defaults to 10. Each task comes with its tickets and its 3 most recent threads, with their summaries. |
-| `show_task` | read-only | One task: tickets, pull requests, commits, tokens and cost per model, and every thread with its handoff summary, cost and `local` flag. |
+| `find_tasks` | read-only | Full-text search (`query`) over task titles, linked ticket keys and titles, and thread summaries, best match first; without a query, the newest tasks. `status` is `open` (default), `closed` or `all`; `ticket` keeps tasks linked to a key; `limit` defaults to 10. Each task comes with its `state` (`open` or `closed`), its derived `status` (`active`, `in review` or `done`, [ADR 0027](adr/0027-derived-task-state.md)), its tickets and its 3 most recent threads, with their summaries. |
+| `show_task` | read-only | One task: its `state` and derived `status`, tickets, pull requests with their `status` (`open`, `draft`, `merged` or `closed`, as last refreshed), commits, tokens and cost per model, and every thread with its handoff summary, cost and `local` flag. |
 | `start_task` | additive | Creates a task titled `title` (or after the `ticket`'s key), linked to `ticket` (`ticket_url` adds its URL), and moves `session` onto it, in one batch. With a ticket, an open task already linked to it is reused (`created: false`) unless `force_new: true`. |
 | `link_ticket` | additive, idempotent | Links `ticket` to `task`; linking it again does nothing. A bare key takes its tracker from `[tickets] prefixes`. |
 | `switch_task` | additive, idempotent | Moves `session` onto the open `task` with a `segment.started`, so its usage from now on counts toward it; returns the `previous` task. Already on it: nothing is written. |

@@ -41,8 +41,15 @@ type PRLink struct {
 	Repo     string
 	Number   int
 	URL      string
-	State    string
+	// State is open, merged or closed; empty until a pr.refreshed is
+	// folded. Draft qualifies an open pull request.
+	State string
+	Draft bool
+	Title string
 }
+
+// Status is the pull request's PRStatus: open, draft, merged or closed.
+func (l PRLink) Status() string { return PRStatus(l.State, l.Draft) }
 
 // CommitLink is an active link from a task to a commit.
 type CommitLink struct {
@@ -158,13 +165,14 @@ func (ix *Index) TicketLinks(ctx context.Context, task string) ([]TicketLink, er
 // PRLinks returns a task's active pull request links, oldest first.
 func (ix *Index) PRLinks(ctx context.Context, task string) ([]PRLink, error) {
 	return query(ctx, ix.db, "pr links",
-		`SELECT l.id, l.task, l.provider, l.repo, l.number, l.url, coalesce(p.state, '')
+		`SELECT l.id, l.task, l.provider, l.repo, l.number, l.url, coalesce(p.state, ''),
+			coalesce(p.draft, 0), coalesce(p.title, '')
 		FROM active_pr_links l
 		LEFT JOIN pull_requests p ON p.provider = l.provider AND p.repo = l.repo AND p.number = l.number
 		WHERE l.task = ? ORDER BY l.hlc`,
 		[]any{task}, func(r *sql.Rows) (PRLink, error) {
 			var l PRLink
-			err := r.Scan(&l.LinkID, &l.Task, &l.Provider, &l.Repo, &l.Number, &l.URL, &l.State)
+			err := r.Scan(&l.LinkID, &l.Task, &l.Provider, &l.Repo, &l.Number, &l.URL, &l.State, &l.Draft, &l.Title)
 			return l, err
 		})
 }

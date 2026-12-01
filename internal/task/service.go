@@ -27,6 +27,10 @@ type Task struct {
 	ShortID string `json:"short_id"`
 	Title   string `json:"title"`
 	Closed  bool   `json:"closed"`
+	// Status is the task's derived state: active, in review or done
+	// (index.DeriveTaskState). It is never written and does not open or
+	// close the task.
+	Status index.TaskState `json:"status"`
 	// CreatedAt is when it was created, from the HLC of its task.created;
 	// nil while that event has not been seen.
 	CreatedAt *time.Time `json:"created_at,omitempty"`
@@ -129,21 +133,37 @@ func (s *Service) get(ctx context.Context, id string) (Task, error) {
 	return Task{}, fmt.Errorf("task %s is not in the index", id)
 }
 
-// all returns every task in the index and every task's short id.
-func (s *Service) all(ctx context.Context) ([]index.Task, map[string]string, error) {
+// names is what toTask adds to an index.Task: every task's short id and
+// derived state.
+type names struct {
+	short  map[string]string
+	states map[string]index.TaskState
+}
+
+// all returns every task in the index, with every task's short id and
+// derived state.
+func (s *Service) all(ctx context.Context) ([]index.Task, names, error) {
 	tasks, err := s.index.Tasks(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, names{}, err
+	}
+	states, err := s.index.TaskStates(ctx)
+	if err != nil {
+		return nil, names{}, err
 	}
 	ids := make([]string, len(tasks))
 	for i, t := range tasks {
 		ids[i] = t.ID
 	}
-	return tasks, taskid.Shorten(ids), nil
+	return tasks, names{short: taskid.Shorten(ids), states: states}, nil
 }
 
-func toTask(t index.Task, short map[string]string) Task {
-	out := Task{ID: t.ID, ShortID: short[t.ID], Title: t.Title, Closed: t.Closed}
+func toTask(t index.Task, n names) Task {
+	status, ok := n.states[t.ID]
+	if !ok {
+		status = index.StateActive
+	}
+	out := Task{ID: t.ID, ShortID: n.short[t.ID], Title: t.Title, Closed: t.Closed, Status: status}
 	if ts, err := hlc.Parse(t.CreatedHLC); err == nil {
 		at := time.UnixMilli(ts.WallMs).UTC()
 		out.CreatedAt = &at
@@ -269,8 +289,27 @@ type ListOptions struct {
 	// Query keeps the tasks full-text search finds (index.Search) and
 	// orders them best match first.
 	Query string
+	// State keeps the tasks in this derived state; empty keeps every
+	// state. It applies on top of Status.
+	State index.TaskState
 	// Limit is the most tasks returned; 0 for no limit.
 	Limit int
+}
+
+// ParseTaskState reads a derived task state as a person types it: active,
+// in-review (or "in review", in_review, review) or done, in any case.
+func ParseTaskState(s string) (index.TaskState, error) {
+	switch strings.ToLower(strings.Join(strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '-' || r == '_'
+	}), " ")) {
+	case "active":
+		return index.StateActive, nil
+	case "in review", "review":
+		return index.StateInReview, nil
+	case "done":
+		return index.StateDone, nil
+	}
+	return "", fmt.Errorf("state %q: use active, in-review or done", s)
 }
 
 // searchLimit bounds the search hits List filters; it is far more tasks
@@ -288,6 +327,9 @@ func (s *Service) List(ctx context.Context, opts ListOptions) ([]Task, error) {
 		return nil, err
 	}
 	keep := func(t index.Task) bool {
+		if opts.State != "" && toTask(t, short).Status != opts.State {
+			return false
+		}
 		switch opts.Status {
 		case Open:
 			return !t.Closed

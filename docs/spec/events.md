@@ -42,7 +42,7 @@ v0.1 is the first contract that store, index, CLI, scanners, hooks and sync buil
 | `ticket.refreshed` | `provider`, `key`, `title?`, `status?` |
 | `pr.linked` | `provider`, `repo`, `number`, `url?` |
 | `pr.unlinked` | `link` (id of the `pr.linked` event it cancels) |
-| `pr.refreshed` | `provider`, `repo`, `number`, `state` |
+| `pr.refreshed` | `provider`, `repo`, `number`, `state`, `draft?`, `title?` |
 | `commit.linked` | `repo`, `sha` |
 | `commit.unlinked` | `link` (id of the `commit.linked` event it cancels) |
 | `thread.seen` | `harness`, `session`, `cwd`, `started_at`, `branch?`, `path?`, `repo?`, `worktree?` |
@@ -59,6 +59,7 @@ v0.1 is the first contract that store, index, CLI, scanners, hooks and sync buil
 - **`provider`:** lowercase name of a tracker (`linear`, `jira`) or forge (`github`, `gitlab`, `bitbucket`). In `ticket.linked` it is `""` (unspecified) for a bare key no configured prefix maps to a tracker; such a link is a different ticket from the same key with a provider.
 - **`key`:** the ticket's key in its tracker; Linear and Jira style keys (`BLA-733`) are written in upper case and match in any case.
 - **`repo`:** `host/owner/repo` for a repository with a remote, in lowercase, without user, port, scheme or `.git` (for example `github.com/allanclempe/skein`; nested groups keep their full path), from the `origin` remote, else the first remote by name that has one, else `local:<root-sha-12>/<basename>`, where `<root-sha-12>` is the first 12 hex digits of the repository's root commit and `<basename>` the name of its top-level directory.
+- **`state`** (in `pr.refreshed`): `open`, `merged` or `closed` (closed without being merged). **`draft`** is `true` only for an open pull request that is a draft; omitted, it is `false`.
 - **`started_at`:** RFC 3339 timestamp in UTC (`Z` suffix), when the harness session started.
 - **`cwd`**, **`path`**, **`worktree`:** absolute paths on the writing device: the session's working directory, its transcript file, and the root of the git worktree it runs in.
 - **`segment`:** id of the `segment.started` event the usage belongs to, or `""` while the thread has no segment (unattached usage).
@@ -95,13 +96,24 @@ Cost estimates are computed at read time from the current price table ([ADR 0014
 ## Fold rules
 
 - **Order:** events are applied in `hlc` order; ties cannot happen because the device id is part of the clock. The result must not depend on the order in which events arrive.
-- **Scalar fields** (task title, closed; ticket and PR state from `*.refreshed`): last writer wins by `hlc`, field by field. A `ticket.refreshed` that omits `title` or `status` leaves that field as it was.
+- **Scalar fields** (task title, closed; ticket and PR state from `*.refreshed`): last writer wins by `hlc`, field by field. A `ticket.refreshed` that omits `title` or `status` leaves that field as it was. A pull request's fields are keyed by `(provider, repo, number)`, whatever task links it: `state` and `draft` are one field, so a `pr.refreshed` without `draft` sets it to `false`; one that omits `title` leaves the title as it was. A writer writes `pr.refreshed` only when what it reports differs from the folded pull request.
 - **Links** (tickets, PRs, commits): an add/remove set. A link is present when its `*.linked` event has no `*.unlinked` event pointing at it, so a concurrent add and remove never lose the add silently, and a removed link never comes back. The natural key of a link is `(task, provider, key)` for a ticket, `(task, provider, repo, number)` for a pull request and `(task, repo, sha)` for a commit; devices adding the same one concurrently leave several active `*.linked` events for it. A writer that removes a link writes one `*.unlinked` for every active `*.linked` event of its natural key, in one batch, and a writer does not add a link that is already active. A writer that infers links rather than being told (commit trailer scans, [ADR 0021](../adr/0021-commit-trailers.md)) does not add a link whose natural key was ever linked, so it never brings back a removed link.
 - **Threads:** `thread.seen` facts are last writer wins per `(harness, session)`. Dismissal is last writer wins between `thread.dismissed` and `thread.restored`; a dismissed thread is hidden from triage, not deleted. Triage (`skein inbox`, [ADR 0023](../adr/0023-inbox-triage.md)) writes them, and attaches a thread with `segment.started` with `retroactive: true`, after the `task.created` of a new task in the same batch. What triage reads from transcripts on one device (edited files, turn counts) is never written into events.
 - **Segments:** a thread's segment is the latest `segment.started` for its `(harness, session)` by `hlc`; it belongs to the task in its envelope.
 - **Usage:** latest cumulative report per `(harness, session, segment, model)`; totals per task are sums over its segments.
 - **Retroactive adoption:** usage reported with `segment: ""` is unattached. When the thread has a `segment.started` with `retroactive: true`, its latest such segment by `hlc` adopts that usage at fold time, whatever order the events arrive in. A segment without `retroactive` adopts nothing.
 - **Summaries:** last writer wins per `(harness, session)` by `hlc`.
+
+## Derived task state
+
+A task's status is computed when read, from the fold alone, and never written into an event ([ADR 0027](../adr/0027-derived-task-state.md)). A pull request's status is `draft` for an open draft, else its `state`. In order:
+
+1. `done` when the task is closed (`task.closed` is the latest of `task.closed` and `task.reopened`);
+2. `in review` when any pull request it has an active link to is `open`;
+3. `done` when at least one is `merged`, none is `open` or `draft`, and neither its latest `task.reopened` nor its latest `segment.started` without `retroactive` has an `hlc` after the latest `pr.refreshed` that set a linked pull request to `merged`;
+4. `active` otherwise, a pull request linked but never refreshed included.
+
+The derived status is for display and queries only: it never writes `task.closed`, and whether a task is open (for task resolution, [ADR 0009](../adr/0009-task-resolution.md)) still depends on `task.closed` / `task.reopened` alone.
 
 ## Storage layout
 

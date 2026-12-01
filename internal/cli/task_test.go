@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -192,7 +193,7 @@ func TestShowRendersLinksThreadsAndCost(t *testing.T) {
 
 	out := mustRun(t, home, "show", "4xna")
 	for _, want := range []string{
-		"1v6r4xna  Invoice export", "ID:       " + task, "State:    open",
+		"1v6r4xna  Invoice export", "ID:       " + task, "State:    open", "Status:   done",
 		"linear:BLA-733", "https://linear.app/x/BLA-733",
 		"github.com/acme/app#88", "merged",
 		"abababababab  github.com/acme/app",
@@ -234,5 +235,98 @@ func TestShowRendersLinksThreadsAndCost(t *testing.T) {
 	out = mustRun(t, home, "show", "1v6r4xnb")
 	if n := strings.Count(out, "\n  —\n"); n != 5 {
 		t.Errorf("show of a bare task has %d empty sections, want 5:\n%s", n, out)
+	}
+}
+
+func TestListAndShowDerivedState(t *testing.T) {
+	home := initHome(t)
+	const (
+		repo     = "github.com/acme/app"
+		drafted  = "01JDW8H2C5E9QK7M3T1V6R4XNA"
+		reviewed = "01JDW8H2C5E9QK7M3T1V6R4XNB"
+		merged   = "01JDW8H2C5E9QK7M3T1V6R4XNC"
+		closed   = "01JDW8H2C5E9QK7M3T1V6R4XND"
+	)
+	pr := func(task string, n int, state string, draft bool, title string) []event.Event {
+		return []event.Event{
+			newEvent(t, task, event.PRLinkedData{Provider: "github", Repo: repo, Number: n}),
+			newEvent(t, task, event.PRRefreshedData{Provider: "github", Repo: repo, Number: n, State: state, Draft: draft, Title: title}),
+		}
+	}
+	events := []event.Event{
+		newEvent(t, drafted, event.TaskCreatedData{Title: "Drafted"}),
+		newEvent(t, reviewed, event.TaskCreatedData{Title: "Reviewed"}),
+		newEvent(t, merged, event.TaskCreatedData{Title: "Merged"}),
+		newEvent(t, closed, event.TaskCreatedData{Title: "Closed"}),
+		newEvent(t, closed, event.TaskClosedData{}),
+	}
+	events = append(events, pr(drafted, 1, event.PROpen, true, "Draft export")...)
+	events = append(events, pr(reviewed, 2, event.PROpen, false, "")...)
+	events = append(events, pr(merged, 3, event.PRMerged, false, "")...)
+	appendEvents(t, home, events...)
+
+	out := mustRun(t, home, "list")
+	for _, want := range []string{"STATE  STATUS", "1v6r4xna  open   active", "1v6r4xnb  open   in review", "1v6r4xnc  open   done"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("list lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Closed") {
+		t.Errorf("list shows a closed task:\n%s", out)
+	}
+
+	type listed struct {
+		ShortID string `json:"short_id"`
+		Status  string `json:"status"`
+	}
+	ids := func(args ...string) []string {
+		var out []string
+		for _, l := range decodeJSON[[]listed](t, mustRun(t, home, append([]string{"list", "--json"}, args...)...)) {
+			out = append(out, l.ShortID+"="+l.Status)
+		}
+		return out
+	}
+	for _, tt := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "[1v6r4xnc=done 1v6r4xnb=in review 1v6r4xna=active]"},
+		{[]string{"--state", "done"}, "[1v6r4xnd=done 1v6r4xnc=done]"},
+		{[]string{"--state", "done", "--closed"}, "[1v6r4xnd=done]"},
+		{[]string{"--state", "in-review"}, "[1v6r4xnb=in review]"},
+		{[]string{"--state", "ACTIVE"}, "[1v6r4xna=active]"},
+	} {
+		if got := fmt.Sprint(ids(tt.args...)); got != tt.want {
+			t.Errorf("list %v = %s, want %s", tt.args, got, tt.want)
+		}
+	}
+	if r := run(t, home, "list", "--state", "merged"); r.code == 0 || !strings.Contains(r.stderr, "active, in-review or done") {
+		t.Errorf("list --state merged = %d, stderr %q", r.code, r.stderr)
+	}
+
+	out = mustRun(t, home, "show", "4xna")
+	for _, want := range []string{"State:    open", "Status:   active", "github.com/acme/app#1  github  draft  Draft export"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("show lacks %q:\n%s", want, out)
+		}
+	}
+	type shownPR struct {
+		Number int    `json:"number"`
+		State  string `json:"state"`
+		Draft  bool   `json:"draft"`
+		Title  string `json:"title"`
+		Status string `json:"status"`
+	}
+	type shown struct {
+		Status       string    `json:"status"`
+		PullRequests []shownPR `json:"pull_requests"`
+	}
+	d := decodeJSON[shown](t, mustRun(t, home, "show", drafted, "--json"))
+	if d.Status != "active" || len(d.PullRequests) != 1 ||
+		d.PullRequests[0] != (shownPR{Number: 1, State: "open", Draft: true, Title: "Draft export", Status: "draft"}) {
+		t.Errorf("show --json = %+v", d)
+	}
+	if d := decodeJSON[shown](t, mustRun(t, home, "show", closed, "--json")); d.Status != "done" {
+		t.Errorf("closed task status = %q, want done", d.Status)
 	}
 }
