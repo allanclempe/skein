@@ -80,7 +80,7 @@ Cost estimates are computed at read time from the current price table and are ne
 ## Fold rules
 
 - **Order:** events are applied in `hlc` order; ties cannot happen because the device id is part of the clock. The result must not depend on the order in which events arrive.
-- **Scalar fields** (task title, closed; ticket and PR state from `*.refreshed`): last writer wins by `hlc`.
+- **Scalar fields** (task title, closed; ticket and PR state from `*.refreshed`): last writer wins by `hlc`, field by field. A `ticket.refreshed` that omits `title` or `status` leaves that field as it was.
 - **Links** (tickets, PRs, commits): an add/remove set. A link is present when its `*.linked` event has no `*.unlinked` event pointing at it, so a concurrent add and remove never lose the add silently, and a removed link never comes back.
 - **Threads:** `thread.seen` facts are last writer wins per `(harness, session)`. Dismissal is last writer wins between `thread.dismissed` and `thread.restored`; a dismissed thread is hidden from triage, not deleted.
 - **Segments:** a thread's segment is the latest `segment.started` for its `(harness, session)` by `hlc`; it belongs to the task in its envelope.

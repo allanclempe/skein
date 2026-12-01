@@ -1,0 +1,553 @@
+package index
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	_ "modernc.org/sqlite" // registers the "sqlite" driver
+
+	"github.com/allanclempe/skein/internal/event"
+	"github.com/allanclempe/skein/internal/hlc"
+	"github.com/allanclempe/skein/internal/store"
+)
+
+// Index is the SQLite index at one path. Queries may run concurrently, but
+// Sync and Rebuild must not run concurrently with other calls on the same
+// Index (they may replace a corrupt file). Several processes may sync the
+// same file: every fold rule is idempotent and commutative, so folding an
+// event twice or out of order changes nothing.
+type Index struct {
+	path string
+	db   *sql.DB
+}
+
+// SyncResult is what one Sync or Rebuild folded.
+type SyncResult struct {
+	// Events is how many events were read and folded.
+	Events int
+	// Warnings are the events the read skipped because a newer client
+	// wrote them.
+	Warnings []store.Warning
+	// Rejected are events of known types that could not be folded: a
+	// payload that does not decode, or a missing task or thread key.
+	Rejected []error
+	// Rebuilt reports whether the index was rebuilt from the whole log:
+	// asked for, or because its schema was another version, a ref was
+	// rewritten or removed, or the file was corrupt.
+	Rebuilt bool
+	// Reset lists the refs whose rewrite or removal caused a rebuild.
+	Reset []string
+}
+
+// Open opens the index at path, creating it when it does not exist. A file
+// that is not a usable SQLite database is replaced by an empty index; the
+// next Sync fills it. An index of another schema version is left as it is
+// until Sync rebuilds it.
+func Open(ctx context.Context, path string) (*Index, error) {
+	ix, err := open(ctx, path)
+	if isCorrupt(err) {
+		if err = removeFiles(path); err == nil {
+			ix, err = open(ctx, path)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("index: open %s: %w", path, err)
+	}
+	return ix, nil
+}
+
+func open(ctx context.Context, path string) (*Index, error) {
+	db, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		return nil, err
+	}
+	ix := &Index{path: path, db: db}
+	if err := ix.init(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return ix, nil
+}
+
+// init creates the schema in a database that has none.
+func (ix *Index) init(ctx context.Context) error {
+	v, err := schemaVersion(ctx, ix.db)
+	if err != nil || v != 0 {
+		return err
+	}
+	return ix.inTx(ctx, func(tx *sql.Tx) error {
+		// Another process may have created it while this one waited.
+		if v, err := schemaVersion(ctx, tx); err != nil || v != 0 {
+			return err
+		}
+		return resetSchema(ctx, tx)
+	})
+}
+
+// Close closes the database.
+func (ix *Index) Close() error {
+	return ix.db.Close()
+}
+
+// Sync folds the events added to s since the last Sync. It rebuilds the
+// index from the whole log instead when the index has another schema
+// version, when the read reports a ref as reset (rewritten, compacted or
+// removed, so events may have gone), or when the file turns out to be
+// corrupt. It then advances the store's HLC watermark past what it read.
+func (ix *Index) Sync(ctx context.Context, s *store.Store) (SyncResult, error) {
+	res, err := ix.sync(ctx, s)
+	if isCorrupt(err) {
+		return ix.recover(ctx, s)
+	}
+	return res, wrap("sync", err)
+}
+
+func (ix *Index) sync(ctx context.Context, s *store.Store) (SyncResult, error) {
+	v, err := schemaVersion(ctx, ix.db)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if v != SchemaVersion {
+		return ix.rebuild(ctx, s, nil)
+	}
+	cursors, err := ix.cursors(ctx)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	read, err := s.ReadSince(ctx, cursors)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if len(read.ResetRefs) > 0 {
+		return ix.rebuild(ctx, s, read.ResetRefs)
+	}
+	var out SyncResult
+	err = ix.inTx(ctx, func(tx *sql.Tx) error {
+		out, err = commitRead(ctx, tx, read)
+		return err
+	})
+	if err != nil {
+		return SyncResult{}, err
+	}
+	return out, observe(ctx, s, read)
+}
+
+// Rebuild folds the whole log into the index again. It replaces the tables
+// in place, in one transaction, so concurrent readers see either the old
+// index or the new one and no file is renamed over an open database (which
+// Windows forbids). A corrupt file is deleted and recreated first.
+func (ix *Index) Rebuild(ctx context.Context, s *store.Store) (SyncResult, error) {
+	res, err := ix.rebuild(ctx, s, nil)
+	if isCorrupt(err) {
+		return ix.recover(ctx, s)
+	}
+	return res, wrap("rebuild", err)
+}
+
+func (ix *Index) rebuild(ctx context.Context, s *store.Store, reset []string) (SyncResult, error) {
+	read, err := s.ReadAll(ctx)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	var out SyncResult
+	err = ix.inTx(ctx, func(tx *sql.Tx) error {
+		if err := resetSchema(ctx, tx); err != nil {
+			return err
+		}
+		out, err = commitRead(ctx, tx, read)
+		return err
+	})
+	if err != nil {
+		return SyncResult{}, err
+	}
+	out.Rebuilt, out.Reset = true, reset
+	return out, observe(ctx, s, read)
+}
+
+// recover replaces a corrupt database file with a new one and rebuilds it.
+func (ix *Index) recover(ctx context.Context, s *store.Store) (SyncResult, error) {
+	if err := ix.db.Close(); err != nil && !isCorrupt(err) {
+		return SyncResult{}, wrap("recover", err)
+	}
+	if err := removeFiles(ix.path); err != nil {
+		return SyncResult{}, wrap("recover", err)
+	}
+	fresh, err := open(ctx, ix.path)
+	if err != nil {
+		return SyncResult{}, wrap("recover", err)
+	}
+	ix.db = fresh.db
+	res, err := ix.rebuild(ctx, s, nil)
+	return res, wrap("recover", err)
+}
+
+func wrap(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("index: %s: %w", op, err)
+}
+
+// observe advances the store's HLC watermark to the latest HLC read.
+func observe(ctx context.Context, s *store.Store, read store.ReadResult) error {
+	if read.MaxHLC == (hlc.Timestamp{}) {
+		return nil
+	}
+	return s.ObserveHLC(ctx, read.MaxHLC)
+}
+
+// inTx runs fn in a transaction, committing when it returns nil.
+func (ix *Index) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := ix.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		return errors.Join(err, tx.Rollback())
+	}
+	return tx.Commit()
+}
+
+// cursors returns the ref tips the index has folded up to.
+func (ix *Index) cursors(ctx context.Context) (map[string]string, error) {
+	rows, err := ix.db.QueryContext(ctx, `SELECT ref, tip FROM ref_cursors`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cursors := map[string]string{}
+	for rows.Next() {
+		var ref, tip string
+		if err := rows.Scan(&ref, &tip); err != nil {
+			return nil, err
+		}
+		cursors[ref] = tip
+	}
+	return cursors, rows.Err()
+}
+
+// commitRead folds a read's events and records its cursors and latest HLC.
+func commitRead(ctx context.Context, tx *sql.Tx, read store.ReadResult) (SyncResult, error) {
+	rejected, err := fold(ctx, tx, read.Events)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ref_cursors`); err != nil {
+		return SyncResult{}, err
+	}
+	for ref, tip := range read.Cursors {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO ref_cursors (ref, tip) VALUES (?, ?)`, ref, tip); err != nil {
+			return SyncResult{}, err
+		}
+	}
+	if read.MaxHLC != (hlc.Timestamp{}) {
+		if _, err := tx.ExecContext(ctx, `UPDATE meta SET max_hlc = max(max_hlc, ?) WHERE id = 1`, read.MaxHLC.String()); err != nil {
+			return SyncResult{}, err
+		}
+	}
+	return SyncResult{Events: len(read.Events), Warnings: read.Warnings, Rejected: rejected}, nil
+}
+
+// fold applies events in any order. Every rule is order-independent and
+// idempotent (docs/spec/events.md, Fold rules):
+//
+//   - last-writer-wins fields are written only when the event's HLC is later
+//     than the HLC stored with the field;
+//   - links and unlinks are inserted by event id and never deleted, and a
+//     link is active while no unlink points at it;
+//   - segments are kept whole; a thread's segment and the adoption of
+//     unattached usage are resolved in views.
+//
+// An event that cannot be folded is returned among the rejected errors; it
+// does not stop the fold.
+func fold(ctx context.Context, tx *sql.Tx, events []event.Event) (rejected []error, err error) {
+	f := folder{ctx: ctx, tx: tx, stmts: map[string]*sql.Stmt{}}
+	defer f.close()
+	for _, e := range events {
+		ferr := f.apply(e)
+		var rej rejectError
+		switch {
+		case errors.As(ferr, &rej):
+			rejected = append(rejected, fmt.Errorf("event %s (%s): %w", e.ID, e.Type, rej.err))
+		case ferr != nil:
+			return nil, fmt.Errorf("fold event %s (%s): %w", e.ID, e.Type, ferr)
+		}
+	}
+	return rejected, nil
+}
+
+// rejectError marks an event that cannot be folded, as opposed to a
+// database failure.
+type rejectError struct{ err error }
+
+func (r rejectError) Error() string { return r.err.Error() }
+
+func reject(format string, args ...any) error {
+	return rejectError{fmt.Errorf(format, args...)}
+}
+
+// decode decodes e's payload, rejecting the event when it does not decode.
+func decode[T event.Payload](e event.Event) (T, error) {
+	p, err := event.DecodeData[T](e)
+	if err != nil {
+		return p, rejectError{err}
+	}
+	return p, nil
+}
+
+type folder struct {
+	ctx   context.Context
+	tx    *sql.Tx
+	stmts map[string]*sql.Stmt
+}
+
+func (f *folder) close() {
+	for _, s := range f.stmts {
+		s.Close()
+	}
+}
+
+// exec runs query with args, preparing it once per fold.
+func (f *folder) exec(query string, args ...any) error {
+	s, ok := f.stmts[query]
+	if !ok {
+		var err error
+		if s, err = f.tx.PrepareContext(f.ctx, query); err != nil {
+			return err
+		}
+		f.stmts[query] = s
+	}
+	_, err := s.ExecContext(f.ctx, args...)
+	return err
+}
+
+const (
+	upsertTaskTitle = `INSERT INTO tasks (id, title, title_hlc) VALUES (?1, ?2, ?3)
+		ON CONFLICT (id) DO UPDATE SET title = excluded.title, title_hlc = excluded.title_hlc
+		WHERE excluded.title_hlc > tasks.title_hlc`
+	upsertTaskCreated = `INSERT INTO tasks (id, created_hlc) VALUES (?1, ?2)
+		ON CONFLICT (id) DO UPDATE SET created_hlc = excluded.created_hlc
+		WHERE tasks.created_hlc = '' OR excluded.created_hlc < tasks.created_hlc`
+	upsertTaskClosed = `INSERT INTO tasks (id, closed, closed_hlc) VALUES (?1, ?2, ?3)
+		ON CONFLICT (id) DO UPDATE SET closed = excluded.closed, closed_hlc = excluded.closed_hlc
+		WHERE excluded.closed_hlc > tasks.closed_hlc`
+	upsertTicketTitle = `INSERT INTO tickets (provider, key, title, title_hlc) VALUES (?1, ?2, ?3, ?4)
+		ON CONFLICT (provider, key) DO UPDATE SET title = excluded.title, title_hlc = excluded.title_hlc
+		WHERE excluded.title_hlc > tickets.title_hlc`
+	upsertTicketStatus = `INSERT INTO tickets (provider, key, status, status_hlc) VALUES (?1, ?2, ?3, ?4)
+		ON CONFLICT (provider, key) DO UPDATE SET status = excluded.status, status_hlc = excluded.status_hlc
+		WHERE excluded.status_hlc > tickets.status_hlc`
+	upsertPRState = `INSERT INTO pull_requests (provider, repo, number, state, state_hlc) VALUES (?1, ?2, ?3, ?4, ?5)
+		ON CONFLICT (provider, repo, number) DO UPDATE SET state = excluded.state, state_hlc = excluded.state_hlc
+		WHERE excluded.state_hlc > pull_requests.state_hlc`
+	insertTicketLink   = `INSERT OR IGNORE INTO ticket_links (id, task, provider, key, url, hlc) VALUES (?, ?, ?, ?, ?, ?)`
+	insertTicketUnlink = `INSERT OR IGNORE INTO ticket_unlinks (id, link, task, hlc) VALUES (?, ?, ?, ?)`
+	insertPRLink       = `INSERT OR IGNORE INTO pr_links (id, task, provider, repo, number, url, hlc) VALUES (?, ?, ?, ?, ?, ?, ?)`
+	insertPRUnlink     = `INSERT OR IGNORE INTO pr_unlinks (id, link, task, hlc) VALUES (?, ?, ?, ?)`
+	insertCommitLink   = `INSERT OR IGNORE INTO commit_links (id, task, repo, sha, hlc) VALUES (?, ?, ?, ?, ?)`
+	insertCommitUnlink = `INSERT OR IGNORE INTO commit_unlinks (id, link, task, hlc) VALUES (?, ?, ?, ?)`
+	upsertThreadSeen   = `INSERT INTO threads (harness, session, cwd, started_at, branch, path, repo, worktree, device, seen_hlc)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+		ON CONFLICT (harness, session) DO UPDATE SET
+			cwd = excluded.cwd, started_at = excluded.started_at, branch = excluded.branch,
+			path = excluded.path, repo = excluded.repo, worktree = excluded.worktree,
+			device = excluded.device, seen_hlc = excluded.seen_hlc
+		WHERE excluded.seen_hlc > threads.seen_hlc`
+	upsertThreadDismissed = `INSERT INTO threads (harness, session, dismissed, dismissed_hlc) VALUES (?1, ?2, ?3, ?4)
+		ON CONFLICT (harness, session) DO UPDATE SET dismissed = excluded.dismissed, dismissed_hlc = excluded.dismissed_hlc
+		WHERE excluded.dismissed_hlc > threads.dismissed_hlc`
+	insertSegment = `INSERT OR IGNORE INTO segments (id, task, harness, session, retroactive, hlc) VALUES (?, ?, ?, ?, ?, ?)`
+	upsertUsage   = `INSERT INTO usage (harness, session, segment_id, model, input_tokens, output_tokens,
+			cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, runtime_ms, cost_usd, hlc)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+		ON CONFLICT (harness, session, segment_id, model) DO UPDATE SET
+			input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
+			cache_read_tokens = excluded.cache_read_tokens, cache_write_tokens = excluded.cache_write_tokens,
+			cache_write_1h_tokens = excluded.cache_write_1h_tokens, runtime_ms = excluded.runtime_ms,
+			cost_usd = excluded.cost_usd, hlc = excluded.hlc
+		WHERE excluded.hlc > usage.hlc`
+	upsertSummary = `INSERT INTO summaries (harness, session, text, source, hlc) VALUES (?1, ?2, ?3, ?4, ?5)
+		ON CONFLICT (harness, session) DO UPDATE SET text = excluded.text, source = excluded.source, hlc = excluded.hlc
+		WHERE excluded.hlc > summaries.hlc`
+)
+
+// apply folds one event.
+func (f *folder) apply(e event.Event) error {
+	if e.Task == "" && needsTask(e.Type) {
+		return reject("missing task")
+	}
+	switch e.Type {
+	case event.TaskCreated:
+		p, err := decode[event.TaskCreatedData](e)
+		if err != nil {
+			return err
+		}
+		if err := f.exec(upsertTaskTitle, e.Task, p.Title, e.HLC); err != nil {
+			return err
+		}
+		return f.exec(upsertTaskCreated, e.Task, e.HLC)
+	case event.TaskRenamed:
+		p, err := decode[event.TaskRenamedData](e)
+		if err != nil {
+			return err
+		}
+		return f.exec(upsertTaskTitle, e.Task, p.Title, e.HLC)
+	case event.TaskClosed:
+		return f.exec(upsertTaskClosed, e.Task, 1, e.HLC)
+	case event.TaskReopened:
+		return f.exec(upsertTaskClosed, e.Task, 0, e.HLC)
+
+	case event.TicketLinked:
+		p, err := decode[event.TicketLinkedData](e)
+		if err != nil {
+			return err
+		}
+		return f.exec(insertTicketLink, e.ID, e.Task, p.Provider, p.Key, p.URL, e.HLC)
+	case event.TicketUnlinked:
+		p, err := decode[event.TicketUnlinkedData](e)
+		if err != nil {
+			return err
+		}
+		if p.Link == "" {
+			return reject("missing link")
+		}
+		return f.exec(insertTicketUnlink, e.ID, p.Link, e.Task, e.HLC)
+	case event.TicketRefreshed:
+		p, err := decode[event.TicketRefreshedData](e)
+		if err != nil {
+			return err
+		}
+		// Per-field last writer wins: an omitted field was not reported
+		// and leaves the field as it was.
+		if p.Title != "" {
+			if err := f.exec(upsertTicketTitle, p.Provider, p.Key, p.Title, e.HLC); err != nil {
+				return err
+			}
+		}
+		if p.Status != "" {
+			return f.exec(upsertTicketStatus, p.Provider, p.Key, p.Status, e.HLC)
+		}
+		return nil
+
+	case event.PRLinked:
+		p, err := decode[event.PRLinkedData](e)
+		if err != nil {
+			return err
+		}
+		return f.exec(insertPRLink, e.ID, e.Task, p.Provider, p.Repo, p.Number, p.URL, e.HLC)
+	case event.PRUnlinked:
+		p, err := decode[event.PRUnlinkedData](e)
+		if err != nil {
+			return err
+		}
+		if p.Link == "" {
+			return reject("missing link")
+		}
+		return f.exec(insertPRUnlink, e.ID, p.Link, e.Task, e.HLC)
+	case event.PRRefreshed:
+		p, err := decode[event.PRRefreshedData](e)
+		if err != nil {
+			return err
+		}
+		return f.exec(upsertPRState, p.Provider, p.Repo, p.Number, p.State, e.HLC)
+
+	case event.CommitLinked:
+		p, err := decode[event.CommitLinkedData](e)
+		if err != nil {
+			return err
+		}
+		return f.exec(insertCommitLink, e.ID, e.Task, p.Repo, p.SHA, e.HLC)
+	case event.CommitUnlinked:
+		p, err := decode[event.CommitUnlinkedData](e)
+		if err != nil {
+			return err
+		}
+		if p.Link == "" {
+			return reject("missing link")
+		}
+		return f.exec(insertCommitUnlink, e.ID, p.Link, e.Task, e.HLC)
+
+	case event.ThreadSeen:
+		p, err := decode[event.ThreadSeenData](e)
+		if err != nil {
+			return err
+		}
+		if err := checkThread(p.Harness, p.Session); err != nil {
+			return err
+		}
+		started := ""
+		if !p.StartedAt.IsZero() {
+			started = p.StartedAt.UTC().Format(time.RFC3339Nano)
+		}
+		return f.exec(upsertThreadSeen, p.Harness, p.Session, p.Cwd, started, p.Branch, p.Path, p.Repo, p.Worktree, e.Device, e.HLC)
+	case event.ThreadDismissed:
+		p, err := decode[event.ThreadDismissedData](e)
+		if err != nil {
+			return err
+		}
+		if err := checkThread(p.Harness, p.Session); err != nil {
+			return err
+		}
+		return f.exec(upsertThreadDismissed, p.Harness, p.Session, 1, e.HLC)
+	case event.ThreadRestored:
+		p, err := decode[event.ThreadRestoredData](e)
+		if err != nil {
+			return err
+		}
+		if err := checkThread(p.Harness, p.Session); err != nil {
+			return err
+		}
+		return f.exec(upsertThreadDismissed, p.Harness, p.Session, 0, e.HLC)
+
+	case event.SegmentStarted:
+		p, err := decode[event.SegmentStartedData](e)
+		if err != nil {
+			return err
+		}
+		if err := checkThread(p.Harness, p.Session); err != nil {
+			return err
+		}
+		return f.exec(insertSegment, e.ID, e.Task, p.Harness, p.Session, p.Retroactive, e.HLC)
+	case event.UsageReported:
+		p, err := decode[event.UsageReportedData](e)
+		if err != nil {
+			return err
+		}
+		if err := checkThread(p.Harness, p.Session); err != nil {
+			return err
+		}
+		return f.exec(upsertUsage, p.Harness, p.Session, p.Segment, p.Model, p.Input, p.Output,
+			p.CacheRead, p.CacheWrite, p.CacheWrite1h, p.RuntimeMs, p.CostUSD, e.HLC)
+	case event.SummaryWritten:
+		p, err := decode[event.SummaryWrittenData](e)
+		if err != nil {
+			return err
+		}
+		if err := checkThread(p.Harness, p.Session); err != nil {
+			return err
+		}
+		return f.exec(upsertSummary, p.Harness, p.Session, p.Text, p.Source, e.HLC)
+	}
+	// Reads skip unknown types, so this is a type added to event without a
+	// fold rule.
+	return reject("no fold rule for type %q", e.Type)
+}
+
+// needsTask reports whether events of type t carry a task in the envelope.
+func needsTask(t event.Type) bool {
+	switch t {
+	case event.ThreadSeen, event.ThreadDismissed, event.ThreadRestored, event.UsageReported, event.SummaryWritten:
+		return false
+	}
+	return true
+}
+
+func checkThread(harness, session string) error {
+	if harness == "" || session == "" {
+		return reject("missing harness or session")
+	}
+	return nil
+}
