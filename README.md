@@ -61,6 +61,17 @@ skein new Timezone fix --ticket BLA-740  # create and link at once
 
 A task is named by its full id or any unique suffix of 4 or more characters. Every command takes `--json`.
 
+Task resolution, which the harness hooks use, finds a session's task by itself: its own segment, else the branch or linked worktree it runs in, else a ticket key in the branch name. Ticket keys are only recognised for prefixes configured in `~/.skein/config.toml`:
+
+```toml
+[tickets]
+prefixes = { BLA = "linear", OPS = "jira" }
+
+[resolve]
+auto_create = true   # create "BLA-733: export csv" for feat/bla-733-export-csv when no task has the key
+ignore_branches = ["main", "master", "develop", "trunk", "HEAD"]
+```
+
 `skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
 
 ## The model in one picture
@@ -84,6 +95,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0006: Full-text search in the index](docs/adr/0006-full-text-search.md)
 - [ADR 0007: Task commands and short ids](docs/adr/0007-task-commands-and-short-ids.md)
 - [ADR 0008: Linking tickets, pull requests and commits](docs/adr/0008-linking-refs.md)
+- [ADR 0009: Resolving a session's task](docs/adr/0009-task-resolution.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 
 ## Development

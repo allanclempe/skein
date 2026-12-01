@@ -49,6 +49,8 @@ skein makes the **task** the first-class, local unit, linking many threads, tick
 3. the branch name contains a ticket key from a configured prefix → the task linked to that ticket, created if missing;
 4. otherwise the thread stays unattached.
 
+Only open tasks match, the most recently active one wins, shared branches (`main`, `master`, …) and the primary checkout never map by themselves, and ticket keys are recognised only for configured prefixes. See [ADR 0009](adr/0009-task-resolution.md).
+
 The hook injects one line of context, for example:
 
 ```

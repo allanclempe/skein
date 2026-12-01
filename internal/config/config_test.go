@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -150,5 +151,78 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 	}
 	if got := info.Mode().Perm(); got != want {
 		t.Errorf("%s mode = %o, want %o", path, got, want)
+	}
+}
+
+func TestResolveSettings(t *testing.T) {
+	home := t.TempDir()
+	if err := Save(home, &Config{Device: Device{ID: "laptop-7f3a"}}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(Path(home))
+	if strings.Contains(string(raw), "tickets") || strings.Contains(string(raw), "resolve") {
+		t.Errorf("default settings were written:\n%s", raw)
+	}
+	cfg, err := Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Resolve.AutoCreateEnabled() {
+		t.Error("auto_create is off by default")
+	}
+	if got := cfg.Resolve.IgnoredBranches(); !slices.Equal(got, DefaultIgnoreBranches) {
+		t.Errorf("ignored branches = %v", got)
+	}
+
+	data := `[device]
+id = "laptop-7f3a"
+
+[tickets]
+prefixes = { bla = "linear", OPS = "jira" }
+
+[resolve]
+auto_create = false
+ignore_branches = []
+`
+	if err := os.WriteFile(Path(home), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Resolve.AutoCreateEnabled() {
+		t.Error("auto_create = false is ignored")
+	}
+	if got := cfg.Resolve.IgnoredBranches(); got == nil || len(got) != 0 {
+		t.Errorf("ignore_branches = [] gives %#v, want an empty list", got)
+	}
+	if got := cfg.Tickets.TicketPrefixes(); len(got) != 2 || got["BLA"] != "linear" || got["OPS"] != "jira" {
+		t.Errorf("ticket prefixes = %v", got)
+	}
+
+	// Saved settings survive a round trip.
+	if err := Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Load(home)
+	if err != nil || again.Resolve.AutoCreateEnabled() || len(again.Tickets.Prefixes) != 2 {
+		t.Errorf("round trip = %+v, %v", again, err)
+	}
+}
+
+func TestValidateSettings(t *testing.T) {
+	for name, cfg := range map[string]Config{
+		"prefix with a dash":   {Tickets: Tickets{Prefixes: map[string]string{"BL-A": "linear"}}},
+		"prefix with a digit":  {Tickets: Tickets{Prefixes: map[string]string{"1BLA": "linear"}}},
+		"uppercase tracker":    {Tickets: Tickets{Prefixes: map[string]string{"BLA": "Linear"}}},
+		"empty tracker":        {Tickets: Tickets{Prefixes: map[string]string{"BLA": ""}}},
+		"prefixes by case":     {Tickets: Tickets{Prefixes: map[string]string{"BLA": "linear", "bla": "jira"}}},
+		"empty ignored branch": {Resolve: Resolve{IgnoreBranches: []string{"main", " "}}},
+	} {
+		cfg.Device.ID = "laptop-7f3a"
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("%s: Validate accepted %+v", name, cfg)
+		}
 	}
 }

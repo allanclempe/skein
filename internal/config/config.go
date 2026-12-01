@@ -1,5 +1,5 @@
 // Package config resolves skein's data directory and reads and writes its
-// config.toml, which holds the device identity.
+// config.toml, which holds the device identity and settings.
 package config
 
 import (
@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -34,7 +35,88 @@ var ErrNotInitialized = errors.New("skein is not initialized")
 
 // Config is the content of config.toml.
 type Config struct {
-	Device Device `toml:"device"`
+	Device  Device  `toml:"device"`
+	Tickets Tickets `toml:"tickets,omitempty"`
+	Resolve Resolve `toml:"resolve,omitempty"`
+}
+
+// Tickets configures how ticket keys are recognised.
+type Tickets struct {
+	// Prefixes maps a ticket key prefix (BLA, for BLA-733) to the tracker
+	// its tickets live in (linear). Only keys with a configured prefix are
+	// detected in branch names. Prefixes match in any case.
+	Prefixes map[string]string `toml:"prefixes,omitempty"`
+}
+
+// Resolve configures how a session's task is resolved.
+type Resolve struct {
+	// AutoCreate creates a task for a ticket key found in the branch when
+	// no open task is linked to it; nil means the default, true.
+	AutoCreate *bool `toml:"auto_create,omitempty"`
+	// IgnoreBranches are branches that never map to a task, by name or
+	// ticket key; nil means DefaultIgnoreBranches, an empty list none.
+	IgnoreBranches []string `toml:"ignore_branches,omitempty"`
+}
+
+// DefaultIgnoreBranches are the branches resolution ignores unless
+// [resolve] ignore_branches says otherwise: shared trunks and a detached
+// HEAD, which many unrelated tasks pass through.
+var DefaultIgnoreBranches = []string{"main", "master", "develop", "trunk", "HEAD"}
+
+// AutoCreateEnabled reports whether auto_create is on (the default).
+func (r Resolve) AutoCreateEnabled() bool {
+	return r.AutoCreate == nil || *r.AutoCreate
+}
+
+// IgnoredBranches returns the configured ignore_branches, or
+// DefaultIgnoreBranches when none is configured.
+func (r Resolve) IgnoredBranches() []string {
+	if r.IgnoreBranches == nil {
+		return slices.Clone(DefaultIgnoreBranches)
+	}
+	return r.IgnoreBranches
+}
+
+// TicketPrefixes returns the configured prefixes in upper case, each with
+// its tracker.
+func (t Tickets) TicketPrefixes() map[string]string {
+	out := make(map[string]string, len(t.Prefixes))
+	for prefix, provider := range t.Prefixes {
+		out[strings.ToUpper(prefix)] = provider
+	}
+	return out
+}
+
+var (
+	prefixPattern   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`)
+	providerPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+)
+
+// Validate reports the first invalid setting in cfg.
+func (cfg *Config) Validate() error {
+	if err := ValidateDeviceID(cfg.Device.ID); err != nil {
+		return err
+	}
+	seen := map[string]string{}
+	for prefix, provider := range cfg.Tickets.Prefixes {
+		if !prefixPattern.MatchString(prefix) {
+			return fmt.Errorf("invalid ticket prefix %q: use a letter followed by letters and digits", prefix)
+		}
+		if !providerPattern.MatchString(provider) {
+			return fmt.Errorf("invalid tracker %q for ticket prefix %s: use a lowercase name such as linear or jira", provider, prefix)
+		}
+		upper := strings.ToUpper(prefix)
+		if other, ok := seen[upper]; ok {
+			return fmt.Errorf("ticket prefixes %q and %q differ only in case", other, prefix)
+		}
+		seen[upper] = prefix
+	}
+	for _, b := range cfg.Resolve.IgnoreBranches {
+		if strings.TrimSpace(b) == "" {
+			return errors.New("ignore_branches holds an empty branch name")
+		}
+	}
+	return nil
 }
 
 // Device identifies this machine. Its id names the device's git ref and is
@@ -79,7 +161,7 @@ func EnsureHome(home string) error {
 
 // Load reads config.toml from home. It returns an error wrapping
 // ErrNotInitialized when the file does not exist, and an error when the
-// device id is invalid. Unknown keys are ignored.
+// device id or another setting is invalid. Unknown keys are ignored.
 func Load(home string) (*Config, error) {
 	var cfg Config
 	if _, err := toml.DecodeFile(Path(home), &cfg); err != nil {
@@ -88,7 +170,7 @@ func Load(home string) (*Config, error) {
 		}
 		return nil, fmt.Errorf("read %s: %w", Path(home), err)
 	}
-	if err := ValidateDeviceID(cfg.Device.ID); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", Path(home), err)
 	}
 	return &cfg, nil
@@ -97,7 +179,7 @@ func Load(home string) (*Config, error) {
 // Save writes cfg to config.toml in home atomically (temporary file, then
 // rename) with mode 0600, creating home when needed.
 func Save(home string, cfg *Config) error {
-	if err := ValidateDeviceID(cfg.Device.ID); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return err
 	}
 	if err := EnsureHome(home); err != nil {

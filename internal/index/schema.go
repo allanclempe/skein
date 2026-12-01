@@ -21,7 +21,7 @@ const FileName = "index.db"
 // SchemaVersion is the version of the schema below. Bump it whenever the
 // schema or the fold changes: an index of another version is rebuilt from
 // the log on the next Sync rather than migrated.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 // Path returns the index's path in the data directory home.
 func Path(home string) string {
@@ -176,6 +176,8 @@ CREATE TABLE segments (
 );
 CREATE INDEX segments_thread ON segments (harness, session, hlc);
 CREATE INDEX segments_task ON segments (task);
+CREATE INDEX threads_repo_branch ON threads (repo, branch);
+CREATE INDEX threads_worktree ON threads (device, worktree);
 
 CREATE TABLE usage (
 	harness               TEXT NOT NULL,

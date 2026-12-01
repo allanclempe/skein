@@ -88,8 +88,8 @@ func TestInspect(t *testing.T) {
 		t.Fatalf("Inspect outside a repo = %v", err)
 	}
 	run(t, dir, "init", "-q", "-b", "main")
-	if _, err := Inspect(ctx, dir); err == nil {
-		t.Fatal("Inspect of an empty repo without a remote succeeded")
+	if info, err := Inspect(ctx, dir); err == nil || errors.Is(err, ErrNotRepo) || info.Repo != "" || info.Branch != "main" {
+		t.Fatalf("Inspect of an empty repo without a remote = %+v, %v", info, err)
 	}
 
 	run(t, dir, "commit", "-q", "--allow-empty", "-m", "root")
@@ -104,7 +104,7 @@ func TestInspect(t *testing.T) {
 	}
 	wantLocal := "local:" + root[:12] + "/app"
 	top, _ := filepath.EvalSymlinks(dir)
-	if info.Repo != wantLocal || info.Branch != "main" || !sameDir(info.Worktree, top) {
+	if info.Repo != wantLocal || info.Branch != "main" || !sameDir(info.Worktree, top) || info.Linked {
 		t.Errorf("Inspect without a remote = %+v, want repo %s", info, wantLocal)
 	}
 
@@ -115,7 +115,7 @@ func TestInspect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Repo != wantLocal || info.Branch != "feature" {
+	if info.Repo != wantLocal || info.Branch != "feature" || !info.Linked || !sameDir(info.Worktree, wt) {
 		t.Errorf("Inspect of a linked worktree = %+v", info)
 	}
 

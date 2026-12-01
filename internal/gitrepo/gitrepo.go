@@ -31,20 +31,30 @@ type Info struct {
 	Worktree string
 	// Branch is the checked out branch, "" when HEAD is detached.
 	Branch string
+	// Linked is true in a linked worktree (git worktree add), whose git
+	// directory differs from the repository's common one, and false in
+	// the main worktree.
+	Linked bool
 }
 
-// Inspect returns the repo, worktree and branch of the git worktree dir is
-// in. It fails with an error wrapping ErrNotRepo outside a worktree, and
-// when the repository has neither a remote nor a commit to name it by.
+// Inspect returns the repo, worktree, branch and kind of worktree of the
+// git worktree dir is in. It fails with an error wrapping ErrNotRepo
+// outside a worktree. When the repository has neither a remote nor a
+// commit to name it by, it fails too but still returns the worktree,
+// branch and Linked, with Repo empty.
 func Inspect(ctx context.Context, dir string) (Info, error) {
-	top, err := git(ctx, dir, "rev-parse", "--show-toplevel")
-	if err != nil || top == "" {
+	out, err := git(ctx, dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir")
+	lines := strings.Split(out, "\n")
+	if err != nil || len(lines) != 3 || lines[0] == "" {
 		return Info{}, fmt.Errorf("%s: %w", dir, ErrNotRepo)
 	}
-	info := Info{Worktree: filepath.Clean(top)}
+	info := Info{
+		Worktree: filepath.Clean(lines[0]),
+		Linked:   filepath.Clean(lines[1]) != filepath.Clean(lines[2]),
+	}
 	info.Branch, _ = git(ctx, dir, "symbolic-ref", "--quiet", "--short", "HEAD")
 	if info.Repo, err = repoID(ctx, dir); err != nil {
-		return Info{}, err
+		return info, err
 	}
 	return info, nil
 }
