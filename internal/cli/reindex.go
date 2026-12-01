@@ -5,9 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/index"
-	"github.com/allanclempe/skein/internal/store"
 )
 
 func newReindexCmd(opts *options) *cobra.Command {
@@ -27,21 +25,14 @@ into it again, also when index.db is missing or corrupt.`,
 
 func runReindex(cmd *cobra.Command, opts *options) error {
 	ctx := cmd.Context()
-	home, err := config.ResolveHome(opts.home)
+	d, err := openData(ctx, opts)
 	if err != nil {
 		return err
 	}
-	s, err := store.Open(home)
-	if err != nil {
-		return err
-	}
-	ix, err := index.Open(ctx, index.Path(home))
-	if err != nil {
-		return err
-	}
-	defer ix.Close()
+	defer d.Close()
+	ix := d.index
 
-	res, err := ix.Rebuild(ctx, s)
+	res, err := ix.Rebuild(ctx, d.store)
 	if err != nil {
 		return err
 	}
@@ -62,6 +53,6 @@ func runReindex(cmd *cobra.Command, opts *options) error {
 		fmt.Fprintf(stderr, "skein: warning: not folded: %v\n", r)
 	}
 	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Reindexed %s: %d events, %d tasks, %d threads\n",
-		index.Path(home), res.Events, len(tasks), len(threads))
+		index.Path(d.home), res.Events, len(tasks), len(threads))
 	return err
 }

@@ -44,6 +44,18 @@ skein init                 # creates ~/.skein (or $SKEIN_HOME) with a generated 
 skein init --device laptop # or pick the device id yourself
 ```
 
+Work with tasks:
+
+```bash
+skein new Export invoices as CSV   # prints the task's short id, e.g. 1v6r4xna
+skein list                          # open tasks, newest first (--all, --closed, --ticket BLA-733, -q "invoice timezone", --limit 10)
+skein show 1v6r4xna                 # tickets, PRs, commits, threads, tokens and cost
+skein rename 4xna CSV invoice export
+skein close 1v6r4xna                # and skein reopen 1v6r4xna
+```
+
+A task is named by its full id or any unique suffix of 4 or more characters. Every command takes `--json`.
+
 `skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
 
 ## The model in one picture
@@ -65,6 +77,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0004: CLI and local storage](docs/adr/0004-cli-and-local-storage.md)
 - [ADR 0005: Folding the event log into the index](docs/adr/0005-index-fold.md)
 - [ADR 0006: Full-text search in the index](docs/adr/0006-full-text-search.md)
+- [ADR 0007: Task commands and short ids](docs/adr/0007-task-commands-and-short-ids.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 
 ## Development

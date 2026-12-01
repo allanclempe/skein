@@ -122,6 +122,14 @@ func (ix *Index) Tasks(ctx context.Context) ([]Task, error) {
 	return ix.tasks(ctx, "")
 }
 
+// TasksWithTicket returns the tasks with an active link to the ticket key,
+// oldest first. The key matches in any case; provider, when not empty,
+// restricts the match to that tracker.
+func (ix *Index) TasksWithTicket(ctx context.Context, provider, key string) ([]Task, error) {
+	return ix.tasks(ctx, `WHERE id IN (SELECT task FROM active_ticket_links
+		WHERE key = ?2 COLLATE NOCASE AND (?1 = '' OR provider = ?1))`, provider, key)
+}
+
 func (ix *Index) tasks(ctx context.Context, where string, args ...any) ([]Task, error) {
 	return query(ctx, ix.db, "tasks",
 		`SELECT id, title, closed, created_hlc FROM tasks `+where+` ORDER BY created_hlc = '', created_hlc, id`,
@@ -204,6 +212,23 @@ func (ix *Index) Threads(ctx context.Context, f ThreadFilter) ([]Thread, error) 
 	where := `WHERE (?1 = '' OR t.branch = ?1) AND (?2 = '' OR t.cwd = ?2) AND (?3 OR t.dismissed = 0)`
 	return query(ctx, ix.db, "threads", threadSelect+where+` ORDER BY t.started_at DESC, t.harness, t.session`,
 		[]any{f.Branch, f.Cwd, f.Dismissed}, scanThread)
+}
+
+// TaskThreads returns the threads with a segment on task, any segment and
+// not only their latest, dismissed ones included, newest first. A thread
+// whose thread.seen has not been folded yet has only its harness, session
+// and segment set.
+func (ix *Index) TaskThreads(ctx context.Context, task string) ([]Thread, error) {
+	return query(ctx, ix.db, "task threads",
+		`SELECT k.harness, k.session, coalesce(t.cwd, ''), coalesce(t.started_at, ''),
+			coalesce(t.branch, ''), coalesce(t.path, ''), coalesce(t.repo, ''),
+			coalesce(t.worktree, ''), coalesce(t.device, ''), coalesce(t.dismissed, 0),
+			coalesce(s.id, ''), coalesce(s.task, '')
+		FROM (SELECT DISTINCT harness, session FROM segments WHERE task = ?) k
+		LEFT JOIN threads t ON t.harness = k.harness AND t.session = k.session
+		LEFT JOIN thread_segments s ON s.harness = k.harness AND s.session = k.session
+		ORDER BY coalesce(t.started_at, '') DESC, k.harness, k.session`,
+		[]any{task}, scanThread)
 }
 
 // TaskUsage returns a task's usage per model, summed over its segments,
