@@ -44,6 +44,7 @@ type Config struct {
 	Tickets   Tickets `toml:"tickets,omitempty"`
 	Resolve   Resolve `toml:"resolve,omitempty"`
 	Summary   Summary `toml:"summary,omitempty"`
+	Inbox     Inbox   `toml:"inbox,omitempty"`
 	// Prices overrides the price table per model ([prices."<model>"]).
 	Prices map[string]ModelPrice `toml:"prices,omitempty"`
 	// PricesErr is why Load left out the [prices] overrides, which it does
@@ -164,6 +165,41 @@ func (s Summary) Idle() int {
 	return s.IdleMinutes
 }
 
+// Inbox configures triage of unattached threads (ADR 0023) and the
+// one-time nudge to attach a substantial one when a session stops
+// (ADR 0024).
+type Inbox struct {
+	// PromptMinCostUSD is the unclaimed cost in USD from which a stopping
+	// unattached session is asked once to attach; nil means
+	// DefaultPromptMinCostUSD.
+	PromptMinCostUSD *float64 `toml:"prompt_min_cost_usd,omitempty"`
+	// PromptMinTurns is the number of prompts from which it is asked,
+	// whatever its cost; nil means DefaultPromptMinTurns.
+	PromptMinTurns *int `toml:"prompt_min_turns,omitempty"`
+}
+
+// Inbox defaults.
+const (
+	DefaultPromptMinCostUSD = 0.25
+	DefaultPromptMinTurns   = 4
+)
+
+// MinCostUSD returns prompt_min_cost_usd, or its default.
+func (i Inbox) MinCostUSD() float64 {
+	if i.PromptMinCostUSD == nil {
+		return DefaultPromptMinCostUSD
+	}
+	return *i.PromptMinCostUSD
+}
+
+// MinTurns returns prompt_min_turns, or its default.
+func (i Inbox) MinTurns() int {
+	if i.PromptMinTurns == nil {
+		return DefaultPromptMinTurns
+	}
+	return *i.PromptMinTurns
+}
+
 // TicketPrefixes returns the configured prefixes in upper case, each with
 // its tracker.
 func (t Tickets) TicketPrefixes() map[string]string {
@@ -223,6 +259,12 @@ func (cfg *Config) validateSettings() error {
 	}
 	if cfg.Summary.IdleMinutes < 0 {
 		return fmt.Errorf("invalid summary idle_minutes %d: use 1 or more", cfg.Summary.IdleMinutes)
+	}
+	if v := cfg.Inbox.PromptMinCostUSD; v != nil && (*v < 0 || math.IsNaN(*v) || math.IsInf(*v, 0)) {
+		return fmt.Errorf("invalid inbox prompt_min_cost_usd %v: use a number of USD, 0 or more", *v)
+	}
+	if v := cfg.Inbox.PromptMinTurns; v != nil && *v < 1 {
+		return fmt.Errorf("invalid inbox prompt_min_turns %d: use 1 or more", *v)
 	}
 	if cfg.PricesURL != "" {
 		if err := ValidatePricesURL(cfg.PricesURL); err != nil {

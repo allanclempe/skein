@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/allanclempe/skein/internal/event"
+	"github.com/allanclempe/skein/internal/index"
 	"github.com/allanclempe/skein/internal/scanner"
 	"github.com/allanclempe/skein/internal/scanner/claude"
 	"github.com/allanclempe/skein/internal/scanner/codex"
@@ -144,11 +147,23 @@ func RecordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 			rep.ModTime = mod
 		}
 	}
+	// What the triage nudge of the next Stop reads (ADR 0024): the turns
+	// and edited files, as `skein inbox` would read them.
+	local := index.ThreadLocal{Harness: in.Harness, Session: rep.Session}
+	if info, err := os.Stat(transcript); err == nil && rep.Digest != nil {
+		turns := rep.Digest.Turns
+		local.Files, local.Turns, local.SourceMtime = slices.Clone(rep.Digest.Files), &turns, info.ModTime()
+	}
 	runner := scanner.NewRunner(d.Store, d.Index, d.Home)
 	runner.Summarize = summarize
 	res, err := runner.Report(ctx, []scanner.SessionReport{rep})
 	if err != nil {
 		return out, err
+	}
+	if local.Turns != nil && local.Session != "" {
+		if err := d.Index.PutThreadLocal(ctx, local); err != nil {
+			return out, err
+		}
 	}
 	out.Events = res.Events
 	for _, s := range res.Sources {

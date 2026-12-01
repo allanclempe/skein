@@ -360,6 +360,17 @@ func additionalContext(native, context string) []byte {
 	return append(b, '\n')
 }
 
+// systemMessage renders a message for the user as {"systemMessage": ...}.
+func systemMessage(msg string) []byte {
+	b, err := json.Marshal(struct {
+		SystemMessage string `json:"systemMessage"`
+	}{msg})
+	if err != nil {
+		return nil
+	}
+	return append(b, '\n')
+}
+
 func scopeOrUser(s Scope) Scope {
 	if s == "" {
 		return ScopeUser

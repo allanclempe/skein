@@ -168,9 +168,17 @@ func (c Claude) Decode(native string, raw []byte) (HookInput, error) {
 }
 
 // Encode implements Harness: on the events whose output Claude Code passes
-// on to the model, the context as hookSpecificOutput.additionalContext;
-// nothing otherwise.
+// on to the model, the context as hookSpecificOutput.additionalContext; on
+// Stop, the system message as systemMessage, which Claude Code shows the
+// user without blocking the stop or starting another turn; nothing
+// otherwise.
 func (Claude) Encode(in HookInput, out HookOutput) []byte {
+	if in.Event == EventStop {
+		if out.SystemMessage == "" {
+			return nil
+		}
+		return systemMessage(out.SystemMessage)
+	}
 	if out.Context == "" || (in.Event != EventSessionStart && in.Event != EventPrompt) {
 		return nil
 	}

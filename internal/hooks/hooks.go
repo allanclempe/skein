@@ -60,6 +60,10 @@ type HookOutput struct {
 	// Context is text for the agent to see, on the events whose harness
 	// passes hook output on as context; "" adds nothing.
 	Context string `json:"context,omitempty"`
+	// SystemMessage is a line for the user to see, not the agent, on the
+	// events whose harness shows one (Claude Code's Stop); "" adds
+	// nothing.
+	SystemMessage string `json:"system_message,omitempty"`
 }
 
 // Scope is which settings file of a harness an installer patches.
@@ -410,8 +414,11 @@ type Capture struct {
 	Spawn func(in HookInput) error
 	// Log receives what handlers recover from without failing.
 	Log *Logger
-	// Now is time.Now, replaced in tests; it times the summary debounce.
+	// Now is time.Now, replaced in tests; it times the summary debounce
+	// and stamps the nudge.
 	Now func() time.Time
+	// NudgeBudget bounds the nudge on Stop; 0 means NudgeBudget.
+	NudgeBudget time.Duration
 
 	once    sync.Once
 	tickets *TicketMatcher
@@ -419,13 +426,14 @@ type Capture struct {
 
 // Dispatcher routes the normalized events to c's handlers: SessionStart
 // resolves and records the session, a prompt suggests the tasks of the
-// ticket keys it names, and Stop and SessionEnd hand the transcript to a
+// ticket keys it names, Stop nudges once to attach a substantial
+// unattached session, and Stop and SessionEnd hand the transcript to a
 // detached worker.
 func (c *Capture) Dispatcher() *Dispatcher {
 	d := NewDispatcher()
 	d.Handle(EventSessionStart, c.SessionStart)
 	d.Handle(EventPrompt, c.Prompt)
-	d.Handle(EventStop, c.Detach)
+	d.Handle(EventStop, c.Stop)
 	d.Handle(EventSessionEnd, c.Detach)
 	return d
 }

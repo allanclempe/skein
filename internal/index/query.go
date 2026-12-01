@@ -454,6 +454,9 @@ type UsageFilter struct {
 	// SinceHLC keeps the usage whose latest report is at or after this HLC
 	// (or HLC prefix, such as a zero-padded wall time in milliseconds).
 	SinceHLC string
+	// Harness and Session, when Session is set, keep one thread's usage.
+	Harness string
+	Session string
 }
 
 // UsageRow is usage summed per task, thread and model, split by whether
@@ -487,9 +490,10 @@ func (ix *Index) UsageRows(ctx context.Context, f UsageFilter) ([]UsageRow, erro
 			sum(runtime_ms), sum(cost_usd)
 		FROM attributed_usage
 		WHERE (?1 = '' OR task = ?1) AND (?2 = '' OR hlc >= ?2)
+			AND (?4 = '' OR (harness = ?3 AND session = ?4))
 		GROUP BY coalesce(task, ''), harness, session, model, cost_usd IS NULL
 		ORDER BY 1, harness, session, model, cost_usd IS NULL`,
-		[]any{f.Task, f.SinceHLC}, func(r *sql.Rows) (UsageRow, error) {
+		[]any{f.Task, f.SinceHLC, f.Harness, f.Session}, func(r *sql.Rows) (UsageRow, error) {
 			var u UsageRow
 			var cost sql.NullFloat64
 			err := r.Scan(&u.Task, &u.Harness, &u.Session, &u.Model, &u.Input, &u.Output, &u.CacheRead,

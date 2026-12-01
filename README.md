@@ -70,6 +70,14 @@ skein inbox attach <session> 4xna    # attach one thread to a task
 
 Threads are grouped by a shared feature branch, the files they edited, similar summaries, the same repository and close start times; a proposal's ID is made from its threads, so it never names a different group after new threads arrive. Attaching counts the usage the threads reported before they had a task toward it ([ADR 0023](docs/adr/0023-inbox-triage.md)).
 
+With the hooks installed, a Claude Code session that is on no task is asked once, when it stops, to attach itself: once its cost reaches $0.25 or it has 4 prompts, Claude Code shows `[skein] This session is on no task (~$0.42, 6 turns). Likely "Invoice export": skein inbox attach <session> 4xna` (or `skein inbox` when no open task matches). It never blocks the session, attaches nothing itself, and lags one turn behind, since it reads what the previous stop recorded. Codex sessions are not asked ([ADR 0024](docs/adr/0024-attach-nudge.md)):
+
+```toml
+[inbox]
+prompt_min_cost_usd = 0.25   # ask once the session's unattached cost reaches this
+prompt_min_turns = 4         # or once it has this many prompts
+```
+
 `--ticket` takes `provider:key`, a bare key or a Linear or Jira issue URL; `--pr` a pull request URL, `owner/repo#N` or `#N`; `--commit` a SHA, `HEAD`, a branch or `<repo>@<sha>`. `#N` and bare commits refer to the git repository you run in, or to `--repo`.
 
 A task is named by its full id or any unique suffix of 4 or more characters. Every command takes `--json`.
@@ -119,7 +127,7 @@ What the hooks capture, the same for Claude Code and Codex ([ADR 0017](docs/adr/
 
 - **session start** records the thread and resolves its task in-process, as `skein resolve` does (resume and compact add nothing twice), and gives the agent the task's context line and its session id, `session:<id>`, or `[skein] No task for this session yet (session:<id>)`.
 - **prompt submit** looks for configured ticket keys in the prompt, in memory; with none it returns at once without opening the index. For a key it suggests the key's task when the session is on another one. It only suggests: nothing is recorded, and prompts are never stored or logged.
-- **stop** and **session end** hand the transcript to a detached worker and return at once (for Codex, the worker finds the rollout by session id when the hook is given no transcript path). The worker re-reads the transcript when its size or modification time changed (sharing `scan-state.json` with `skein scan`), splits the usage at the thread's task switches and writes `usage.reported` for the totals that changed.
+- **stop** may ask once to attach a substantial session that is on no task (see triage above), then, with **session end**, hands the transcript to a detached worker and returns at once (for Codex, the worker finds the rollout by session id when the hook is given no transcript path). The worker re-reads the transcript when its size or modification time changed (sharing `scan-state.json` with `skein scan`), splits the usage at the thread's task switches, writes `usage.reported` for the totals that changed and keeps the turn count the next stop reads.
 - **handoff summaries:** the same worker writes a short summary of the session (`summary.written`), offline and free: its last substantive answers, else its title or first prompt, and the files it edited, at most 320 characters, with API keys, tokens, passwords, URL credentials and private keys replaced by `[REDACTED]`. After stop it is refreshed at most once a minute; session end writes the final one. The next session on the task sees it as `last: "..."`, and `skein list -q` and the MCP tools search it. `skein scan` backfills summaries for sessions idle for 5 minutes, and never replaces a summary an LLM wrote ([ADR 0020](docs/adr/0020-handoff-summaries.md)):
 
 ```toml
@@ -173,6 +181,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0021: Linking commits by their Skein-Task trailers](docs/adr/0021-commit-trailers.md)
 - [ADR 0022: Opt-in git hooks that add Skein-Task trailers](docs/adr/0022-git-hooks.md)
 - [ADR 0023: Triaging unattached threads in batches](docs/adr/0023-inbox-triage.md)
+- [ADR 0024: A one-time nudge to attach a substantial unattached session](docs/adr/0024-attach-nudge.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 

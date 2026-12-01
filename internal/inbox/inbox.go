@@ -134,37 +134,55 @@ func (s *Service) load(ctx context.Context) (snapshot, error) {
 	if err != nil {
 		return snap, err
 	}
-	summaries, err := s.index.Summaries(ctx)
+	input, local, err := s.inputs(ctx)
 	if err != nil {
 		return snap, err
 	}
-	if snap.local, err = s.index.ThreadLocals(ctx); err != nil {
-		return snap, err
-	}
-	input := func(t index.Thread) ThreadInput {
-		k := index.ThreadKey{Harness: t.Harness, Session: t.Session}
-		return ThreadInput{
-			Harness: t.Harness, Session: t.Session, Repo: t.Repo, Cwd: t.Cwd, Worktree: t.Worktree,
-			Branch: t.Branch, StartedAt: t.StartedAt, Summary: summaries[k], Files: snap.local[k].Files,
-		}
-	}
+	snap.local = local
 	snap.threads = threads
 	for _, t := range threads {
 		snap.inputs = append(snap.inputs, input(t))
 	}
+	snap.tasks, snap.taskIn, snap.short, err = s.openTasks(ctx, input)
+	return snap, err
+}
 
+// inputs returns how a thread of the index becomes the input of Propose,
+// with its summary and the files this device saw it edit, and the
+// thread_local rows that come from.
+func (s *Service) inputs(ctx context.Context) (func(index.Thread) ThreadInput, map[index.ThreadKey]index.ThreadLocal, error) {
+	summaries, err := s.index.Summaries(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	local, err := s.index.ThreadLocals(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return func(t index.Thread) ThreadInput {
+		k := index.ThreadKey{Harness: t.Harness, Session: t.Session}
+		return ThreadInput{
+			Harness: t.Harness, Session: t.Session, Repo: t.Repo, Cwd: t.Cwd, Worktree: t.Worktree,
+			Branch: t.Branch, StartedAt: t.StartedAt, Summary: summaries[k], Files: local[k].Files,
+		}
+	}, local, nil
+}
+
+// openTasks returns the open tasks with their inputs to Propose, in the
+// same order, and the short ids of every task.
+func (s *Service) openTasks(ctx context.Context, input func(index.Thread) ThreadInput) ([]index.Task, []TaskInput, map[string]string, error) {
 	all, err := s.index.Tasks(ctx)
 	if err != nil {
-		return snap, err
+		return nil, nil, nil, err
 	}
 	ids := make([]string, len(all))
 	for i, t := range all {
 		ids[i] = t.ID
 	}
-	snap.short = taskid.Shorten(ids)
+	short := taskid.Shorten(ids)
 	docs, err := s.index.OpenTaskDocs(ctx)
 	if err != nil {
-		return snap, err
+		return nil, nil, nil, err
 	}
 	docOf := make(map[string]index.TaskDoc, len(docs))
 	for _, d := range docs {
@@ -172,32 +190,59 @@ func (s *Service) load(ctx context.Context) (snapshot, error) {
 	}
 	taskThreads, err := s.index.OpenTaskThreads(ctx)
 	if err != nil {
-		return snap, err
+		return nil, nil, nil, err
 	}
 	threadsOf := map[string][]ThreadInput{}
 	for _, tt := range taskThreads {
 		threadsOf[tt.Task] = append(threadsOf[tt.Task], input(tt.Thread))
 	}
+	var tasks []index.Task
+	var taskIn []TaskInput
 	for _, t := range all {
 		if t.Closed {
 			continue
 		}
 		links, err := s.index.TicketLinks(ctx, t.ID)
 		if err != nil {
-			return snap, err
+			return nil, nil, nil, err
 		}
 		var keys []string
 		for _, l := range links {
 			keys = append(keys, l.Key)
 		}
 		d := docOf[t.ID]
-		snap.tasks = append(snap.tasks, t)
-		snap.taskIn = append(snap.taskIn, TaskInput{
+		tasks = append(tasks, t)
+		taskIn = append(taskIn, TaskInput{
 			ID: t.ID, Title: t.Title, Text: d.TicketTitles + "\n" + d.Summaries,
 			Tickets: keys, Threads: threadsOf[t.ID],
 		})
 	}
-	return snap, nil
+	return tasks, taskIn, short, nil
+}
+
+// MatchThread returns the open task the thread th alone likely belongs to,
+// with the same features and threshold as List, or nil when none reaches
+// MatchThreshold. It reads the index as it is, without syncing it or
+// reading transcripts, so it is fast enough for a Stop hook (SKE-27).
+// Text similarity is weighted over th and the open tasks only, rather
+// than over every unattached thread, so a borderline match can differ
+// from the one List proposes for th's group.
+func (s *Service) MatchThread(ctx context.Context, th index.Thread) (*TaskMatch, error) {
+	input, _, err := s.inputs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tasks, taskIn, short, err := s.openTasks(ctx, input)
+	if err != nil || len(tasks) == 0 {
+		return nil, err
+	}
+	groups := Propose([]ThreadInput{input(th)}, taskIn, s.opts)
+	if len(groups) == 0 || groups[0].Match == nil {
+		return nil, nil
+	}
+	m := groups[0].Match
+	t := tasks[m.Task]
+	return &TaskMatch{ID: t.ID, ShortID: short[t.ID], Title: t.Title, Scores: m.Scores, Reasons: m.Reasons}, nil
 }
 
 // propose computes the groups of snap.

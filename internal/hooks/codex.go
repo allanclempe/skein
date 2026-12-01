@@ -310,7 +310,8 @@ func (c Codex) Decode(native string, raw []byte) (HookInput, error) {
 // Encode implements Harness: the context as
 // hookSpecificOutput.additionalContext on SessionStart and
 // UserPromptSubmit, nothing otherwise (Stop would need JSON, and empty
-// output with exit 0 is success).
+// output with exit 0 is success). A system message is dropped: the
+// recorded contract does not show Codex rendering one on Stop (ADR 0024).
 func (Codex) Encode(in HookInput, out HookOutput) []byte {
 	if out.Context == "" || (in.Event != EventSessionStart && in.Event != EventPrompt) {
 		return nil

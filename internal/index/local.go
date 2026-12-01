@@ -45,6 +45,9 @@ type ThreadLocal struct {
 	Turns *int
 	// SourceMtime is the transcript's modification time when it was read.
 	SourceMtime time.Time
+	// AttachPromptedAt is when the user was asked to attach the thread
+	// (SKE-27); zero until then. PutThreadLocal never changes it.
+	AttachPromptedAt time.Time
 }
 
 // ThreadKey names a thread.
@@ -53,27 +56,7 @@ type ThreadKey struct{ Harness, Session string }
 // ThreadLocals returns every thread_local row by thread.
 func (ix *Index) ThreadLocals(ctx context.Context) (map[ThreadKey]ThreadLocal, error) {
 	rows, err := query(ctx, ix.db, "thread local",
-		`SELECT harness, session, touched_files_json, turn_count, source_mtime FROM thread_local`,
-		nil, func(r *sql.Rows) (ThreadLocal, error) {
-			var (
-				l     ThreadLocal
-				files string
-				turns sql.NullInt64
-				mtime string
-			)
-			if err := r.Scan(&l.Harness, &l.Session, &files, &turns, &mtime); err != nil {
-				return l, err
-			}
-			// A row that does not decode is treated as holding no files; the
-			// next read of the transcript rewrites it.
-			_ = json.Unmarshal([]byte(files), &l.Files)
-			if turns.Valid {
-				n := int(turns.Int64)
-				l.Turns = &n
-			}
-			l.SourceMtime, _ = time.Parse(time.RFC3339Nano, mtime)
-			return l, nil
-		})
+		threadLocalSelect, nil, scanThreadLocal)
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +65,62 @@ func (ix *Index) ThreadLocals(ctx context.Context) (map[ThreadKey]ThreadLocal, e
 		out[ThreadKey{l.Harness, l.Session}] = l
 	}
 	return out, nil
+}
+
+const threadLocalSelect = `SELECT harness, session, touched_files_json, turn_count, source_mtime,
+	coalesce(attach_prompted_at, '') FROM thread_local `
+
+func scanThreadLocal(r *sql.Rows) (ThreadLocal, error) {
+	var (
+		l               ThreadLocal
+		files           string
+		turns           sql.NullInt64
+		mtime, prompted string
+	)
+	if err := r.Scan(&l.Harness, &l.Session, &files, &turns, &mtime, &prompted); err != nil {
+		return l, err
+	}
+	// A row that does not decode is treated as holding no files; the next
+	// read of the transcript rewrites it.
+	_ = json.Unmarshal([]byte(files), &l.Files)
+	if turns.Valid {
+		n := int(turns.Int64)
+		l.Turns = &n
+	}
+	l.SourceMtime, _ = time.Parse(time.RFC3339Nano, mtime)
+	l.AttachPromptedAt, _ = time.Parse(time.RFC3339Nano, prompted)
+	return l, nil
+}
+
+// ThreadLocalOf returns the thread_local row of (harness, session); ok is
+// false when there is none.
+func (ix *Index) ThreadLocalOf(ctx context.Context, harness, session string) (l ThreadLocal, ok bool, err error) {
+	rows, err := query(ctx, ix.db, "thread local", threadLocalSelect+`WHERE harness = ? AND session = ?`,
+		[]any{harness, session}, scanThreadLocal)
+	if err != nil || len(rows) == 0 {
+		return ThreadLocal{}, false, err
+	}
+	return rows[0], true, nil
+}
+
+// MarkAttachPrompted records that the user was asked at at to attach the
+// thread (harness, session), unless they already were: it reports whether
+// it set attach_prompted_at, so of concurrent callers exactly one asks.
+// A thread without a thread_local row gets one with nothing read yet.
+func (ix *Index) MarkAttachPrompted(ctx context.Context, harness, session string, at time.Time) (bool, error) {
+	res, err := ix.db.ExecContext(ctx, `INSERT INTO thread_local (harness, session, attach_prompted_at)
+		VALUES (?1, ?2, ?3)
+		ON CONFLICT (harness, session) DO UPDATE SET attach_prompted_at = excluded.attach_prompted_at
+		WHERE thread_local.attach_prompted_at IS NULL`,
+		harness, session, at.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false, wrap("mark attach prompted", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, wrap("mark attach prompted", err)
+	}
+	return n > 0, nil
 }
 
 // PutThreadLocal records what was read from a thread's transcript,
@@ -118,6 +157,19 @@ func (ix *Index) UnattachedThreads(ctx context.Context) ([]Thread, error) {
 	return query(ctx, ix.db, "unattached threads", threadSelect+`WHERE t.seen_hlc <> '' AND t.dismissed = 0
 		AND NOT EXISTS (SELECT 1 FROM segments g WHERE g.harness = t.harness AND g.session = t.session)
 		ORDER BY t.harness, t.session`, nil, scanThread)
+}
+
+// UnattachedThread returns the thread (harness, session) when triage
+// offers it, as UnattachedThreads selects them; ok is false otherwise.
+func (ix *Index) UnattachedThread(ctx context.Context, harness, session string) (t Thread, ok bool, err error) {
+	threads, err := query(ctx, ix.db, "unattached thread", threadSelect+`WHERE t.harness = ?1 AND t.session = ?2
+		AND t.seen_hlc <> '' AND t.dismissed = 0
+		AND NOT EXISTS (SELECT 1 FROM segments g WHERE g.harness = t.harness AND g.session = t.session)`,
+		[]any{harness, session}, scanThread)
+	if err != nil || len(threads) == 0 {
+		return Thread{}, false, err
+	}
+	return threads[0], true, nil
 }
 
 // TaskThread is a thread with a segment on a task.

@@ -252,7 +252,8 @@ func TestDetachSpawnsWorkerWithoutPrompt(t *testing.T) {
 			t.Errorf("%s: %+v, %v", ev, out, err)
 		}
 	}
-	if len(f.spawned) != 2 || f.opened != 0 {
+	// Only Stop's nudge opens the index.
+	if len(f.spawned) != 2 || f.opened != 1 {
 		t.Fatalf("spawned %d, opened %d", len(f.spawned), f.opened)
 	}
 	// No transcript, no worker.

@@ -313,3 +313,20 @@ func (s *Service) UnclaimedSpend(ctx context.Context) (map[ThreadRef]Spend, erro
 	}
 	return out, nil
 }
+
+// UnclaimedThreadSpend returns the usage of the thread th that no task
+// claims, priced at read time, as UnclaimedSpend does for every thread but
+// reading only th's rows; zero when it has none.
+func (s *Service) UnclaimedThreadSpend(ctx context.Context, th ThreadRef) (Spend, error) {
+	rows, err := s.usage(ctx, index.UsageFilter{Harness: th.Harness, Session: th.Session})
+	if err != nil {
+		return Spend{}, err
+	}
+	var out Spend
+	for _, r := range rows {
+		if r.Task == "" {
+			out.Add(r.Spend)
+		}
+	}
+	return out, nil
+}

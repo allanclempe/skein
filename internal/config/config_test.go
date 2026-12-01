@@ -228,6 +228,9 @@ func TestValidateSettings(t *testing.T) {
 		"unknown summary mode": {Summary: Summary{Mode: "llm"}},
 		"tiny summary":         {Summary: Summary{MaxChars: 10}},
 		"negative idle":        {Summary: Summary{IdleMinutes: -1}},
+		"negative prompt cost": {Inbox: Inbox{PromptMinCostUSD: ptr(-0.1)}},
+		"NaN prompt cost":      {Inbox: Inbox{PromptMinCostUSD: ptr(math.NaN())}},
+		"zero prompt turns":    {Inbox: Inbox{PromptMinTurns: intPtr(0)}},
 	} {
 		cfg.Device.ID = "laptop-7f3a"
 		if err := cfg.Validate(); err == nil {
@@ -237,6 +240,39 @@ func TestValidateSettings(t *testing.T) {
 }
 
 func ptr(v float64) *float64 { return &v }
+
+func intPtr(v int) *int { return &v }
+
+func TestInboxSettings(t *testing.T) {
+	var i Inbox
+	if i.MinCostUSD() != 0.25 || i.MinTurns() != 4 {
+		t.Errorf("defaults = %v %d", i.MinCostUSD(), i.MinTurns())
+	}
+	home := t.TempDir()
+	if err := Save(home, &Config{Device: Device{ID: "laptop-7f3a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(Path(home)); strings.Contains(string(raw), "inbox") || strings.Contains(string(raw), "prompt_") {
+		t.Errorf("default inbox settings were written:\n%s", raw)
+	}
+	data := "[device]\nid = \"laptop-7f3a\"\n\n[inbox]\nprompt_min_cost_usd = 0\nprompt_min_turns = 10\n"
+	if err := os.WriteFile(Path(home), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Inbox.MinCostUSD() != 0 || cfg.Inbox.MinTurns() != 10 {
+		t.Errorf("inbox = %+v", cfg.Inbox)
+	}
+	if err := os.WriteFile(Path(home), []byte("[device]\nid = \"laptop-7f3a\"\n\n[inbox]\nprompt_min_turns = 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(home); err == nil || !strings.Contains(err.Error(), "prompt_min_turns") {
+		t.Errorf("Load accepted prompt_min_turns = 0: %v", err)
+	}
+}
 
 func TestSummarySettings(t *testing.T) {
 	var s Summary
