@@ -160,6 +160,14 @@ func ResolveCommit(ctx context.Context, dir, rev string) (string, error) {
 	return sha, nil
 }
 
+// Git runs git with args in the repository dir is in, as the rest of this
+// package does: isolated from the repository variables of a calling git
+// (such as GIT_DIR in a git hook), without terminal prompts. It returns the
+// output with surrounding whitespace trimmed.
+func Git(ctx context.Context, dir string, args ...string) (string, error) {
+	return git(ctx, dir, args...)
+}
+
 // git runs git in dir, isolated from the repository variables of a calling
 // git (such as GIT_DIR in a hook), and returns its trimmed output.
 func git(ctx context.Context, dir string, args ...string) (string, error) {

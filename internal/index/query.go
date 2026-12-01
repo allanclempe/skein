@@ -180,6 +180,39 @@ func (ix *Index) CommitLinks(ctx context.Context, task string) ([]CommitLink, er
 		})
 }
 
+// CommitKey is the natural key of a commit link within one repo.
+type CommitKey struct {
+	Task string
+	SHA  string
+}
+
+// CommitLinkHistory returns every (task, sha) that has ever been linked in
+// repo, unlinked or not: true while at least one of its links is active,
+// false once every one was unlinked. Writers that infer links (commit
+// trailer scans) check it so they never link again what a person unlinked.
+func (ix *Index) CommitLinkHistory(ctx context.Context, repo string) (map[CommitKey]bool, error) {
+	type seen struct {
+		key    CommitKey
+		active bool
+	}
+	rows, err := query(ctx, ix.db, "commit link history",
+		`SELECT l.task, l.sha, max(NOT EXISTS (SELECT 1 FROM commit_unlinks u WHERE u.link = l.id))
+		FROM commit_links l WHERE l.repo = ? GROUP BY l.task, l.sha`,
+		[]any{repo}, func(r *sql.Rows) (seen, error) {
+			var v seen
+			err := r.Scan(&v.key.Task, &v.key.SHA, &v.active)
+			return v, err
+		})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[CommitKey]bool, len(rows))
+	for _, v := range rows {
+		out[v.key] = v.active
+	}
+	return out, nil
+}
+
 const threadSelect = `SELECT t.harness, t.session, t.cwd, t.started_at, t.branch, t.path, t.repo,
 	t.worktree, t.device, t.dismissed, coalesce(s.id, ''), coalesce(s.task, '')
 	FROM threads t

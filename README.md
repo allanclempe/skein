@@ -119,6 +119,8 @@ idle_minutes = 5     # how long a session must be idle before skein scan summari
 
 `skein mcp` is an MCP server for agents: they find tasks, read their threads' handoff summaries, start a task or switch their session to one, link tickets and get the command that resumes a thread. Register it once with `claude mcp add -s user skein -- skein mcp` or `codex mcp add skein -- skein mcp`; see [docs/mcp.md](docs/mcp.md) and [ADR 0019](docs/adr/0019-mcp-server.md).
 
+Commits link to tasks by a `Skein-Task: <task id>` trailer (the full id, or a unique short id; several trailers link a commit to several tasks). `skein commits scan` links the commits of the current repository's history that carry one (`--all` for every branch, `--since 2026-11-01`, `--repo <dir>`); running it again writes nothing, and a commit you unlinked with `skein unlink --commit` is never linked again. `skein hook git post-commit` does the same for the commit just made, silently and always exiting 0, for a `.git/hooks/post-commit` you set up ([ADR 0021](docs/adr/0021-commit-trailers.md)).
+
 `skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
 
 ## The model in one picture
@@ -154,6 +156,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0018: Codex hooks and live capture](docs/adr/0018-codex-live-capture.md)
 - [ADR 0019: MCP server](docs/adr/0019-mcp-server.md)
 - [ADR 0020: Offline handoff summaries](docs/adr/0020-handoff-summaries.md)
+- [ADR 0021: Linking commits by their Skein-Task trailers](docs/adr/0021-commit-trailers.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 

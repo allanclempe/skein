@@ -42,6 +42,9 @@ detached worker (--worker) that records the session's usage from its
 transcript, which for Codex is looked up by session id when the input names
 none (ADR 0017, ADR 0018).
 
+` + "`skein hook git post-commit`" + ` links the commit just made to the tasks its
+Skein-Task trailers name (ADR 0021).
+
 It always exits 0 and prints nothing when anything goes wrong: errors, panics
 and timeouts go to hook.log in the data directory. Before ` + "`skein init`" + ` it
 does nothing at all.`,
@@ -53,6 +56,7 @@ does nothing at all.`,
 			return nil
 		},
 	}
+	cmd.AddCommand(newHookGitCmd(opts))
 	cmd.Flags().BoolVar(&f.worker, "worker", false, "run the detached work of the event (started by the hook itself)")
 	cmd.Flags().StringVar(&f.payload, "payload-b64", "", "the worker's input")
 	_ = cmd.Flags().MarkHidden("worker")
