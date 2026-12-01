@@ -99,6 +99,8 @@ cache_write = 5
 cache_write_1h = 8
 ```
 
+`skein hooks install` sets Claude Code up to run skein's hooks on session start, prompt submit, stop and session end, in `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR` when set), or with `--scope project|local` in the project's `.claude/settings.json` or `.claude/settings.local.json`. It keeps every other setting and hook, updates its own entries in place when run again, and `skein hooks uninstall` removes only them; `skein hooks status` shows what is installed, `--dry-run` writes nothing. Hooks run bare `skein` when it is on `PATH`, else this executable's path (`--binary` to choose). A hook never fails the session: it always exits 0, prints nothing on error, logs to `~/.skein/hook.log`, and does nothing before `skein init` ([ADR 0016](docs/adr/0016-hook-framework.md)). For now the hooks record nothing yet.
+
 `skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
 
 ## The model in one picture
@@ -128,6 +130,8 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0012: Claude Code transcripts](docs/adr/0012-claude-code-transcripts.md)
 - [ADR 0013: Codex rollouts](docs/adr/0013-codex-rollouts.md)
 - [ADR 0014: Model price table](docs/adr/0014-model-price-table.md)
+- [ADR 0015: Cost, tokens and runtime at read time](docs/adr/0015-cost-at-read-time.md)
+- [ADR 0016: Hook framework and the Claude Code installer](docs/adr/0016-hook-framework.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 
 ## Development

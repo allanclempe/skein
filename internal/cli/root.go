@@ -17,8 +17,8 @@ import (
 const skipInitCheck = "skipInitCheck"
 
 // skipInit returns the annotations that exempt a command from the init
-// guard. init, version, help and completion carry them, as must the `hook`
-// and `mcp` commands when they are added.
+// guard. init, version, help, completion and hook carry them, as must the
+// `mcp` command when it is added.
 func skipInit() map[string]string { return map[string]string{skipInitCheck: "true"} }
 
 // options holds the global flags.
@@ -55,7 +55,7 @@ func newRootCmd(version string, stdout, stderr io.Writer) *cobra.Command {
 	root.SetVersionTemplate("skein {{.Version}}\n")
 	root.PersistentFlags().StringVar(&opts.home, "home", "", "data directory (default $"+config.EnvHome+" or ~/"+config.DirName+")")
 
-	root.AddCommand(newCostCmd(opts), newInitCmd(opts), newPricesCmd(opts), newReindexCmd(opts), newResolveCmd(opts), newScanCmd(opts), newVersionCmd(v))
+	root.AddCommand(newCostCmd(opts), newHookCmd(opts), newHooksCmd(), newInitCmd(opts), newPricesCmd(opts), newReindexCmd(opts), newResolveCmd(opts), newScanCmd(opts), newVersionCmd(v))
 	root.AddCommand(newTaskCmds(opts)...)
 
 	root.InitDefaultHelpCmd()

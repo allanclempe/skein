@@ -24,6 +24,7 @@ skein is one binary used by people (CLI), by harness hooks that fire on every se
 | `index.db` | derived SQLite index; deletable, rebuilt from the log |
 | `scan-state.json` | `skein scan`'s cache of parsed inputs; local, never synced, deletable ([ADR 0011](0011-transcript-scanner.md)) |
 | `prices.json` | model prices `skein prices update` fetched; local, never synced, deletable ([ADR 0014](0014-model-price-table.md)) |
+| `hook.log`, `hook.log.1` | errors of hooks, which fail silently; local, never synced, deletable ([ADR 0016](0016-hook-framework.md)) |
 
 The same single root is used on every OS; skein does not split config, data and state across XDG or platform-specific directories.
 
