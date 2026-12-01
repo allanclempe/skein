@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/allanclempe/skein/internal/config"
+	"github.com/allanclempe/skein/internal/githook"
 	"github.com/allanclempe/skein/internal/gitrepo"
 	"github.com/allanclempe/skein/internal/hooks"
 	"github.com/allanclempe/skein/internal/task"
@@ -42,8 +43,9 @@ detached worker (--worker) that records the session's usage from its
 transcript, which for Codex is looked up by session id when the input names
 none (ADR 0017, ADR 0018).
 
-` + "`skein hook git post-commit`" + ` links the commit just made to the tasks its
-Skein-Task trailers name (ADR 0021).
+` + "`skein hook git commit-msg <file>`" + ` adds a Skein-Task trailer naming the task of
+the commit being made, and ` + "`skein hook git post-commit`" + ` links the commit just
+made to the tasks its trailers name (ADR 0021, ADR 0022).
 
 It always exits 0 and prints nothing when anything goes wrong: errors, panics
 and timeouts go to hook.log in the data directory. Before ` + "`skein init`" + ` it
@@ -171,13 +173,14 @@ func newHooksCmd() *cobra.Command {
 	f := &hooksFlags{}
 	cmd := &cobra.Command{
 		Use:   "hooks",
-		Short: "Install, remove or check skein's hooks in a harness",
+		Short: "Install, remove or check skein's hooks in a harness or git repository",
 		Long: `Install, remove or check the hooks through which a harness runs
 ` + "`skein hook`" + ` on session start, prompt submit, stop and session end (ADR 0016).
 
 Without --harness, every harness installed for this user is set up: Claude
 Code when ~/.claude ($CLAUDE_CONFIG_DIR) exists, Codex when ~/.codex
-($CODEX_HOME) does.
+($CODEX_HOME) does. Git hooks are never set up that way: they are opt-in,
+per repository, with --harness git (or ` + "`skein hooks install git`" + `).
 
 Claude Code's hooks go in ~/.claude/settings.json ($CLAUDE_CONFIG_DIR when
 set) with --scope user (the default), .claude/settings.json of the project
@@ -187,42 +190,54 @@ of the project; Codex runs them only once trusted with /hooks in Codex, and
 skein never edits its config.toml, only reads it to warn when hooks are off
 or wait for review (ADR 0018). The project is the git worktree the command
 runs in, else the current directory. Every other setting and hook in the
-file is kept as it is.`,
+file is kept as it is.
+
+--harness git installs commit-msg and post-commit hooks in the git
+repository the command runs in, which add a Skein-Task trailer to each
+commit whose session or branch resolves to a task and link the commit to it
+(ADR 0022). A hook already there is kept as <name>.skein-chained and run
+first, with its exit code kept; uninstall puts it back. Hooks that live
+outside the git directory (core.hooksPath, such as .husky) are left alone:
+install prints the line to add to them instead. Turn trailers off for a
+repository with ` + "`git config skein.trailers false`" + `, or for one commit
+with SKEIN_NO_TRAILER=1.`,
 		Args: cobra.NoArgs,
 	}
 	pf := cmd.PersistentFlags()
-	pf.StringVar(&f.harness, "harness", "", "the harness: "+fmt.Sprint(hooks.Names())+" (default: every one installed)")
+	pf.StringVar(&f.harness, "harness", "", "the harness: "+fmt.Sprint(hooks.Names())+" (default: every one installed), or "+githook.Harness+" for this repository's git hooks")
 	pf.StringVar(&f.scope, "scope", "", "the settings file: user, project or local")
 	pf.BoolVar(&f.jsonOut, "json", false, "print the result as JSON")
 
 	install := &cobra.Command{
-		Use:   "install",
+		Use:   "install [<harness>]",
 		Short: "Add skein's hooks, or update them in place",
 		Long: `Add skein's hooks to the harness's settings, or update the ones already there,
 so running it again changes nothing. Hooks run bare ` + "`skein`" + ` when it is on PATH,
 else this executable's path; --binary names another path, which is quoted for
-the shell as needed.`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error { return runHooksChange(cmd, f, true) },
+the shell as needed. The harness may be named as an argument instead of with
+--harness.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error { return runHooksChange(cmd, f, args, true) },
 	}
 	install.Flags().StringVar(&f.binary, "binary", "", "how hooks run skein (default: skein when on PATH, else this executable)")
 	install.Flags().BoolVar(&f.dryRun, "dry-run", false, "report the change without writing it")
 
 	uninstall := &cobra.Command{
-		Use:   "uninstall",
+		Use:   "uninstall [<harness>]",
 		Short: "Remove skein's hooks, and only them",
-		Args:  cobra.NoArgs,
-		RunE:  func(cmd *cobra.Command, _ []string) error { return runHooksChange(cmd, f, false) },
+		Args:  cobra.MaximumNArgs(1),
+		RunE:  func(cmd *cobra.Command, args []string) error { return runHooksChange(cmd, f, args, false) },
 	}
 	uninstall.Flags().BoolVar(&f.dryRun, "dry-run", false, "report the change without writing it")
 
 	status := &cobra.Command{
-		Use:   "status",
+		Use:   "status [<harness>]",
 		Short: "Show which of skein's hooks are installed",
 		Long: `Show which of skein's hooks are installed, in every scope unless --scope names
-one, and for Codex whether each is trusted, disabled or waiting for review.`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error { return runHooksStatus(cmd, f) },
+one, and for Codex whether each is trusted, disabled or waiting for review.
+--harness git shows the git hooks of the repository the command runs in.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error { return runHooksStatus(cmd, f, args) },
 	}
 	cmd.AddCommand(install, uninstall, status)
 	return cmd
@@ -277,7 +292,68 @@ func selectHarnesses(name string, all bool) ([]hooks.Harness, error) {
 	return out, nil
 }
 
-func runHooksChange(cmd *cobra.Command, f *hooksFlags, install bool) error {
+// harnessArg merges the harness named as an argument into --harness.
+func harnessArg(f *hooksFlags, args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	if f.harness != "" && f.harness != args[0] {
+		return fmt.Errorf("harness named twice: %q and --harness %q", args[0], f.harness)
+	}
+	f.harness = args[0]
+	return nil
+}
+
+// binary is how installed hooks run skein: --binary, else skein when on
+// PATH, else this executable.
+func binary(f *hooksFlags) (string, error) {
+	if f.binary != "" {
+		return hooks.ShellQuote(f.binary), nil
+	}
+	return hooks.ResolveBinary(exec.LookPath, os.Executable)
+}
+
+// gitRepoDir is the directory the git hooks commands work on: the current
+// one, which git finds the repository from.
+func gitRepoDir(f *hooksFlags) (string, error) {
+	if f.scope != "" {
+		return "", fmt.Errorf("--scope does not apply to git hooks, which are per repository")
+	}
+	return os.Getwd()
+}
+
+func runGitHooksChange(cmd *cobra.Command, f *hooksFlags, install bool) error {
+	dir, err := gitRepoDir(f)
+	if err != nil {
+		return err
+	}
+	o := hooks.InstallOptions{DryRun: f.dryRun}
+	var ch hooks.Change
+	if install {
+		if o.Binary, err = binary(f); err != nil {
+			return err
+		}
+		ch, err = githook.Install(cmd.Context(), dir, o)
+	} else {
+		ch, err = githook.Uninstall(cmd.Context(), dir, o)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", githook.Harness, err)
+	}
+	out := cmd.OutOrStdout()
+	if f.jsonOut {
+		return writeJSON(out, []hooks.Change{ch})
+	}
+	return printChange(out, ch, install)
+}
+
+func runHooksChange(cmd *cobra.Command, f *hooksFlags, args []string, install bool) error {
+	if err := harnessArg(f, args); err != nil {
+		return err
+	}
+	if f.harness == githook.Harness {
+		return runGitHooksChange(cmd, f, install)
+	}
 	hs, err := selectHarnesses(f.harness, false)
 	if err != nil {
 		return err
@@ -291,11 +367,8 @@ func runHooksChange(cmd *cobra.Command, f *hooksFlags, install bool) error {
 		return err
 	}
 	if install {
-		o.Binary = hooks.ShellQuote(f.binary)
-		if f.binary == "" {
-			if o.Binary, err = hooks.ResolveBinary(exec.LookPath, os.Executable); err != nil {
-				return err
-			}
+		if o.Binary, err = binary(f); err != nil {
+			return err
 		}
 	}
 	var changes []hooks.Change
@@ -353,33 +426,13 @@ func printWarnings(out io.Writer, warnings []string) {
 	}
 }
 
-func runHooksStatus(cmd *cobra.Command, f *hooksFlags) error {
-	hs, err := selectHarnesses(f.harness, true)
-	if err != nil {
+func runHooksStatus(cmd *cobra.Command, f *hooksFlags, args []string) error {
+	if err := harnessArg(f, args); err != nil {
 		return err
 	}
-	var only hooks.Scope
-	if f.scope != "" {
-		if only, err = hooks.ParseScope(f.scope); err != nil {
-			return err
-		}
-	}
-	var all []hooks.Status
-	for _, h := range hs {
-		for _, s := range h.Scopes() {
-			if only != "" && s != only {
-				continue
-			}
-			o, err := installOptions(cmd.Context(), f, s)
-			if err != nil {
-				return err
-			}
-			st, err := h.Status(o)
-			if err != nil {
-				return fmt.Errorf("%s: %w", h.Name(), err)
-			}
-			all = append(all, st)
-		}
+	all, err := hooksStatuses(cmd.Context(), f)
+	if err != nil {
+		return err
 	}
 	out := cmd.OutOrStdout()
 	if f.jsonOut {
@@ -410,4 +463,48 @@ func runHooksStatus(cmd *cobra.Command, f *hooksFlags) error {
 		printWarnings(out, st.Warnings)
 	}
 	return nil
+}
+
+// hooksStatuses returns the status of every settings file, or of the git
+// hooks, f selects.
+func hooksStatuses(ctx context.Context, f *hooksFlags) ([]hooks.Status, error) {
+	if f.harness == githook.Harness {
+		dir, err := gitRepoDir(f)
+		if err != nil {
+			return nil, err
+		}
+		st, err := githook.Status(ctx, dir)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", githook.Harness, err)
+		}
+		return []hooks.Status{st}, nil
+	}
+	hs, err := selectHarnesses(f.harness, true)
+	if err != nil {
+		return nil, err
+	}
+	var only hooks.Scope
+	if f.scope != "" {
+		if only, err = hooks.ParseScope(f.scope); err != nil {
+			return nil, err
+		}
+	}
+	var all []hooks.Status
+	for _, h := range hs {
+		for _, s := range h.Scopes() {
+			if only != "" && s != only {
+				continue
+			}
+			o, err := installOptions(ctx, f, s)
+			if err != nil {
+				return nil, err
+			}
+			st, err := h.Status(o)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", h.Name(), err)
+			}
+			all = append(all, st)
+		}
+	}
+	return all, nil
 }

@@ -120,18 +120,29 @@ func plural(n int, one, many string) string {
 	return many
 }
 
-// gitHookBudget bounds the post-commit hook, so a stuck lock never holds up
-// a commit for long.
+// gitHookBudget bounds a git hook, so a stuck lock never holds up a commit
+// for long.
 const gitHookBudget = 5 * time.Second
 
 func newHookGitCmd(opts *options) *cobra.Command {
 	return &cobra.Command{
-		Use:   "git <event>",
+		Use:   "git <event> [<args>]",
 		Short: "Handle a git hook (run by git, not by hand)",
-		Long: `Handle a git hook. post-commit links the commit just made to the tasks its
-Skein-Task trailers name, as skein commits scan does; a commit without one
-is left alone (ADR 0021). Installing the hook is up to you, for instance a
-.git/hooks/post-commit that runs ` + "`skein hook git post-commit`" + `.
+		Long: `Handle a git hook; ` + "`skein hooks install --harness git`" + ` sets a repository up
+to run them (ADR 0022).
+
+commit-msg <file> adds a Skein-Task trailer naming the task of the commit:
+SKEIN_TASK, else the task the session (SKEIN_SESSION and SKEIN_HARNESS,
+CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID), branch or linked worktree is on,
+found without recording anything; a task is never created for a commit. It
+leaves the message alone when SKEIN_NO_TRAILER=1, git config skein.trailers
+is false, a merge, rebase, cherry-pick or revert is in progress, the message
+is empty (so git still aborts the commit), it already has a Skein-Task
+trailer, or nothing resolves.
+
+post-commit links the commit just made to the tasks its Skein-Task trailers
+name, as skein commits scan does; a commit without one is left alone (ADR
+0021).
 
 It always exits 0 and prints nothing: errors go to hook.log in the data
 directory. Before ` + "`skein init`" + ` it does nothing at all.`,
@@ -156,41 +167,83 @@ func runGitHook(ctx context.Context, opts *options, args []string) {
 	if err != nil {
 		return
 	}
-	if _, err := config.Load(home); err != nil {
+	cfg, err := config.Load(home)
+	if err != nil {
 		if !errors.Is(err, config.ErrNotInitialized) {
 			hooks.NewLogger(home).Printf("hook git %v: %v", args, err)
 		}
 		return
 	}
 	log = hooks.NewLogger(home)
-	if len(args) == 0 || args[0] != "post-commit" {
+	name := ""
+	if len(args) > 0 {
+		name = args[0]
+	}
+	var work func(ctx context.Context) ([]byte, error)
+	switch {
+	case name == "post-commit":
+		work = func(ctx context.Context) ([]byte, error) { return nil, gitPostCommit(ctx, home, log) }
+	case name == "commit-msg" && len(args) > 1:
+		work = func(ctx context.Context) ([]byte, error) { return nil, gitCommitMsg(ctx, home, cfg, args[1], log) }
+	default:
 		log.Printf("hook git %v: not a git hook skein handles", args)
 		return
 	}
-	hooks.RunSafe(ctx, io.Discard, gitHookBudget, log, "git post-commit", func(ctx context.Context) ([]byte, error) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return nil, err
-		}
-		// Reading HEAD first keeps a commit without a trailer from
-		// opening the index at all.
-		c, err := githook.ReadHead(ctx, wd)
-		if err != nil || len(c.Values) == 0 {
-			return nil, err
-		}
-		d, err := openData(ctx, &options{home: home})
-		if err != nil {
-			return nil, err
-		}
-		defer d.Close()
-		l := &githook.Linker{Store: d.store, Index: d.index}
-		res, err := l.LinkCommit(ctx, wd, c)
-		if err != nil {
-			return nil, err
-		}
-		for _, s := range res.Skipped {
-			log.Printf("git post-commit: %s: Skein-Task %q skipped: %s", shortSHA(s.SHA), s.Value, s.Reason)
-		}
-		return nil, nil
-	})
+	hooks.RunSafe(ctx, io.Discard, gitHookBudget, log, "git "+name, work)
+}
+
+// gitPostCommit links HEAD to the tasks its trailers name.
+func gitPostCommit(ctx context.Context, home string, log *hooks.Logger) error {
+	wd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	// Reading HEAD first keeps a commit without a trailer from opening
+	// the index at all.
+	c, err := githook.ReadHead(ctx, wd)
+	if err != nil || len(c.Values) == 0 {
+		return err
+	}
+	d, err := openData(ctx, &options{home: home})
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	l := &githook.Linker{Store: d.store, Index: d.index}
+	res, err := l.LinkCommit(ctx, wd, c)
+	if err != nil {
+		return err
+	}
+	for _, s := range res.Skipped {
+		log.Printf("git post-commit: %s: Skein-Task %q skipped: %s", shortSHA(s.SHA), s.Value, s.Reason)
+	}
+	return nil
+}
+
+// gitCommitMsg adds the Skein-Task trailer to the message in msgPath.
+func gitCommitMsg(ctx context.Context, home string, cfg *config.Config, msgPath string, log *hooks.Logger) error {
+	wd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	if !filepath.IsAbs(msgPath) {
+		msgPath = filepath.Join(wd, msgPath)
+	}
+	t := &githook.Trailerer{
+		Open: func(ctx context.Context) (*githook.Data, func() error, error) {
+			d, err := openData(ctx, &options{home: home})
+			if err != nil {
+				return nil, nil, err
+			}
+			return &githook.Data{Store: d.store, Index: d.index, Config: cfg}, d.Close, nil
+		},
+	}
+	res, err := t.CommitMsg(ctx, wd, msgPath)
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(res.Skipped, githook.EnvTask+"=") {
+		log.Printf("git commit-msg: %s", res.Skipped)
+	}
+	return nil
 }

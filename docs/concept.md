@@ -34,7 +34,7 @@ skein makes the **task** the first-class, local unit, linking many threads, tick
 | Surface | Role |
 |---|---|
 | Harness hooks (SessionStart, UserPromptSubmit, Stop) | silent capture and task resolution |
-| Git hook (`prepare-commit-msg`) | adds a `Skein-Task:` trailer |
+| Git hooks (`commit-msg`, `post-commit`), opt-in per repository | add a `Skein-Task:` trailer and link the commit |
 | MCP server | agents find, start, link and resume tasks |
 | `/skein` slash command or skill | explicit control |
 | `skein` CLI | triage, reports, sync, harnesses without hooks |

@@ -2,7 +2,9 @@
 // the commit just made (the post-commit hook) or from a repository's history
 // (skein commits scan). It reads commits with git, resolves each trailer to
 // a task and appends the commit.linked events that are missing, in one batch
-// (ADR 0021). It never adds trailers, installs hooks or rewrites history.
+// (ADR 0021). The commit-msg hook adds the trailer to a commit being made,
+// and the installer sets up both hooks in one repository, opt-in (ADR
+// 0022). It never rewrites history.
 package githook
 
 import (

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -165,24 +166,30 @@ func ResolveCommit(ctx context.Context, dir, rev string) (string, error) {
 // (such as GIT_DIR in a git hook), without terminal prompts. It returns the
 // output with surrounding whitespace trimmed.
 func Git(ctx context.Context, dir string, args ...string) (string, error) {
-	return git(ctx, dir, args...)
+	return GitInput(ctx, dir, nil, args...)
 }
 
-// git runs git in dir, isolated from the repository variables of a calling
-// git (such as GIT_DIR in a hook), and returns its trimmed output.
-func git(ctx context.Context, dir string, args ...string) (string, error) {
+// GitInput is Git with stdin read from in (nothing when nil).
+func GitInput(ctx context.Context, dir string, in io.Reader, args ...string) (string, error) {
 	bin, err := exec.LookPath("git")
 	if err != nil {
 		return "", fmt.Errorf("skein needs git on PATH: %w", err)
 	}
 	cmd := exec.CommandContext(ctx, bin, append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(cleanEnv(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Stdin = in
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+// git runs git in dir, isolated from the repository variables of a calling
+// git (such as GIT_DIR in a hook), and returns its trimmed output.
+func git(ctx context.Context, dir string, args ...string) (string, error) {
+	return GitInput(ctx, dir, nil, args...)
 }
 
 func cleanEnv() []string {

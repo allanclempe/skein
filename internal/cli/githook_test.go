@@ -4,9 +4,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/allanclempe/skein/internal/config"
+	"github.com/allanclempe/skein/internal/githook"
 	"github.com/allanclempe/skein/internal/hooks"
 )
 
@@ -166,5 +169,209 @@ func TestHookGitBeforeInit(t *testing.T) {
 	}
 	if _, err := os.Stat(home); !os.IsNotExist(err) {
 		t.Errorf("hook created %s", home)
+	}
+}
+
+// noSession clears the environment the commit-msg hook resolves a session
+// or task from, which the test itself may run under.
+func noSession(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{githook.EnvNoTrailer, githook.EnvTask, githook.EnvSession, githook.EnvHarness, githook.EnvClaudeSession, githook.EnvCodexThread} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestHookGitCommitMsg(t *testing.T) {
+	home := initHome(t)
+	dir, _ := workRepo(t, "")
+	noSession(t)
+	a := decodeJSON[jsonTask](t, mustRun(t, home, "new", "Export invoices", "--json"))
+	msg := filepath.Join(dir, ".git", "COMMIT_EDITMSG")
+	write := func(s string) {
+		if err := os.WriteFile(msg, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() string {
+		b, _ := os.ReadFile(msg)
+		return string(b)
+	}
+
+	// Nothing resolves on main: the message is left alone, silently.
+	write("plain\n")
+	events := eventCount(t, home)
+	if r := runStdin(t, home, "", "hook", "git", "commit-msg", ".git/COMMIT_EDITMSG"); r.code != 0 || r.stdout != "" || r.stderr != "" || read() != "plain\n" {
+		t.Errorf("commit-msg unresolved = %+v, %q", r, read())
+	}
+
+	// SKEIN_TASK names the task; the relative path is the repository's.
+	t.Setenv(githook.EnvTask, a.ShortID)
+	if r := runStdin(t, home, "", "hook", "git", "commit-msg", ".git/COMMIT_EDITMSG"); r.code != 0 || r.stdout != "" || read() != "plain\n\nSkein-Task: "+a.ID+"\n" {
+		t.Errorf("commit-msg SKEIN_TASK = %+v, %q", r, read())
+	}
+	if eventCount(t, home) != events {
+		t.Error("commit-msg wrote events")
+	}
+
+	// A value naming no task and a missing file are logged.
+	t.Setenv(githook.EnvTask, "nope")
+	write("x\n")
+	runStdin(t, home, "", "hook", "git", "commit-msg", ".git/COMMIT_EDITMSG")
+	runStdin(t, home, "", "hook", "git", "commit-msg", "missing")
+	runStdin(t, home, "", "hook", "git", "commit-msg")
+	b, _ := os.ReadFile(filepath.Join(home, hooks.LogFile))
+	for _, want := range []string{"SKEIN_TASK=nope: no such task", "missing", "[commit-msg]: not a git hook skein handles"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("hook.log lacks %q:\n%s", want, b)
+		}
+	}
+}
+
+func TestHooksInstallGit(t *testing.T) {
+	home := initHome(t)
+	claudeConfig(t)
+	dir, _ := workRepo(t, "")
+	hd := filepath.Join(dir, ".git", "hooks")
+
+	// Bare install sets up the harnesses found, never git.
+	if r := run(t, home, "hooks", "install", "--binary", "skein"); r.code != 0 {
+		t.Fatalf("install = %+v", r)
+	}
+	if _, err := os.Stat(filepath.Join(hd, "commit-msg")); !os.IsNotExist(err) {
+		t.Fatalf("bare install added a git hook: %v", err)
+	}
+
+	r := run(t, home, "hooks", "install", "git", "--binary", "/opt/my tools/skein")
+	if r.code != 0 || !strings.Contains(r.stdout, "Installed skein's git hooks in "+hd+" (repo scope)") ||
+		!strings.Contains(r.stdout, "added  '/opt/my tools/skein' hook git commit-msg") {
+		t.Fatalf("install git = %+v", r)
+	}
+	if r := run(t, home, "hooks", "install", "--harness", "git", "--binary", "/opt/my tools/skein"); r.code != 0 || !strings.Contains(r.stdout, "already installed") {
+		t.Errorf("install --harness git = %+v", r)
+	}
+	if r := run(t, home, "hooks", "status", "git"); r.code != 0 || !strings.Contains(r.stdout, "installed  '/opt/my tools/skein' hook git post-commit") {
+		t.Errorf("status git = %+v", r)
+	}
+	for _, args := range [][]string{
+		{"hooks", "install", "git", "--harness", "claude"},
+		{"hooks", "install", "git", "--scope", "user"},
+		{"hooks", "install", "nope"},
+	} {
+		if r := run(t, home, args...); r.code == 0 {
+			t.Errorf("%v succeeded: %+v", args, r)
+		}
+	}
+	if r := run(t, home, "hooks", "uninstall", "--harness", "git"); r.code != 0 || !strings.Contains(r.stdout, "Removed skein's git hooks") {
+		t.Errorf("uninstall git = %+v", r)
+	}
+	if _, err := os.Stat(filepath.Join(hd, "commit-msg")); !os.IsNotExist(err) {
+		t.Errorf("commit-msg left: %v", err)
+	}
+
+	// Outside a repository it fails.
+	t.Chdir(t.TempDir())
+	if r := run(t, home, "hooks", "install", "git", "--binary", "skein"); r.code == 0 {
+		t.Errorf("install git outside a repository = %+v", r)
+	}
+}
+
+// TestGitHooksEndToEnd builds skein, installs its git hooks in a repository
+// and commits through git.
+func TestGitHooksEndToEnd(t *testing.T) {
+	if testing.Short() || runtime.GOOS == "windows" {
+		t.Skip("builds skein and runs POSIX sh hooks")
+	}
+	bin := filepath.Join(t.TempDir(), "skein")
+	build := exec.Command("go", "build", "-o", bin, "../../cmd/skein")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	home := initHome(t)
+	dir, _ := workRepo(t, "")
+	noSession(t)
+	t.Setenv(config.EnvHome, home)
+	gitIn := func(args ...string) (string, error) {
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	must := func(args ...string) string {
+		t.Helper()
+		out, err := gitIn(args...)
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return out
+	}
+	must("config", "user.name", "Test")
+	must("config", "user.email", "test@example.com")
+	mustRun(t, home, "hooks", "install", "git", "--binary", bin)
+
+	// A session on a ticket-key branch creates the task, which the branch
+	// then resolves to.
+	cfg, err := config.Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Tickets.Prefixes = map[string]string{"BLA": "linear"}
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	must("checkout", "-q", "-b", "feat/bla-7-export")
+	res := decodeJSON[resolved](t, mustRun(t, home, "resolve", "--harness", "claude", "--session", "s1"))
+	if res.Task == nil || !res.Recorded.TaskCreated {
+		t.Fatalf("resolve = %+v", res)
+	}
+	a := res.Task
+	tasks := strings.Count(mustRun(t, home, "list", "--json"), `"id"`)
+
+	must("commit", "-q", "--allow-empty", "-m", "Export CSV")
+	head := must("rev-parse", "HEAD")
+	if msg := must("log", "-1", "--format=%B"); msg != "Export CSV\n\nSkein-Task: "+a.ID {
+		t.Fatalf("message = %q", msg)
+	}
+	if show := mustRun(t, home, "show", a.ShortID); !strings.Contains(show, head[:12]) {
+		t.Errorf("show after commit:\n%s", show)
+	}
+
+	// --amend keeps the one trailer; an empty message still aborts.
+	must("commit", "-q", "--amend", "--allow-empty", "--no-edit")
+	if msg := must("log", "-1", "--format=%B"); strings.Count(msg, "Skein-Task") != 1 {
+		t.Errorf("amended message = %q", msg)
+	}
+	if out, err := gitIn("commit", "--allow-empty", "-m", ""); err == nil {
+		t.Errorf("empty commit succeeded: %s", out)
+	}
+
+	// A branch no task is on, a ticket key no task has (never created
+	// from a commit), and the opt-outs add nothing.
+	must("checkout", "-q", "-b", "chore/other")
+	must("commit", "-q", "--allow-empty", "-m", "Other")
+	must("checkout", "-q", "-b", "feat/bla-8-other", "feat/bla-7-export")
+	must("commit", "-q", "--allow-empty", "-m", "Ticket")
+	if n := strings.Count(mustRun(t, home, "list", "--json"), `"id"`); n != tasks {
+		t.Errorf("%d tasks after a commit on a new ticket branch, want %d", n, tasks)
+	}
+	must("checkout", "-q", "feat/bla-7-export")
+	must("config", "skein.trailers", "false")
+	must("commit", "-q", "--allow-empty", "-m", "Opted out")
+	must("config", "--unset", "skein.trailers")
+	t.Setenv(githook.EnvNoTrailer, "1")
+	must("commit", "-q", "--allow-empty", "-m", "No trailer")
+	t.Setenv(githook.EnvNoTrailer, "")
+	if log := must("log", "--all", "--format=%s %(trailers:key=Skein-Task,valueonly)"); strings.Count(log, a.ID) != 1 {
+		t.Errorf("log:\n%s", log)
+	}
+
+	// A merge keeps git's message.
+	must("merge", "-q", "--no-ff", "--no-edit", "chore/other")
+	if msg := must("log", "-1", "--format=%B"); strings.Contains(msg, "Skein-Task") {
+		t.Errorf("merge message = %q", msg)
+	}
+
+	// Without a data directory the commit goes through.
+	t.Setenv(config.EnvHome, filepath.Join(t.TempDir(), "none"))
+	if out, err := gitIn("commit", "-q", "--allow-empty", "-m", "No store"); err != nil {
+		t.Errorf("commit without a data directory: %v: %s", err, out)
 	}
 }

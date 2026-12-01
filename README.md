@@ -121,6 +121,8 @@ idle_minutes = 5     # how long a session must be idle before skein scan summari
 
 Commits link to tasks by a `Skein-Task: <task id>` trailer (the full id, or a unique short id; several trailers link a commit to several tasks). `skein commits scan` links the commits of the current repository's history that carry one (`--all` for every branch, `--since 2026-11-01`, `--repo <dir>`); running it again writes nothing, and a commit you unlinked with `skein unlink --commit` is never linked again. `skein hook git post-commit` does the same for the commit just made, silently and always exiting 0, for a `.git/hooks/post-commit` you set up ([ADR 0021](docs/adr/0021-commit-trailers.md)).
 
+`skein hooks install git` (or `--harness git`) opts the repository you are in into git hooks; bare `skein hooks install` never sets them up. Its `commit-msg` hook adds `Skein-Task: <task id>` to each commit whose task is known: `SKEIN_TASK`, else the task of the agent session committing (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, or `SKEIN_SESSION` with `SKEIN_HARNESS`), its branch or its linked worktree, looked up without recording anything, so a commit never creates a task. Its `post-commit` hook links the commit. Merges, rebases, cherry-picks, reverts, messages that already carry the trailer and empty messages are left alone; `git config skein.trailers false` turns it off for the repository and `SKEIN_NO_TRAILER=1` for one commit. The hooks are POSIX `sh` scripts in the repository's git hooks directory that never fail a commit; a hook already there is kept as `<name>.skein-chained` and run first with its exit code kept, and `skein hooks uninstall git` puts it back. Hooks under `core.hooksPath` (such as `.husky`) are not touched: install prints the line to add to them ([ADR 0022](docs/adr/0022-git-hooks.md)).
+
 `skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
 
 ## The model in one picture
@@ -157,6 +159,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0019: MCP server](docs/adr/0019-mcp-server.md)
 - [ADR 0020: Offline handoff summaries](docs/adr/0020-handoff-summaries.md)
 - [ADR 0021: Linking commits by their Skein-Task trailers](docs/adr/0021-commit-trailers.md)
+- [ADR 0022: Opt-in git hooks that add Skein-Task trailers](docs/adr/0022-git-hooks.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 
