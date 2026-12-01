@@ -53,7 +53,8 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0001: Go as the implementation language](docs/adr/0001-language-go.md)
 - [ADR 0002: Sync over git refs](docs/adr/0002-git-sync.md)
 - [ADR 0003: Releases and install paths](docs/adr/0003-releases.md)
-- [Event log spec (draft)](docs/spec/events.md)
+- [ADR 0004: CLI and local storage](docs/adr/0004-cli-and-local-storage.md)
+- [Event log spec (v0.1)](docs/spec/events.md)
 
 ## Development
 

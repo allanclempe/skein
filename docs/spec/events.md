@@ -1,6 +1,8 @@
-# Event log spec (draft v0)
+# Event log spec (v0.1)
 
 Every change to skein data is an immutable event. Current state is the fold of all events from all devices.
+
+v0.1 is the first contract that store, index, CLI, scanners, hooks and sync build against. The envelope version `v` stays `0`: v0.1 only adds types and optional fields, and readers are lenient (see [Reading and writing](#reading-and-writing)).
 
 ## Envelope
 
@@ -18,15 +20,17 @@ Every change to skein data is an immutable event. Current state is the fold of a
 
 | Field | Meaning |
 |---|---|
-| `v` | spec version |
+| `v` | envelope version, `0` |
 | `id` | ULID, unique per event |
 | `hlc` | hybrid logical clock, `<unix ms, 13 digits>.<counter, 5 digits>.<device>`; sorts lexicographically in causal order |
-| `device` | id of the writing device; each device writes only its own ref |
+| `device` | id of the writing device; must equal the device in `hlc`; each device writes only its own ref |
 | `type` | event type, `noun.verb` |
-| `task` | task id the event applies to, when any |
-| `data` | type-specific payload |
+| `task` | id (ULID) of the task the event applies to; required for `task.*`, `ticket.*`, `pr.*`, `commit.*` and `segment.started`, absent otherwise |
+| `data` | type-specific payload; absent for types without one |
 
 ## Types
+
+`?` marks an optional field, omitted when empty.
 
 | Type | Data |
 |---|---|
@@ -37,18 +41,65 @@ Every change to skein data is an immutable event. Current state is the fold of a
 | `ticket.unlinked` | `link` (id of the `ticket.linked` event it cancels) |
 | `ticket.refreshed` | `provider`, `key`, `title?`, `status?` |
 | `pr.linked` | `provider`, `repo`, `number`, `url?` |
+| `pr.unlinked` | `link` (id of the `pr.linked` event it cancels) |
 | `pr.refreshed` | `provider`, `repo`, `number`, `state` |
 | `commit.linked` | `repo`, `sha` |
-| `thread.seen` | `harness`, `session`, `cwd`, `branch?`, `path?`, `started_at` |
-| `segment.started` | `harness`, `session` (task in envelope; ends the thread's previous segment) |
-| `usage.reported` | `harness`, `session`, `segment` (id of its `segment.started` event, empty while unattached), `model`, `input`, `output`, `cache_read`, `cache_write`, `cost_usd?`, `cost_estimated`, `runtime_ms` |
-| `summary.written` | `harness`, `session`, `text` |
+| `commit.unlinked` | `link` (id of the `commit.linked` event it cancels) |
+| `thread.seen` | `harness`, `session`, `cwd`, `started_at`, `branch?`, `path?`, `repo?`, `worktree?` |
+| `thread.dismissed` | `harness`, `session` |
+| `thread.restored` | `harness`, `session` |
+| `segment.started` | `harness`, `session`, `retroactive?` (task in envelope; ends the thread's previous segment) |
+| `usage.reported` | `harness`, `session`, `segment`, `model`, `input`, `output`, `cache_read`, `cache_write`, `cache_write_1h?`, `runtime_ms`, `cost_usd?` |
+| `summary.written` | `harness`, `session`, `text`, `source?` |
 
-Usage is reported per segment as cumulative totals, so a later `usage.reported` for the same session, model and segment replaces the earlier one.
+### Field formats
+
+- **`harness`:** canonical lowercase name. Registered: `claude` (Claude Code), `codex` (Codex CLI). A new harness is added here before anything writes it.
+- **`session`:** the harness's own session id. `(harness, session)` identifies a thread.
+- **`repo`:** `host/owner/repo` for a repository with a remote (for example `github.com/allanclempe/skein`; nested groups keep their full path), else `local:<root-sha-12>/<basename>`, where `<root-sha-12>` is the first 12 hex digits of the repository's root commit and `<basename>` the name of its top-level directory.
+- **`started_at`:** RFC 3339 timestamp in UTC (`Z` suffix), when the harness session started.
+- **`cwd`**, **`path`**, **`worktree`:** absolute paths on the writing device: the session's working directory, its transcript file, and the root of the git worktree it runs in.
+- **`segment`:** id of the `segment.started` event the usage belongs to, or `""` while the thread has no segment (unattached usage).
+
+### Usage
+
+`usage.reported` carries cumulative totals for one `(harness, session, segment, model)`, the usage fold key: a later report for the same key replaces the earlier one. A new segment starts a fresh baseline.
+
+| Field | Meaning |
+|---|---|
+| `input` | input tokens not read from or written to the cache |
+| `output` | output tokens, reasoning tokens included |
+| `cache_read` | input tokens read from the cache |
+| `cache_write` | input tokens written to the cache, at any TTL |
+| `cache_write_1h` | the part of `cache_write` written with a 1 hour TTL; never more than `cache_write` |
+| `runtime_ms` | active agent time for this segment and model, in milliseconds (time the agent spent working, not wall time the session was open) |
+| `cost_usd` | cost in USD, only when the harness itself reports it; absent otherwise |
+
+Cost estimates are computed at read time from the current price table and are never written into events: an estimate frozen into an immutable, synced log would stay wrong after the table is fixed.
 
 ## Fold rules
 
-- **Order:** events are applied in `hlc` order; ties cannot happen because the device id is part of the clock.
-- **Scalar fields** (title, closed): last writer wins.
-- **Links:** an add/remove set. A link is present when its add event has no remove event pointing at it, so a concurrent add and remove never lose the add silently.
-- **Usage:** latest cumulative report per (session, segment, model); totals per task are sums.
+- **Order:** events are applied in `hlc` order; ties cannot happen because the device id is part of the clock. The result must not depend on the order in which events arrive.
+- **Scalar fields** (task title, closed; ticket and PR state from `*.refreshed`): last writer wins by `hlc`.
+- **Links** (tickets, PRs, commits): an add/remove set. A link is present when its `*.linked` event has no `*.unlinked` event pointing at it, so a concurrent add and remove never lose the add silently, and a removed link never comes back.
+- **Threads:** `thread.seen` facts are last writer wins per `(harness, session)`. Dismissal is last writer wins between `thread.dismissed` and `thread.restored`; a dismissed thread is hidden from triage, not deleted.
+- **Segments:** a thread's segment is the latest `segment.started` for its `(harness, session)` by `hlc`; it belongs to the task in its envelope.
+- **Usage:** latest cumulative report per `(harness, session, segment, model)`; totals per task are sums over its segments.
+- **Retroactive adoption:** usage reported with `segment: ""` is unattached. When the thread has a `segment.started` with `retroactive: true`, its latest such segment by `hlc` adopts that usage at fold time, whatever order the events arrive in. A segment without `retroactive` adopts nothing.
+- **Summaries:** last writer wins per `(harness, session)` by `hlc`.
+
+## Storage layout
+
+Events are stored as commits in a bare git repository (see [ADR 0002](../adr/0002-git-sync.md) and [ADR 0004](../adr/0004-cli-and-local-storage.md)).
+
+- **Refs:** a device writes only `refs/skein/dev/<device>`. Other devices' refs are fetched into `refs/skein/remote/<device>`. Readers read `refs/skein/dev/<me>` plus every `refs/skein/remote/*` except `refs/skein/remote/<me>`.
+- **Tree:** each commit adds one blob, `events/YYYY/MM/DD/<ulid>.jsonl`, holding one batch of events, one JSON envelope per line, each line ending in `\n`. `<ulid>` is the `id` of the batch's first event, and the date is the UTC date of that event's `hlc` wall time. Blobs are never modified or removed, except when a device compacts its own ref.
+
+## Reading and writing
+
+- **Writes are strict.** A writer emits only `v: 0` and the types above, with a valid envelope and a payload that has every required field in the formats above.
+- **Reads are lenient.** For each line, a reader:
+  - **rejects** the line when it is not a JSON object, or its `id` is not a ULID, its `hlc` does not parse, or its `device` does not match the device in `hlc`. A rejected line is corruption and is reported as an error.
+  - **skips** the event, with a warning, when its `v` is newer than the reader's or its `type` is unknown. Skipped events come from newer clients and are kept in the log untouched.
+  - ignores unknown fields in the envelope and in `data`, so later versions can add optional fields without bumping `v`.
+- A payload is decoded into its type when folding. Fields a reader does not know are ignored; missing optional fields take their zero value.

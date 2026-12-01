@@ -1,0 +1,38 @@
+# ADR 0004: CLI and local storage
+
+- Status: accepted
+- Date: 2026-12-01
+
+## Context
+
+skein is one binary used by people (CLI), by harness hooks that fire on every session start, prompt and stop (often several at once, in separate processes), and by an MCP server. All of them write events to the device's ref ([ADR 0002](0002-git-sync.md)) and read folded state. ADR 0001 rules out cgo, and hooks need a fast start.
+
+## Decision
+
+**CLI:** [Cobra](https://github.com/spf13/cobra) for commands, flags, help and shell completion. Commands other than `init`, `version`, `help`, `completion`, `hook` and `mcp` fail with a pointer to `skein init` until the data directory exists.
+
+**Configuration:** TOML via [`github.com/BurntSushi/toml`](https://github.com/BurntSushi/toml) (pure Go, no dependencies). The same library reads harness config such as `~/.codex/config.toml`, read-only. One TOML library, not two.
+
+**Data directory:** one root, `~/.skein` (mode `0700`), overridden by `SKEIN_HOME` or `--home`:
+
+| Path | Purpose |
+|---|---|
+| `config.toml` (`0600`) | device id and settings |
+| `store.git/` | bare repo holding the event log ([spec](../spec/events.md)) |
+| `store.lock` | lock file serialising writers |
+| `hlc` | persisted HLC watermark |
+| `index.db` | derived SQLite index; deletable, rebuilt from the log |
+
+**Event store:** native `git` plumbing on `store.git`, without a working tree (ADR 0001: reuses the user's git, credentials and SSH config). A batch is written by staging its blob in a temporary index (`read-tree`, `update-index`, `write-tree`), `commit-tree`, then a compare-and-swap `update-ref refs/skein/dev/<me> <new> <old>`. Reads stream blobs through one `git cat-file --batch` per ref and validate each line with the spec's lenient read rules.
+
+**Concurrency and clock:** writers take an exclusive [`github.com/gofrs/flock`](https://github.com/gofrs/flock) lock on `store.lock`. Under the lock a writer loads the persisted `hlc` watermark, stamps its events after it, writes the commit, updates the ref and saves the new watermark. Events are only stamped this way, never by a free-standing in-memory clock, so HLCs are strictly increasing across short-lived processes. Reading remote events advances the watermark too.
+
+**Index:** [`modernc.org/sqlite`](https://pkg.go.dev/modernc.org/sqlite) (pure Go) at `index.db`, folded incrementally from the log as a CRDT so the result does not depend on arrival order: per-field HLCs for last-writer-wins fields, link and unlink tables (tombstones, never deleted) for add/remove sets, cumulative usage rows keyed by `(harness, session, segment, model)` with retroactive adoption of unattached usage resolved in a view. Search uses FTS5. The index is never synced and can always be rebuilt.
+
+## Consequences
+
+- No cgo anywhere: releases stay a plain cross-compile (ADR 0003).
+- skein needs a `git` binary on `PATH`. Spawning git costs a few milliseconds per call, which fits the hook budget; `go-git` stays the fallback if that changes.
+- Writers queue on one lock. Batches are small, so contention is short, and no git lock error or lost commit can come from concurrent hooks.
+- Losing `index.db` loses nothing; it is rebuilt from the log.
+- `modernc.org/sqlite` is slower than the C library; the data per user is small enough for this not to matter.
