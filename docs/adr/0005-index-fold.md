@@ -22,4 +22,4 @@ Every query, cost rollup and lookup reads `index.db`, the SQLite index of the ev
 - Late or duplicated events never need a rebuild; only rewritten refs and schema changes do.
 - Link tables and tombstones only grow; they stay small next to usage.
 - Changing the schema or a fold rule only needs a `SchemaVersion` bump.
-- Full-text search (FTS5) is added to the same index later; it is not part of this schema.
+- Full-text search (FTS5) lives in the same index and is refreshed by the same fold ([ADR 0006](0006-full-text-search.md)).

@@ -1,10 +1,15 @@
 package index
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
@@ -126,7 +131,7 @@ func (ix *Index) sync(ctx context.Context, s *store.Store) (SyncResult, error) {
 	}
 	var out SyncResult
 	err = ix.inTx(ctx, func(tx *sql.Tx) error {
-		out, err = commitRead(ctx, tx, read)
+		out, err = commitRead(ctx, tx, read, false)
 		return err
 	})
 	if err != nil {
@@ -157,7 +162,7 @@ func (ix *Index) rebuild(ctx context.Context, s *store.Store, reset []string) (S
 		if err := resetSchema(ctx, tx); err != nil {
 			return err
 		}
-		out, err = commitRead(ctx, tx, read)
+		out, err = commitRead(ctx, tx, read, true)
 		return err
 	})
 	if err != nil {
@@ -230,8 +235,9 @@ func (ix *Index) cursors(ctx context.Context) (map[string]string, error) {
 }
 
 // commitRead folds a read's events and records its cursors and latest HLC.
-func commitRead(ctx context.Context, tx *sql.Tx, read store.ReadResult) (SyncResult, error) {
-	rejected, err := fold(ctx, tx, read.Events)
+// full is true when the read is the whole log folded into empty tables.
+func commitRead(ctx context.Context, tx *sql.Tx, read store.ReadResult, full bool) (SyncResult, error) {
+	rejected, err := fold(ctx, tx, read.Events, full)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -263,20 +269,40 @@ func commitRead(ctx context.Context, tx *sql.Tx, read store.ReadResult) (SyncRes
 //
 // An event that cannot be folded is returned among the rejected errors; it
 // does not stop the fold.
-func fold(ctx context.Context, tx *sql.Tx, events []event.Event) (rejected []error, err error) {
-	f := folder{ctx: ctx, tx: tx, stmts: map[string]*sql.Stmt{}}
+//
+// The search tables are then brought up to date in the same transaction:
+// with full (the whole log folded into empty tables) they are populated in
+// bulk; otherwise only the documents of the tasks and threads the events
+// touched are rewritten.
+func fold(ctx context.Context, tx *sql.Tx, events []event.Event, full bool) (rejected []error, err error) {
+	f := folder{ctx: ctx, tx: tx, stmts: map[string]*sql.Stmt{}, dirty: newDirtySet()}
 	defer f.close()
+	if err := f.applyAll(events, &rejected); err != nil {
+		return nil, err
+	}
+	if full {
+		err = populateSearch(ctx, tx)
+	} else {
+		err = f.refreshSearch()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("refresh search: %w", err)
+	}
+	return rejected, nil
+}
+
+func (f *folder) applyAll(events []event.Event, rejected *[]error) error {
 	for _, e := range events {
 		ferr := f.apply(e)
 		var rej rejectError
 		switch {
 		case errors.As(ferr, &rej):
-			rejected = append(rejected, fmt.Errorf("event %s (%s): %w", e.ID, e.Type, rej.err))
+			*rejected = append(*rejected, fmt.Errorf("event %s (%s): %w", e.ID, e.Type, rej.err))
 		case ferr != nil:
-			return nil, fmt.Errorf("fold event %s (%s): %w", e.ID, e.Type, ferr)
+			return fmt.Errorf("fold event %s (%s): %w", e.ID, e.Type, ferr)
 		}
 	}
-	return rejected, nil
+	return nil
 }
 
 // rejectError marks an event that cannot be folded, as opposed to a
@@ -302,6 +328,7 @@ type folder struct {
 	ctx   context.Context
 	tx    *sql.Tx
 	stmts map[string]*sql.Stmt
+	dirty dirtySet
 }
 
 func (f *folder) close() {
@@ -385,6 +412,7 @@ func (f *folder) apply(e event.Event) error {
 		if err != nil {
 			return err
 		}
+		f.dirty.tasks[e.Task] = true
 		if err := f.exec(upsertTaskTitle, e.Task, p.Title, e.HLC); err != nil {
 			return err
 		}
@@ -394,6 +422,7 @@ func (f *folder) apply(e event.Event) error {
 		if err != nil {
 			return err
 		}
+		f.dirty.tasks[e.Task] = true
 		return f.exec(upsertTaskTitle, e.Task, p.Title, e.HLC)
 	case event.TaskClosed:
 		return f.exec(upsertTaskClosed, e.Task, 1, e.HLC)
@@ -405,6 +434,7 @@ func (f *folder) apply(e event.Event) error {
 		if err != nil {
 			return err
 		}
+		f.dirty.tasks[e.Task] = true
 		return f.exec(insertTicketLink, e.ID, e.Task, p.Provider, p.Key, p.URL, e.HLC)
 	case event.TicketUnlinked:
 		p, err := decode[event.TicketUnlinkedData](e)
@@ -414,6 +444,8 @@ func (f *folder) apply(e event.Event) error {
 		if p.Link == "" {
 			return reject("missing link")
 		}
+		f.dirty.tasks[e.Task] = true
+		f.dirty.ticketLinks[p.Link] = true
 		return f.exec(insertTicketUnlink, e.ID, p.Link, e.Task, e.HLC)
 	case event.TicketRefreshed:
 		p, err := decode[event.TicketRefreshedData](e)
@@ -423,6 +455,7 @@ func (f *folder) apply(e event.Event) error {
 		// Per-field last writer wins: an omitted field was not reported
 		// and leaves the field as it was.
 		if p.Title != "" {
+			f.dirty.tickets[ticketKey{p.Provider, p.Key}] = true
 			if err := f.exec(upsertTicketTitle, p.Provider, p.Key, p.Title, e.HLC); err != nil {
 				return err
 			}
@@ -510,6 +543,8 @@ func (f *folder) apply(e event.Event) error {
 		if err := checkThread(p.Harness, p.Session); err != nil {
 			return err
 		}
+		f.dirty.tasks[e.Task] = true
+		f.dirty.threads[threadKey{p.Harness, p.Session}] = true
 		return f.exec(insertSegment, e.ID, e.Task, p.Harness, p.Session, p.Retroactive, e.HLC)
 	case event.UsageReported:
 		p, err := decode[event.UsageReportedData](e)
@@ -529,6 +564,7 @@ func (f *folder) apply(e event.Event) error {
 		if err := checkThread(p.Harness, p.Session); err != nil {
 			return err
 		}
+		f.dirty.threads[threadKey{p.Harness, p.Session}] = true
 		return f.exec(upsertSummary, p.Harness, p.Session, p.Text, p.Source, e.HLC)
 	}
 	// Reads skip unknown types, so this is a type added to event without a
@@ -548,6 +584,150 @@ func needsTask(t event.Type) bool {
 func checkThread(harness, session string) error {
 	if harness == "" || session == "" {
 		return reject("missing harness or session")
+	}
+	return nil
+}
+
+type ticketKey struct{ provider, key string }
+
+type threadKey struct{ harness, session string }
+
+// dirtySet records what a fold touched, to rewrite only those search
+// documents.
+type dirtySet struct {
+	// tasks whose title, ticket links or segments changed.
+	tasks map[string]bool
+	// tickets whose title changed: every task linked to them is dirty.
+	tickets map[ticketKey]bool
+	// ticketLinks are the links unlinked: their task is dirty, whatever
+	// task the unlink event names.
+	ticketLinks map[string]bool
+	// threads whose summary or segments changed: the tasks they have a
+	// segment on are dirty, and so is their unattached-thread document.
+	threads map[threadKey]bool
+}
+
+func newDirtySet() dirtySet {
+	return dirtySet{
+		tasks:       map[string]bool{},
+		tickets:     map[ticketKey]bool{},
+		ticketLinks: map[string]bool{},
+		threads:     map[threadKey]bool{},
+	}
+}
+
+// Search documents (ADR 0006). taskDocs selects the document of every task
+// in the tasks table: its title; the key and title of each active ticket,
+// one per line, ordered by provider and key; and the summary of each thread
+// with a segment on the task, one per line, ordered by harness and session.
+// The order is fixed so that the document only depends on the folded state.
+const (
+	taskDocs = `INSERT INTO tasks_fts (task_id, title, ticket_titles, summaries)
+		SELECT t.id, t.title,
+			coalesce((SELECT group_concat(k.text, char(10) ORDER BY k.provider, k.key) FROM (
+				SELECT DISTINCT l.provider, l.key, trim(l.key || ' ' || coalesce(tk.title, '')) AS text
+				FROM active_ticket_links l
+				LEFT JOIN tickets tk ON tk.provider = l.provider AND tk.key = l.key
+				WHERE l.task = t.id) k), ''),
+			coalesce((SELECT group_concat(s.text, char(10) ORDER BY s.harness, s.session) FROM summaries s
+				WHERE EXISTS (SELECT 1 FROM segments g
+					WHERE g.task = t.id AND g.harness = s.harness AND g.session = s.session)), '')
+		FROM tasks t `
+	// threadDocs selects the summary of every thread without a segment.
+	threadDocs = `INSERT INTO threads_fts (harness, session, summary)
+		SELECT s.harness, s.session, s.text FROM summaries s
+		WHERE NOT EXISTS (SELECT 1 FROM segments g WHERE g.harness = s.harness AND g.session = s.session) `
+
+	// ?1 is a JSON array of task ids.
+	inTaskList    = `(SELECT value FROM json_each(?1))`
+	deleteTaskDoc = `DELETE FROM tasks_fts WHERE task_id IN ` + inTaskList
+	insertTaskDoc = taskDocs + `WHERE t.id IN ` + inTaskList + ` ORDER BY t.id`
+	// ?1 is a JSON array of [harness, session] pairs.
+	inThreadList    = `(SELECT value ->> 0, value ->> 1 FROM json_each(?1))`
+	deleteThreadDoc = `DELETE FROM threads_fts WHERE (harness, session) IN ` + inThreadList
+	insertThreadDoc = threadDocs + `AND (s.harness, s.session) IN ` + inThreadList + ` ORDER BY s.harness, s.session`
+)
+
+// populateSearch writes every search document. The tables are empty: the
+// fold that precedes it started from a reset schema.
+func populateSearch(ctx context.Context, tx *sql.Tx) error {
+	for _, q := range []string{
+		taskDocs + `ORDER BY t.id`,
+		threadDocs + `ORDER BY s.harness, s.session`,
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// refreshSearch rewrites the search documents of what the fold touched.
+func (f *folder) refreshSearch() error {
+	d := f.dirty
+	tasks := maps.Clone(d.tasks)
+	add := func(query string, args ...any) error {
+		rows, err := f.tx.QueryContext(f.ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			tasks[id] = true
+		}
+		return rows.Err()
+	}
+	for k := range d.tickets {
+		if err := add(`SELECT DISTINCT task FROM ticket_links WHERE provider = ? AND key = ?`, k.provider, k.key); err != nil {
+			return err
+		}
+	}
+	for link := range d.ticketLinks {
+		if err := add(`SELECT task FROM ticket_links WHERE id = ?`, link); err != nil {
+			return err
+		}
+	}
+	for k := range d.threads {
+		if err := add(`SELECT DISTINCT task FROM segments WHERE harness = ? AND session = ?`, k.harness, k.session); err != nil {
+			return err
+		}
+	}
+
+	if len(tasks) > 0 {
+		ids := slices.Sorted(maps.Keys(tasks))
+		list, err := json.Marshal(ids)
+		if err != nil {
+			return err
+		}
+		if err := f.exec(deleteTaskDoc, string(list)); err != nil {
+			return err
+		}
+		if err := f.exec(insertTaskDoc, string(list)); err != nil {
+			return err
+		}
+	}
+	if len(d.threads) > 0 {
+		pairs := make([][2]string, 0, len(d.threads))
+		for k := range d.threads {
+			pairs = append(pairs, [2]string{k.harness, k.session})
+		}
+		slices.SortFunc(pairs, func(a, b [2]string) int {
+			return cmp.Or(strings.Compare(a[0], b[0]), strings.Compare(a[1], b[1]))
+		})
+		list, err := json.Marshal(pairs)
+		if err != nil {
+			return err
+		}
+		if err := f.exec(deleteThreadDoc, string(list)); err != nil {
+			return err
+		}
+		if err := f.exec(insertThreadDoc, string(list)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

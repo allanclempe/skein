@@ -21,7 +21,7 @@ const FileName = "index.db"
 // SchemaVersion is the version of the schema below. Bump it whenever the
 // schema or the fold changes: an index of another version is rebuilt from
 // the log on the next Sync rather than migrated.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // Path returns the index's path in the data directory home.
 func Path(home string) string {
@@ -202,6 +202,21 @@ CREATE TABLE summaries (
 	PRIMARY KEY (harness, session)
 );
 
+-- Full-text search (ADR 0006). One document per task: its title, the keys
+-- and titles of its active tickets, and the summaries of the threads with a
+-- segment on it. Unattached threads (no segment at all) are searched through
+-- their summary alone. Both are derived from the tables above and refreshed
+-- for the tasks and threads each fold touches.
+CREATE VIRTUAL TABLE tasks_fts USING fts5(
+	task_id UNINDEXED, title, ticket_titles, summaries,
+	tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE VIRTUAL TABLE threads_fts USING fts5(
+	harness UNINDEXED, session UNINDEXED, summary,
+	tokenize = 'unicode61 remove_diacritics 2'
+);
+
 -- Links whose *.linked event has no *.unlinked event pointing at it.
 CREATE VIEW active_ticket_links AS
 SELECT l.* FROM ticket_links l
@@ -265,9 +280,11 @@ func schemaVersion(ctx context.Context, q queryer) (int, error) {
 // schema, empty. It runs inside the caller's transaction, so readers keep
 // seeing the old tables until it commits.
 func resetSchema(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT type, name FROM sqlite_master
-		WHERE type IN ('view', 'table') AND name NOT LIKE 'sqlite_%'
-		ORDER BY type = 'table', name`)
+	// Virtual tables are dropped as tables; their shadow tables go with them.
+	rows, err := tx.QueryContext(ctx, `SELECT CASE type WHEN 'view' THEN 'VIEW' ELSE 'TABLE' END, name
+		FROM pragma_table_list
+		WHERE schema = 'main' AND type IN ('view', 'table', 'virtual') AND name NOT LIKE 'sqlite_%'
+		ORDER BY type = 'view' DESC, name`)
 	if err != nil {
 		return err
 	}

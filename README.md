@@ -44,6 +44,8 @@ skein init                 # creates ~/.skein (or $SKEIN_HOME) with a generated 
 skein init --device laptop # or pick the device id yourself
 ```
 
+`skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
+
 ## The model in one picture
 
 ```
@@ -62,6 +64,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0003: Releases and install paths](docs/adr/0003-releases.md)
 - [ADR 0004: CLI and local storage](docs/adr/0004-cli-and-local-storage.md)
 - [ADR 0005: Folding the event log into the index](docs/adr/0005-index-fold.md)
+- [ADR 0006: Full-text search in the index](docs/adr/0006-full-text-search.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 
 ## Development

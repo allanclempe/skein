@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode"
 )
 
 // Task is a task's folded state.
@@ -237,6 +239,80 @@ func (ix *Index) Summary(ctx context.Context, harness, session string) (s Summar
 		return Summary{}, false, wrap("summary", err)
 	}
 	return s, true, nil
+}
+
+// DefaultSearchLimit is the number of hits Search returns when asked for
+// none in particular.
+const DefaultSearchLimit = 20
+
+// SearchHit is one search result: a task, or an unattached thread (one with
+// no segment) found through its summary.
+type SearchHit struct {
+	// Task is the task found; empty for a thread hit.
+	Task string
+	// Harness and Session are the thread found; empty for a task hit.
+	Harness string
+	Session string
+	// Score is the hit's BM25 score; lower is a better match.
+	Score float64
+}
+
+// Search weights: a match in a task's title counts ten times one in a
+// summary, a match in a linked ticket's key or title five times. A thread
+// summary weighs as a task's summaries do. Unindexed columns weigh nothing.
+const searchSQL = `SELECT 0 AS kind, task_id, '', '', bm25(tasks_fts, 0.0, 10.0, 5.0, 1.0) AS score
+		FROM tasks_fts WHERE tasks_fts MATCH ?1
+	UNION ALL
+	SELECT 1, '', harness, session, bm25(threads_fts, 0.0, 0.0, 1.0)
+		FROM threads_fts WHERE threads_fts MATCH ?1
+	ORDER BY score, kind, 2, 3, 4
+	LIMIT ?2`
+
+// Search returns the tasks and unattached threads matching text, best
+// first, at most limit of them (DefaultSearchLimit when limit <= 0). Every
+// word of text must match, in any field of the task: its title, a linked
+// ticket's key or title, or a summary of one of its threads. A word ending
+// in * matches as a prefix. Punctuation in a word only separates its parts,
+// which must then match next to each other, so "BLA-733" finds the ticket
+// BLA-733; FTS5 syntax is never interpreted, so no input is a syntax error.
+// Text without letters or digits matches nothing.
+func (ix *Index) Search(ctx context.Context, text string, limit int) ([]SearchHit, error) {
+	match := matchExpr(text)
+	if match == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = DefaultSearchLimit
+	}
+	return query(ctx, ix.db, "search", searchSQL, []any{match, limit}, func(r *sql.Rows) (SearchHit, error) {
+		var h SearchHit
+		var kind int
+		err := r.Scan(&kind, &h.Task, &h.Harness, &h.Session, &h.Score)
+		return h, err
+	})
+}
+
+// matchExpr turns free text into an FTS5 query of quoted phrases, one per
+// whitespace-separated word, which FTS5 joins with AND. Each phrase holds
+// the word's runs of letters, digits and marks; everything else, quotes and
+// FTS5 operators included, only separates them. A trailing * makes the
+// phrase a prefix query.
+func matchExpr(text string) string {
+	var phrases []string
+	for _, word := range strings.Fields(text) {
+		parts := strings.FieldsFunc(word, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r)
+		})
+		if len(parts) == 0 {
+			continue
+		}
+		p := `"` + strings.Join(parts, " ") + `"`
+		if strings.HasSuffix(word, "*") {
+			p += "*"
+		}
+		phrases = append(phrases, p)
+	}
+	return strings.Join(phrases, " ")
 }
 
 // query runs q and scans every row with scan.

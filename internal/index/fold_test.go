@@ -191,7 +191,7 @@ func openTemp(t *testing.T) *Index {
 func applyEvents(t *testing.T, ix *Index, events []event.Event) {
 	t.Helper()
 	err := ix.inTx(context.Background(), func(tx *sql.Tx) error {
-		rejected, err := fold(context.Background(), tx, events)
+		rejected, err := fold(context.Background(), tx, events, false)
 		if len(rejected) > 0 {
 			t.Errorf("rejected: %v", rejected)
 		}
@@ -202,11 +202,14 @@ func applyEvents(t *testing.T, ix *Index, events []event.Event) {
 	}
 }
 
-// dump renders every table and view, rows sorted, for comparison.
+// dump renders every table, view and virtual table, rows sorted, for
+// comparison. FTS5 shadow tables are left out: their layout depends on the
+// order rows were written in, while the virtual table's rows do not.
 func dump(t *testing.T, ix *Index) string {
 	t.Helper()
 	ctx := context.Background()
-	rows, err := ix.db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	rows, err := ix.db.QueryContext(ctx, `SELECT name FROM pragma_table_list
+		WHERE schema = 'main' AND type IN ('table', 'view', 'virtual') AND name NOT LIKE 'sqlite_%' ORDER BY name`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,7 +400,7 @@ func TestFoldRejectsUnfoldableEvents(t *testing.T) {
 	var rejected []error
 	err := ix.inTx(context.Background(), func(tx *sql.Tx) error {
 		var err error
-		rejected, err = fold(context.Background(), tx, []event.Event{noTask, ok, badData})
+		rejected, err = fold(context.Background(), tx, []event.Event{noTask, ok, badData}, false)
 		return err
 	})
 	if err != nil {
