@@ -83,6 +83,19 @@ Hooks run `skein resolve --harness claude --session <id>` (`--cwd` and `--branch
 
 `skein scan` backfills sessions the hooks missed from the transcripts harnesses leave on disk: threads they never saw and usage totals that changed, in one batch. Files unchanged since the last scan are skipped (`~/.skein/scan-state.json`, a local cache); `--full` re-parses everything, `--source` and `--path` narrow what is read, `--dry-run` writes nothing. Running it again records nothing new. Sources: `claude` reads Claude Code sessions from `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), subagents included, with per-model tokens, active runtime and the cost Claude Code itself reports when it is current ([ADR 0012](docs/adr/0012-claude-code-transcripts.md)). `codex` reads Codex sessions from `$CODEX_HOME/sessions` and `$CODEX_HOME/archived_sessions` (default `~/.codex`), subagents included, with per-model tokens (input net of cached input) and active runtime; Codex reports no cost, so it is estimated at read time ([ADR 0013](docs/adr/0013-codex-rollouts.md)).
 
+Where a harness reports no cost, skein estimates it at read time from a price table in USD per million tokens ([ADR 0014](docs/adr/0014-model-price-table.md)): a snapshot of [LiteLLM](https://github.com/BerriAI/litellm)'s prices built into skein, the newer `~/.skein/prices.json` that `skein prices update` fetched, and overrides in `config.toml` over both. Nothing is fetched in the background. `skein prices show <model>` shows the price used for a model as harnesses name it (`claude-opus-5-5[1m]`, `openai/gpt-6-luna`), `skein prices list --filter <text>` lists the table. Models the table lacks are left unpriced, never guessed.
+
+```toml
+prices_url = "https://mirror.example.com/litellm.json"   # top-level key: the source of `skein prices update`
+
+[prices."claude-opus-5-5"]   # USD per million tokens; fields left out keep the table's price
+input = 4
+output = 20
+cache_read = 0.2
+cache_write = 5
+cache_write_1h = 8
+```
+
 `skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
 
 ## The model in one picture
@@ -108,6 +121,10 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0008: Linking tickets, pull requests and commits](docs/adr/0008-linking-refs.md)
 - [ADR 0009: Resolving a session's task](docs/adr/0009-task-resolution.md)
 - [ADR 0010: Recording a session's task and the hook context](docs/adr/0010-recording-resolution.md)
+- [ADR 0011: Transcript scanner](docs/adr/0011-transcript-scanner.md)
+- [ADR 0012: Claude Code transcripts](docs/adr/0012-claude-code-transcripts.md)
+- [ADR 0013: Codex rollouts](docs/adr/0013-codex-rollouts.md)
+- [ADR 0014: Model price table](docs/adr/0014-model-price-table.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 
 ## Development
@@ -118,6 +135,7 @@ Requires Go 1.27+.
 make build   # builds ./bin/skein
 make test
 make lint    # go vet
+make prices  # refresh the embedded price snapshot from LiteLLM
 ```
 
 Releases are cut by pushing a `v*` tag; see [ADR 0003](docs/adr/0003-releases.md). Check the GoReleaser config locally with `goreleaser check` and `goreleaser release --snapshot --clean`.

@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -219,10 +220,76 @@ func TestValidateSettings(t *testing.T) {
 		"empty tracker":        {Tickets: Tickets{Prefixes: map[string]string{"BLA": ""}}},
 		"prefixes by case":     {Tickets: Tickets{Prefixes: map[string]string{"BLA": "linear", "bla": "jira"}}},
 		"empty ignored branch": {Resolve: Resolve{IgnoreBranches: []string{"main", " "}}},
+		"relative prices_url":  {PricesURL: "prices.json"},
+		"ftp prices_url":       {PricesURL: "ftp://mirror.example.com/prices.json"},
+		"negative price":       {Prices: map[string]ModelPrice{"claude-opus-5-5": {Output: ptr(-1)}}},
+		"NaN price":            {Prices: map[string]ModelPrice{"claude-opus-5-5": {Input: ptr(math.NaN())}}},
+		"empty price model":    {Prices: map[string]ModelPrice{" ": {Input: ptr(1)}}},
 	} {
 		cfg.Device.ID = "laptop-7f3a"
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("%s: Validate accepted %+v", name, cfg)
 		}
+	}
+}
+
+func ptr(v float64) *float64 { return &v }
+
+func TestPriceSettings(t *testing.T) {
+	home := t.TempDir()
+	if err := Save(home, &Config{Device: Device{ID: "laptop-7f3a"}}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(Path(home))
+	if strings.Contains(string(raw), "prices") {
+		t.Errorf("default price settings were written:\n%s", raw)
+	}
+	cfg, err := Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.PricesSource(); got != DefaultPricesURL {
+		t.Errorf("default prices source = %q", got)
+	}
+
+	data := `prices_url = "https://mirror.example.com/litellm.json"
+
+[device]
+id = "laptop-7f3a"
+
+[prices."claude-opus-5-5"]
+output = 18.5
+
+[prices.my-model]
+input = 1
+output = 2
+cache_write_1h = 0
+`
+	if err := os.WriteFile(Path(home), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.PricesSource(); got != "https://mirror.example.com/litellm.json" {
+		t.Errorf("prices source = %q", got)
+	}
+	opus := cfg.Prices["claude-opus-5-5"]
+	if opus.Output == nil || *opus.Output != 18.5 || opus.Input != nil {
+		t.Errorf("opus override = %+v", opus)
+	}
+	mine := cfg.Prices["my-model"]
+	if mine.CacheWrite1h == nil || *mine.CacheWrite1h != 0 || mine.CacheRead != nil {
+		t.Errorf("my-model override = %+v", mine)
+	}
+
+	// Saved settings survive a round trip, with prices_url before any table.
+	if err := Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Load(home)
+	if err != nil || again.PricesURL != cfg.PricesURL || len(again.Prices) != 2 || *again.Prices["claude-opus-5-5"].Output != 18.5 {
+		t.Errorf("round trip = %+v, %v", again, err)
 	}
 }

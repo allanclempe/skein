@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -35,9 +37,45 @@ var ErrNotInitialized = errors.New("skein is not initialized")
 
 // Config is the content of config.toml.
 type Config struct {
-	Device  Device  `toml:"device"`
-	Tickets Tickets `toml:"tickets,omitempty"`
-	Resolve Resolve `toml:"resolve,omitempty"`
+	// PricesURL is where `skein prices update` fetches LiteLLM's price
+	// list from, for a mirror or proxy; "" means DefaultPricesURL.
+	PricesURL string  `toml:"prices_url,omitempty"`
+	Device    Device  `toml:"device"`
+	Tickets   Tickets `toml:"tickets,omitempty"`
+	Resolve   Resolve `toml:"resolve,omitempty"`
+	// Prices overrides the price table per model ([prices."<model>"]).
+	Prices map[string]ModelPrice `toml:"prices,omitempty"`
+}
+
+// DefaultPricesURL is LiteLLM's price list, the default source of
+// `skein prices update`.
+const DefaultPricesURL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+
+// ModelPrice overrides one model's prices, in USD per million tokens. A nil
+// field keeps the price table's value for the model.
+type ModelPrice struct {
+	Input        *float64 `toml:"input,omitempty"`
+	Output       *float64 `toml:"output,omitempty"`
+	CacheRead    *float64 `toml:"cache_read,omitempty"`
+	CacheWrite   *float64 `toml:"cache_write,omitempty"`
+	CacheWrite1h *float64 `toml:"cache_write_1h,omitempty"`
+}
+
+// PricesSource returns the configured prices_url, else DefaultPricesURL.
+func (cfg *Config) PricesSource() string {
+	if cfg.PricesURL != "" {
+		return cfg.PricesURL
+	}
+	return DefaultPricesURL
+}
+
+// ValidatePricesURL reports whether u is an absolute http or https URL.
+func ValidatePricesURL(u string) error {
+	parsed, err := url.Parse(u)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return fmt.Errorf("invalid prices_url %q: use an http or https URL", u)
+	}
+	return nil
 }
 
 // Tickets configures how ticket keys are recognised.
@@ -114,6 +152,24 @@ func (cfg *Config) Validate() error {
 	for _, b := range cfg.Resolve.IgnoreBranches {
 		if strings.TrimSpace(b) == "" {
 			return errors.New("ignore_branches holds an empty branch name")
+		}
+	}
+	if cfg.PricesURL != "" {
+		if err := ValidatePricesURL(cfg.PricesURL); err != nil {
+			return err
+		}
+	}
+	for model, p := range cfg.Prices {
+		if strings.TrimSpace(model) == "" {
+			return errors.New("prices holds an empty model name")
+		}
+		for _, f := range []struct {
+			name string
+			v    *float64
+		}{{"input", p.Input}, {"output", p.Output}, {"cache_read", p.CacheRead}, {"cache_write", p.CacheWrite}, {"cache_write_1h", p.CacheWrite1h}} {
+			if f.v != nil && (*f.v < 0 || math.IsNaN(*f.v) || math.IsInf(*f.v, 0)) {
+				return fmt.Errorf("invalid price %s for model %q: use a number of USD per million tokens, 0 or more", f.name, model)
+			}
 		}
 	}
 	return nil
