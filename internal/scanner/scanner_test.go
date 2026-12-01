@@ -711,6 +711,57 @@ func TestScanSummaries(t *testing.T) {
 	}
 }
 
+func TestSummaryPrepareAndSummariesOnly(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	rep := report("s1")
+	rep.Digest = &Digest{Texts: []string{"done"}}
+	rep.Usage = []UsagePoint{{At: rep.StartedAt, Model: "opus", Input: 5, Output: 2}}
+
+	var prepared []*index.Summary
+	asked := ""
+	runner := NewRunner(f.store, f.index, f.home)
+	runner.Prepare = func(_ context.Context, r SessionReport, have *index.Summary) {
+		prepared = append(prepared, have)
+		asked = "llm: " + r.Digest.Texts[0]
+	}
+	runner.Summarize = func(_ SessionReport, have *index.Summary) SummaryDecision {
+		if asked == "" || (have != nil && have.Text == asked) {
+			return SummaryDecision{}
+		}
+		return SummaryDecision{Write: &event.SummaryWrittenData{Text: asked, Source: "llm"}}
+	}
+
+	// A dry run never prepares.
+	dry := *runner
+	if _, err := dry.Run(ctx, nil, Options{DryRun: true}); err != nil || len(prepared) != 0 {
+		t.Fatalf("dry run prepared %d, %v", len(prepared), err)
+	}
+
+	// Summaries writes summary.written only, prepared on the latest log.
+	res, err := runner.Summaries(ctx, []SessionReport{rep})
+	if err != nil || res.Events != 1 || res.Sources[0].SummaryWritten != 1 || res.Sources[0].UsageReported != 0 || len(prepared) != 1 || prepared[0] != nil {
+		t.Fatalf("summaries = %+v, %v, prepared %v", res, err, prepared)
+	}
+	read, err := f.store.ReadAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range read.Events {
+		if e.Type != event.SummaryWritten {
+			t.Errorf("summarize wrote %s", e.Type)
+		}
+	}
+	// Prepare sees the summary written; nothing new to write.
+	if res, err := runner.Summaries(ctx, []SessionReport{rep}); err != nil || res.Events != 0 || prepared[1] == nil || prepared[1].Text != "llm: done" {
+		t.Errorf("again = %+v, %v", res, err)
+	}
+	// Report still writes the rest, the summary aside.
+	if res, err := runner.Report(ctx, []SessionReport{rep}); err != nil || res.Sources[0].ThreadsSeen != 1 || res.Sources[0].UsageReported != 1 {
+		t.Errorf("report = %+v, %v", res, err)
+	}
+}
+
 func TestDigestLimits(t *testing.T) {
 	var d Digest
 	d.SetPrompt("  ")

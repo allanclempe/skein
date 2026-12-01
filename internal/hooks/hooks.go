@@ -566,9 +566,11 @@ func (c *Capture) Detach(_ context.Context, in HookInput) (HookOutput, error) {
 
 // Work is the detached worker of Stop and SessionEnd: it records the
 // session's usage from its transcript (RecordUsage), with its handoff
-// summary unless [summary] mode is off (ADR 0020). After Stop, a summary
-// is written at most once a minute; SessionEnd writes it whenever it
-// changed. The summary's text is never logged.
+// summary unless [summary] mode is off (ADR 0020). After Stop, a
+// heuristic summary is written at most once a minute; SessionEnd writes
+// it whenever it changed, and with mode "llm" asks the LLM for it first,
+// falling back to the heuristic (ADR 0029); Stop never calls the LLM.
+// The summary's text and the digest are never logged.
 func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
 	d, closeData, err := c.Open(ctx)
 	if err != nil {
@@ -583,7 +585,10 @@ func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
 	if c.Config != nil {
 		cfg = c.Config.Summary
 	}
-	return RecordUsage(ctx, d, in, summary.Policy{Config: cfg, Now: c.Now}.Func(trigger))
+	p := summary.New(cfg, c.Log.Printf)
+	p.Now = c.Now
+	decide, prepare := p.Funcs(trigger)
+	return RecordUsage(ctx, d, in, decide, prepare)
 }
 
 // WorkerBudget bounds a detached worker. Nobody waits for it, but a stuck

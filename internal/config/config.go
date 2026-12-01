@@ -123,9 +123,11 @@ func (r Resolve) IgnoredBranches() []string {
 }
 
 // Summary configures the handoff summaries written when sessions end
-// (ADR 0020).
+// (ADR 0020), and the optional LLM summarizer (ADR 0029).
 type Summary struct {
-	// Mode is SummaryHeuristic (the default when "") or SummaryOff.
+	// Mode is SummaryHeuristic (the default when ""), SummaryLLM or
+	// SummaryOff. Only SummaryLLM ever calls an LLM: an API key in the
+	// environment alone never does.
 	Mode string `toml:"mode,omitempty"`
 	// MaxChars caps a summary's length in characters; 0 means
 	// DefaultSummaryMaxChars.
@@ -133,22 +135,55 @@ type Summary struct {
 	// IdleMinutes is how long a session's transcript must be unchanged
 	// before `skein scan` summarizes it; 0 means DefaultSummaryIdleMinutes.
 	IdleMinutes int `toml:"idle_minutes,omitempty"`
+	// Provider is the LLM API: ProviderAnthropic (the default when ""),
+	// ProviderOpenAI or ProviderOpenAICompat.
+	Provider string `toml:"provider,omitempty"`
+	// Model is the LLM model; "" means the provider's default.
+	Model string `toml:"model,omitempty"`
+	// BaseURL is the API's base URL; "" means the provider's default.
+	// It is required for ProviderOpenAICompat.
+	BaseURL string `toml:"base_url,omitempty"`
+	// APIKeyEnv names the environment variable holding the API key; ""
+	// means the provider's default. The key itself is never stored here.
+	APIKeyEnv string `toml:"api_key_env,omitempty"`
 }
 
 // Summary modes.
 const (
 	SummaryHeuristic = "heuristic"
+	SummaryLLM       = "llm"
 	SummaryOff       = "off"
+)
+
+// LLM providers of the summarizer.
+const (
+	// ProviderAnthropic is Anthropic's Messages API.
+	ProviderAnthropic = "anthropic"
+	// ProviderOpenAI is OpenAI's Chat Completions API.
+	ProviderOpenAI = "openai"
+	// ProviderOpenAICompat is any Chat Completions compatible API at
+	// base_url (Ollama, OpenRouter, a gateway).
+	ProviderOpenAICompat = "openai-compat"
 )
 
 // Summary defaults.
 const (
 	DefaultSummaryMaxChars    = 320
 	DefaultSummaryIdleMinutes = 5
+
+	DefaultAnthropicModel   = "claude-haiku-5-5"
+	DefaultAnthropicBaseURL = "https://api.anthropic.com"
+	DefaultAnthropicKeyEnv  = "ANTHROPIC_API_KEY"
+	DefaultOpenAIModel      = "gpt-6-luna"
+	DefaultOpenAIBaseURL    = "https://api.openai.com/v1"
+	DefaultOpenAIKeyEnv     = "OPENAI_API_KEY"
 )
 
 // Enabled reports whether summaries are written.
 func (s Summary) Enabled() bool { return s.Mode != SummaryOff }
+
+// LLM reports whether summaries are asked of an LLM (mode = "llm").
+func (s Summary) LLM() bool { return s.Mode == SummaryLLM }
 
 // Max returns max_chars, or its default.
 func (s Summary) Max() int {
@@ -164,6 +199,97 @@ func (s Summary) Idle() int {
 		return DefaultSummaryIdleMinutes
 	}
 	return s.IdleMinutes
+}
+
+// LLMProvider returns provider, or its default.
+func (s Summary) LLMProvider() string {
+	if s.Provider == "" {
+		return ProviderAnthropic
+	}
+	return s.Provider
+}
+
+// LLMModel returns model, or the provider's default ("" for
+// openai-compat, which has none).
+func (s Summary) LLMModel() string {
+	if s.Model != "" {
+		return s.Model
+	}
+	switch s.LLMProvider() {
+	case ProviderAnthropic:
+		return DefaultAnthropicModel
+	case ProviderOpenAI:
+		return DefaultOpenAIModel
+	}
+	return ""
+}
+
+// LLMBaseURL returns base_url without a trailing slash, or the
+// provider's default ("" for openai-compat).
+func (s Summary) LLMBaseURL() string {
+	if s.BaseURL != "" {
+		return strings.TrimRight(s.BaseURL, "/")
+	}
+	switch s.LLMProvider() {
+	case ProviderAnthropic:
+		return DefaultAnthropicBaseURL
+	case ProviderOpenAI:
+		return DefaultOpenAIBaseURL
+	}
+	return ""
+}
+
+// LLMKeyEnv returns api_key_env, or the provider's default ("" for
+// openai-compat: a local server needs no key).
+func (s Summary) LLMKeyEnv() string {
+	if s.APIKeyEnv != "" {
+		return s.APIKeyEnv
+	}
+	switch s.LLMProvider() {
+	case ProviderAnthropic:
+		return DefaultAnthropicKeyEnv
+	case ProviderOpenAI:
+		return DefaultOpenAIKeyEnv
+	}
+	return ""
+}
+
+// envNamePattern is an environment variable's name.
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// validate reports the first invalid [summary] setting.
+func (s Summary) validate() error {
+	switch s.Mode {
+	case "", SummaryHeuristic, SummaryLLM, SummaryOff:
+	default:
+		return fmt.Errorf("invalid summary mode %q: use %q, %q or %q", s.Mode, SummaryHeuristic, SummaryLLM, SummaryOff)
+	}
+	if s.MaxChars < 0 || (s.MaxChars > 0 && s.MaxChars < 40) {
+		return fmt.Errorf("invalid summary max_chars %d: use 40 or more", s.MaxChars)
+	}
+	if s.IdleMinutes < 0 {
+		return fmt.Errorf("invalid summary idle_minutes %d: use 1 or more", s.IdleMinutes)
+	}
+	switch s.Provider {
+	case "", ProviderAnthropic, ProviderOpenAI, ProviderOpenAICompat:
+	default:
+		return fmt.Errorf("invalid summary provider %q: use %q, %q or %q", s.Provider, ProviderAnthropic, ProviderOpenAI, ProviderOpenAICompat)
+	}
+	if s.BaseURL != "" {
+		if u, err := url.Parse(s.BaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return fmt.Errorf("invalid summary base_url %q: use an http or https URL without credentials", s.BaseURL)
+		}
+	}
+	if s.Provider == ProviderOpenAICompat && (s.BaseURL == "" || strings.TrimSpace(s.Model) == "") {
+		return fmt.Errorf("summary provider %q needs base_url and model", ProviderOpenAICompat)
+	}
+	if s.Model != "" && strings.TrimSpace(s.Model) == "" {
+		return errors.New("invalid summary model: empty")
+	}
+	if s.APIKeyEnv != "" && !envNamePattern.MatchString(s.APIKeyEnv) {
+		return fmt.Errorf("invalid summary api_key_env %q: name an environment variable, such as %s; never put the key itself in config.toml", s.APIKeyEnv, DefaultAnthropicKeyEnv)
+	}
+	return nil
 }
 
 // Inbox configures triage of unattached threads (ADR 0023) and the
@@ -318,16 +444,8 @@ func (cfg *Config) validateSettings() error {
 			return errors.New("ignore_branches holds an empty branch name")
 		}
 	}
-	switch cfg.Summary.Mode {
-	case "", SummaryHeuristic, SummaryOff:
-	default:
-		return fmt.Errorf("invalid summary mode %q: use %q or %q", cfg.Summary.Mode, SummaryHeuristic, SummaryOff)
-	}
-	if cfg.Summary.MaxChars < 0 || (cfg.Summary.MaxChars > 0 && cfg.Summary.MaxChars < 40) {
-		return fmt.Errorf("invalid summary max_chars %d: use 40 or more", cfg.Summary.MaxChars)
-	}
-	if cfg.Summary.IdleMinutes < 0 {
-		return fmt.Errorf("invalid summary idle_minutes %d: use 1 or more", cfg.Summary.IdleMinutes)
+	if err := cfg.Summary.validate(); err != nil {
+		return err
 	}
 	if v := cfg.Inbox.PromptMinCostUSD; v != nil && (*v < 0 || math.IsNaN(*v) || math.IsInf(*v, 0)) {
 		return fmt.Errorf("invalid inbox prompt_min_cost_usd %v: use a number of USD, 0 or more", *v)
@@ -428,6 +546,9 @@ func Load(home string) (*Config, error) {
 		}
 		return nil, fmt.Errorf("read %s: %w", Path(home), err)
 	}
+	if err := checkNoAPIKey(raw); err != nil {
+		return nil, fmt.Errorf("%s: %w", Path(home), err)
+	}
 	var cfg Config
 	if _, err := toml.Decode(string(raw), &cfg); err != nil {
 		cfg, err = decodeWithoutPrices(raw, err)
@@ -446,6 +567,23 @@ func Load(home string) (*Config, error) {
 		cfg.Prices = nil
 	}
 	return &cfg, nil
+}
+
+// checkNoAPIKey rejects an API key written into [summary]: it belongs in
+// the environment variable api_key_env names, never in config.toml.
+func checkNoAPIKey(raw []byte) error {
+	var doc struct {
+		Summary map[string]any `toml:"summary"`
+	}
+	if _, err := toml.Decode(string(raw), &doc); err != nil {
+		return nil // the full decode reports it
+	}
+	for _, k := range []string{"api_key", "apikey", "key", "token"} {
+		if _, ok := doc.Summary[k]; ok {
+			return fmt.Errorf("[summary] %s: never store an API key in config.toml; set api_key_env to the name of the environment variable holding it", k)
+		}
+	}
+	return nil
 }
 
 // decodeWithoutPrices decodes raw, which failed to decode with decodeErr,

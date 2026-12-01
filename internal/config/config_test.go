@@ -225,7 +225,13 @@ func TestValidateSettings(t *testing.T) {
 		"negative price":       {Prices: map[string]ModelPrice{"claude-opus-5-5": {Output: ptr(-1)}}},
 		"NaN price":            {Prices: map[string]ModelPrice{"claude-opus-5-5": {Input: ptr(math.NaN())}}},
 		"empty price model":    {Prices: map[string]ModelPrice{" ": {Input: ptr(1)}}},
-		"unknown summary mode": {Summary: Summary{Mode: "llm"}},
+		"unknown summary mode": {Summary: Summary{Mode: "gpt"}},
+		"unknown provider":     {Summary: Summary{Mode: "llm", Provider: "gemini"}},
+		"bad base_url":         {Summary: Summary{Provider: "openai", BaseURL: "ftp://x"}},
+		"base_url credentials": {Summary: Summary{BaseURL: "https://u:p@api.example.com"}},
+		"compat without url":   {Summary: Summary{Provider: "openai-compat", Model: "llama3"}},
+		"compat without model": {Summary: Summary{Provider: "openai-compat", BaseURL: "http://localhost:11434/v1"}},
+		"key as api_key_env":   {Summary: Summary{APIKeyEnv: "sk-ant-FAKE-abc"}},
 		"tiny summary":         {Summary: Summary{MaxChars: 10}},
 		"negative idle":        {Summary: Summary{IdleMinutes: -1}},
 		"negative prompt cost": {Inbox: Inbox{PromptMinCostUSD: ptr(-0.1)}},
@@ -319,6 +325,44 @@ func TestSummarySettings(t *testing.T) {
 	}
 	if cfg.Summary.Enabled() || cfg.Summary.Max() != 200 || cfg.Summary.Idle() != 10 {
 		t.Errorf("summary = %+v", cfg.Summary)
+	}
+}
+
+func TestLLMSummarySettings(t *testing.T) {
+	var s Summary
+	if s.LLM() || s.LLMProvider() != "anthropic" || s.LLMModel() != DefaultAnthropicModel ||
+		s.LLMBaseURL() != "https://api.anthropic.com" || s.LLMKeyEnv() != "ANTHROPIC_API_KEY" {
+		t.Errorf("anthropic defaults = %v %s %s %s %s", s.LLM(), s.LLMProvider(), s.LLMModel(), s.LLMBaseURL(), s.LLMKeyEnv())
+	}
+	o := Summary{Mode: "llm", Provider: "openai"}
+	if !o.LLM() || o.LLMModel() != DefaultOpenAIModel || o.LLMBaseURL() != "https://api.openai.com/v1" || o.LLMKeyEnv() != "OPENAI_API_KEY" {
+		t.Errorf("openai defaults = %s %s %s", o.LLMModel(), o.LLMBaseURL(), o.LLMKeyEnv())
+	}
+	c := Summary{Mode: "llm", Provider: "openai-compat", BaseURL: "http://localhost:11434/v1/", Model: "llama3"}
+	if err := c.validate(); err != nil || c.LLMBaseURL() != "http://localhost:11434/v1" || c.LLMKeyEnv() != "" {
+		t.Errorf("compat = %v %s %q", err, c.LLMBaseURL(), c.LLMKeyEnv())
+	}
+
+	home := t.TempDir()
+	data := "[device]\nid = \"laptop-7f3a\"\n\n[summary]\nmode = \"llm\"\nprovider = \"openai\"\nmodel = \"gpt-x\"\napi_key_env = \"MY_KEY\"\n"
+	if err := os.WriteFile(Path(home), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Summary.LLM() || cfg.Summary.LLMModel() != "gpt-x" || cfg.Summary.LLMKeyEnv() != "MY_KEY" {
+		t.Errorf("summary = %+v", cfg.Summary)
+	}
+
+	// An API key in config.toml is refused, and never echoed.
+	data = "[device]\nid = \"laptop-7f3a\"\n\n[summary]\nmode = \"llm\"\napi_key = \"sk-ant-FAKE-0123456789\"\n"
+	if err := os.WriteFile(Path(home), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(home); err == nil || !strings.Contains(err.Error(), "api_key_env") || strings.Contains(err.Error(), "FAKE") {
+		t.Errorf("api_key in config = %v", err)
 	}
 }
 

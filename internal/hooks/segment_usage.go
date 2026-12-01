@@ -85,8 +85,9 @@ type UsageResult struct {
 // what the hook parsed is not parsed again by the next scan.
 //
 // summarize, when not nil, adds the session's handoff summary to the same
-// batch (ADR 0020); the transcript is parsed once for both.
-func RecordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.SummaryFunc) (UsageResult, error) {
+// batch (ADR 0020); the transcript is parsed once for both. prepare, when
+// not nil, asks the LLM for it before the store lock (ADR 0029).
+func RecordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.SummaryFunc, prepare scanner.SummaryPrepareFunc) (UsageResult, error) {
 	t, ok := transcriptsOf[in.Harness]
 	if !ok {
 		return UsageResult{}, fmt.Errorf("no transcript parser for harness %q", in.Harness)
@@ -155,7 +156,7 @@ func RecordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 		local.Files, local.Turns, local.SourceMtime = slices.Clone(rep.Digest.Files), &turns, info.ModTime()
 	}
 	runner := scanner.NewRunner(d.Store, d.Index, d.Home)
-	runner.Summarize = summarize
+	runner.Summarize, runner.Prepare = summarize, prepare
 	res, err := runner.Report(ctx, []scanner.SessionReport{rep})
 	if err != nil {
 		return out, err
@@ -184,4 +185,48 @@ func RecordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 		cache.SetFile(source, p, states[i])
 	}
 	return out, cache.Save()
+}
+
+// ReadSession parses the transcript of harness's session for its digest
+// and usage, as a worker does: path, else the transcript found by session
+// id where the harness allows it. ModTime is the latest modification time
+// of the session's files.
+func ReadSession(ctx context.Context, harness, session, path string) (scanner.SessionReport, error) {
+	t, ok := transcriptsOf[harness]
+	if !ok {
+		return scanner.SessionReport{}, fmt.Errorf("no transcript parser for harness %q", harness)
+	}
+	if path == "" {
+		if t.find == nil || session == "" {
+			return scanner.SessionReport{}, errors.New("no transcript path known")
+		}
+		var err error
+		if path, err = t.find(session); err != nil {
+			return scanner.SessionReport{}, err
+		}
+	}
+	paths, err := t.files(ctx, path)
+	if err != nil {
+		return scanner.SessionReport{}, err
+	}
+	rep, err := t.parse(ctx, path)
+	if err != nil {
+		return rep, err
+	}
+	for _, p := range paths {
+		if info, err := os.Stat(p); err == nil && info.ModTime().After(rep.ModTime) {
+			rep.ModTime = info.ModTime()
+		}
+	}
+	return rep, nil
+}
+
+// IsNoSession reports whether err says a transcript holds no session yet.
+func IsNoSession(err error) bool {
+	for _, t := range transcriptsOf {
+		if errors.Is(err, t.noSession) {
+			return true
+		}
+	}
+	return false
 }

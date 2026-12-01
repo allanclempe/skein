@@ -63,6 +63,12 @@ type SummaryDecision struct {
 // thread's current summary (nil when it has none), on the latest log.
 type SummaryFunc func(rep SessionReport, have *index.Summary) SummaryDecision
 
+// SummaryPrepareFunc does the slow part of a session's summary (asking an
+// LLM, ADR 0029) before the store lock is taken, given the thread's
+// current summary then; the SummaryFunc decides under the lock with what
+// it found. It is never called on a dry run.
+type SummaryPrepareFunc func(ctx context.Context, rep SessionReport, have *index.Summary)
+
 // Runner runs sources and records what they find.
 type Runner struct {
 	store *store.Store
@@ -71,6 +77,11 @@ type Runner struct {
 	// Summarize, when set, adds each session's summary.written to the
 	// batch (ADR 0020); nil writes no summaries.
 	Summarize SummaryFunc
+	// Prepare, when set with Summarize, runs for each session before the
+	// batch is built under the store lock.
+	Prepare SummaryPrepareFunc
+	// summariesOnly writes summary.written and nothing else.
+	summariesOnly bool
 }
 
 // NewRunner returns a runner writing to s, deciding on ix, which it keeps
@@ -179,6 +190,38 @@ func (r *Runner) Report(ctx context.Context, reports []SessionReport) (Result, e
 	return res, r.record(ctx, sessions, &res)
 }
 
+// Summaries records the summary.written reports add, as Report would,
+// and nothing else: no thread.seen or usage.reported. It is
+// `skein summarize`'s.
+func (r *Runner) Summaries(ctx context.Context, reports []SessionReport) (Result, error) {
+	only := *r
+	only.summariesOnly = true
+	return only.Report(ctx, reports)
+}
+
+// prepare runs r.Prepare for each session on the latest log, before the
+// store lock is taken.
+func (r *Runner) prepare(ctx context.Context, sessions []session) error {
+	if r.Summarize == nil || r.Prepare == nil {
+		return nil
+	}
+	if _, err := r.index.Sync(ctx, r.store); err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		var have *index.Summary
+		sum, ok, err := r.index.Summary(ctx, s.Harness, s.Session)
+		if err != nil {
+			return err
+		}
+		if ok {
+			have = &sum
+		}
+		r.Prepare(ctx, s.SessionReport, have)
+	}
+	return nil
+}
+
 // record writes what sessions add to the log, in one batch under the
 // store lock, or only counts it on a dry run.
 func (r *Runner) record(ctx context.Context, sessions []session, res *Result) error {
@@ -189,13 +232,15 @@ func (r *Runner) record(ctx context.Context, sessions []session, res *Result) er
 		res.Deferred = nil
 		var events []event.Event
 		for _, s := range sessions {
-			evs, seen, usage, err := r.sessionEvents(ctx, clock, s.SessionReport)
-			if err != nil {
-				return nil, err
+			if !r.summariesOnly {
+				evs, seen, usage, err := r.sessionEvents(ctx, clock, s.SessionReport)
+				if err != nil {
+					return nil, err
+				}
+				events = append(events, evs...)
+				res.Sources[s.source].ThreadsSeen += seen
+				res.Sources[s.source].UsageReported += usage
 			}
-			events = append(events, evs...)
-			res.Sources[s.source].ThreadsSeen += seen
-			res.Sources[s.source].UsageReported += usage
 			sum, deferred, err := r.summaryEvent(ctx, clock, s.SessionReport)
 			if err != nil {
 				return nil, err
@@ -220,6 +265,9 @@ func (r *Runner) record(ctx context.Context, sessions []session, res *Result) er
 		return err
 	}
 
+	if err := r.prepare(ctx, sessions); err != nil {
+		return err
+	}
 	batch, err := r.store.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
 		if _, err := r.index.SyncLocked(ctx, r.store, clock); err != nil {
 			return nil, err

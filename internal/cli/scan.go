@@ -7,6 +7,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/allanclempe/skein/internal/config"
+	"github.com/allanclempe/skein/internal/hooks"
 	"github.com/allanclempe/skein/internal/scanner"
 	"github.com/allanclempe/skein/internal/summary"
 	// Built-in scan sources register themselves.
@@ -31,7 +32,10 @@ func newScanCmd(opts *options) *cobra.Command {
 missing: threads hooks never saw, usage totals that changed (ADR 0011), and
 the handoff summary of sessions idle for [summary] idle_minutes (default 5)
 whose summary is missing or out of date (ADR 0020). A session still active is
-read again by the next scan; a summary an LLM wrote is never replaced.
+read again by the next scan; a summary an LLM wrote is never replaced by the
+heuristic. With [summary] mode = "llm", idle sessions are summarized by the
+LLM instead, falling back to the heuristic when it fails (ADR 0029); a dry
+run never calls it.
 
 Files parsed before and unchanged since (same size and modification time) are
 skipped, using the local cache scan-state.json; --full re-parses everything.
@@ -76,7 +80,7 @@ what would be recorded and writes nothing.`,
 				return err
 			}
 			runner := scanner.NewRunner(d.store, d.index, d.home)
-			runner.Summarize = summary.Policy{Config: cfg.Summary}.Func(summary.Scan)
+			runner.Summarize, runner.Prepare = summary.New(cfg.Summary, hooks.NewLogger(d.home).Printf).Funcs(summary.Scan)
 			res, err := runner.Run(ctx, sources, run)
 			if err != nil {
 				return err

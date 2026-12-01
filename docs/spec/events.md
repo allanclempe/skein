@@ -86,10 +86,10 @@ A writer reports a key only when its totals differ from what the log already hol
 
 | Field | Meaning |
 |---|---|
-| `text` | the summary, one line; redacted of credentials before it is written, and at most `[summary] max_chars` characters (default 320) for a heuristic summary |
-| `source` | who wrote it: `heuristic` (skein's offline heuristic) or `llm`; absent when unknown |
+| `text` | the summary, one line; redacted of credentials before it is written, and at most `[summary] max_chars` characters (default 320) |
+| `source` | who wrote it: `heuristic` (skein's offline heuristic) or `llm` (the LLM of `[summary] mode = "llm"`, [ADR 0029](../adr/0029-llm-summaries.md)); absent when unknown |
 
-The envelope has no `task`: a summary belongs to its thread and follows it to whatever task the thread is attached to. A heuristic summary may quote the session's title or its first prompt, only redacted and truncated. A `heuristic` writer writes only when its text differs from the thread's current summary, and never replaces a summary of another source.
+The envelope has no `task`: a summary belongs to its thread and follows it to whatever task the thread is attached to. A heuristic summary may quote the session's title or its first prompt, only redacted and truncated. A `heuristic` writer writes only when its text differs from the thread's current summary, and never replaces a summary of another source. An `llm` summary is written from the redacted digest only, its answer redacted again; it replaces no summary, a `heuristic` one, or an `llm` one older than the session's last change, and never one of unknown source.
 
 Cost estimates are computed at read time from the current price table ([ADR 0014](../adr/0014-model-price-table.md)) and are never written into events: an estimate frozen into an immutable, synced log would stay wrong after the table is fixed. Readers price each `(task, harness, session, model)` row of usage on its own: the reported `cost_usd`, else an estimate, else unknown ([ADR 0015](../adr/0015-cost-at-read-time.md)).
 

@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -174,5 +178,127 @@ func TestCodexWorkerWritesSummary(t *testing.T) {
 	s, ok, err := f.index.Summary(ctx, "codex", codexSession)
 	if err != nil || !ok || s.Text != "CSV export works; the timezone bug is still open. · files: export.go" {
 		t.Errorf("summary = %+v, %v, %v", s, ok, err)
+	}
+}
+
+// llmServer is a mock Anthropic Messages API counting its requests and
+// keeping their bodies; fail makes it answer 503.
+type llmServer struct {
+	*httptest.Server
+	mu     sync.Mutex
+	bodies []string
+	fail   bool
+}
+
+func newLLMServer(t *testing.T) *llmServer {
+	t.Helper()
+	s := &llmServer{}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		s.mu.Lock()
+		s.bodies = append(s.bodies, string(raw))
+		fail := s.fail
+		s.mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		io.WriteString(w, `{"content":[{"type":"text","text":"Pagination shipped; the timezone bug is still open."}]}`)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *llmServer) calls() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.bodies...)
+}
+
+func TestWorkerLLMSummaryOnSessionEndOnly(t *testing.T) {
+	f := newCaptureFixture(t)
+	ctx := context.Background()
+	llm := newLLMServer(t)
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-FAKE-api03-0123456789abcdefghijklmnop")
+	f.capture.Config.Summary = config.Summary{Mode: config.SummaryLLM, BaseURL: llm.URL}
+	path := filepath.Join(t.TempDir(), "s1.jsonl")
+	if _, err := f.capture.SessionStart(ctx, f.input(EventSessionStart, path)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stop never calls the LLM: the heuristic writes the summary.
+	chat(t, path, f.repo, "export invoices", "Pagination done with token ghp_FAKEabcdefghijklmnopqrstuvwxyz0123; timezone bug left.")
+	if res, err := f.capture.Work(ctx, f.input(EventStop, path)); err != nil || res.SummaryWritten != 1 || !res.SummaryDeferred {
+		t.Fatalf("Stop = %+v, %v", res, err)
+	}
+	if s, _, _ := f.index.Summary(ctx, "claude", "s1"); s.Source != "heuristic" || len(llm.calls()) != 0 {
+		t.Fatalf("after Stop: %+v, %d LLM calls", s, len(llm.calls()))
+	}
+
+	// SessionEnd asks it, with the redacted digest only, even with no turn
+	// since the Stop: the Stop left the transcript out of the scan cache.
+	if res, err := f.capture.Work(ctx, f.input(EventSessionEnd, path)); err != nil || res.SummaryWritten != 1 {
+		t.Fatalf("SessionEnd = %+v, %v", res, err)
+	}
+	s, _, _ := f.index.Summary(ctx, "claude", "s1")
+	if s.Source != "llm" || s.Text != "Pagination shipped; the timezone bug is still open." {
+		t.Errorf("summary = %+v", s)
+	}
+	calls := llm.calls()
+	if len(calls) != 1 || strings.Contains(calls[0], "FAKE") || !strings.Contains(calls[0], "[REDACTED]") {
+		t.Errorf("LLM calls = %q", calls)
+	}
+
+	// A later Stop of the resumed session leaves the LLM's summary.
+	chat(t, path, f.repo, "export invoices", "Started on the timezone bug in the exporter today.")
+	if res, err := f.capture.Work(ctx, f.input(EventStop, path)); err != nil || res.SummaryWritten != 0 || !res.SummaryDeferred || len(llm.calls()) != 1 {
+		t.Errorf("Stop after an LLM summary = %+v, %v", res, err)
+	}
+
+	// The LLM down at the next SessionEnd: the heuristic never replaces
+	// its summary, and the failure is logged without the digest.
+	llm.mu.Lock()
+	llm.fail = true
+	llm.mu.Unlock()
+	if res, err := f.capture.Work(ctx, f.input(EventSessionEnd, path)); err != nil || res.SummaryWritten != 0 {
+		t.Errorf("SessionEnd with the LLM down = %+v, %v", res, err)
+	}
+	log, _ := os.ReadFile(f.log.Path)
+	if !strings.Contains(string(log), "HTTP 503") || strings.Contains(string(log), "timezone") || strings.Contains(string(log), "FAKE") {
+		t.Errorf("hook.log:\n%s", log)
+	}
+}
+
+func TestWorkerLLMFallsBackToHeuristic(t *testing.T) {
+	f := newCaptureFixture(t)
+	ctx := context.Background()
+	llm := newLLMServer(t)
+	llm.fail = true
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-FAKE-api03-0123456789abcdefghijklmnop")
+	f.capture.Config.Summary = config.Summary{Mode: config.SummaryLLM, BaseURL: llm.URL}
+	path := filepath.Join(t.TempDir(), "s1.jsonl")
+	chat(t, path, f.repo, "export invoices", "Pagination done, the timezone bug is left.")
+	if res, err := f.capture.Work(ctx, f.input(EventSessionEnd, path)); err != nil || res.SummaryWritten != 1 || len(llm.calls()) != 1 {
+		t.Fatalf("Work = %+v, %v", res, err)
+	}
+	if s, _, _ := f.index.Summary(ctx, "claude", "s1"); s.Source != "heuristic" || !strings.HasPrefix(s.Text, "Pagination done") {
+		t.Errorf("summary = %+v", s)
+	}
+}
+
+func TestWorkerAPIKeyAloneNeverCallsLLM(t *testing.T) {
+	f := newCaptureFixture(t)
+	ctx := context.Background()
+	llm := newLLMServer(t)
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-FAKE-api03-0123456789abcdefghijklmnop")
+	t.Setenv("OPENAI_API_KEY", "sk-proj-FAKE0123456789abcdefghijklmnop")
+	f.capture.Config.Summary = config.Summary{BaseURL: llm.URL}
+	path := filepath.Join(t.TempDir(), "s1.jsonl")
+	chat(t, path, f.repo, "export invoices", "Pagination done, the timezone bug is left.")
+	if res, err := f.capture.Work(ctx, f.input(EventSessionEnd, path)); err != nil || res.SummaryWritten != 1 {
+		t.Fatalf("Work = %+v, %v", res, err)
+	}
+	if s, _, _ := f.index.Summary(ctx, "claude", "s1"); s.Source != "heuristic" || len(llm.calls()) != 0 {
+		t.Errorf("summary = %+v, %d LLM calls", s, len(llm.calls()))
 	}
 }

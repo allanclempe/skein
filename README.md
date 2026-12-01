@@ -143,10 +143,23 @@ What the hooks capture, the same for Claude Code and Codex ([ADR 0017](docs/adr/
 
 ```toml
 [summary]
-mode = "heuristic"   # or "off"
+mode = "heuristic"   # or "llm" (below), or "off"
 max_chars = 320
 idle_minutes = 5     # how long a session must be idle before skein scan summarizes it
 ```
+
+For better notes on messy sessions, opt into a cheap LLM with `mode = "llm"` ([ADR 0029](docs/adr/0029-llm-summaries.md)). Only that setting enables it: an API key in your environment never does. The LLM is asked when a session ends, by `skein scan` for idle sessions and by `skein summarize`, never after each turn; it is sent only the redacted digest (at most 6 KB, 8 second timeout), and its answer is redacted again. When it fails (offline, no key, rate limit, timeout) the heuristic writes the summary and the reason goes to `hook.log`. The key is read from the environment variable `api_key_env` names and never stored in `config.toml`:
+
+```toml
+[summary]
+mode = "llm"
+provider = "anthropic"            # or "openai", or "openai-compat" for Ollama, OpenRouter or a gateway
+# model = "claude-haiku-5-5"      # default; "gpt-6-luna" for openai
+# base_url = "http://localhost:11434/v1"   # required for openai-compat
+# api_key_env = "ANTHROPIC_API_KEY"        # default; OPENAI_API_KEY for openai, none for openai-compat
+```
+
+`skein summarize <session-id>` writes or upgrades one session's summary from its transcript, and `skein summarize --missing` every session whose summary is missing or out of date, skipping those up to date; `--mode heuristic|llm` overrides the configured mode for the run.
 
 `skein mcp` is an MCP server for agents: they find tasks, read their threads' handoff summaries, start a task or switch their session to one, link tickets and get the command that resumes a thread. Register it once with `claude mcp add -s user skein -- skein mcp` or `codex mcp add skein -- skein mcp`; see [docs/mcp.md](docs/mcp.md) and [ADR 0019](docs/adr/0019-mcp-server.md).
 
@@ -218,6 +231,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0026: Background sync after sessions end](docs/adr/0026-background-sync.md)
 - [ADR 0027: Task state derived from pull requests and lifecycle events](docs/adr/0027-derived-task-state.md)
 - [ADR 0028: Discovering and refreshing GitHub pull requests](docs/adr/0028-pull-request-discovery.md)
+- [ADR 0029: Optional LLM handoff summaries and `skein summarize`](docs/adr/0029-llm-summaries.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 
