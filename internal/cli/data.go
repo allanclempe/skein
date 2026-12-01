@@ -5,6 +5,7 @@ import (
 
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/index"
+	"github.com/allanclempe/skein/internal/pricing"
 	"github.com/allanclempe/skein/internal/store"
 	"github.com/allanclempe/skein/internal/task"
 )
@@ -36,5 +37,20 @@ func openData(ctx context.Context, opts *options) (*data, error) {
 
 func (d *data) Close() error { return d.index.Close() }
 
-// tasks returns the task service over d.
-func (d *data) tasks() *task.Service { return task.New(d.store, d.index) }
+// tasks returns the task service over d, estimating the cost of usage
+// harnesses reported none for from the price table (ADR 0014), loaded on
+// every call so a price added to config.toml or fetched by
+// `skein prices update` applies straight away.
+func (d *data) tasks() (*task.Service, error) {
+	cfg, err := config.Load(d.home)
+	if err != nil {
+		return nil, err
+	}
+	prices, err := pricing.Load(d.home, cfg.Prices)
+	if err != nil {
+		return nil, err
+	}
+	s := task.New(d.store, d.index)
+	s.Estimate = task.TableEstimator(prices)
+	return s, nil
+}

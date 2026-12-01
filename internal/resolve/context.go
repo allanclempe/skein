@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/allanclempe/skein/internal/format"
 	"github.com/allanclempe/skein/internal/index"
 	"github.com/allanclempe/skein/internal/task"
 )
@@ -44,10 +45,12 @@ type TaskSummary struct {
 	EarlierThreads int `json:"earlier_threads"`
 	// LastSummary is the latest summary written by any of its threads.
 	LastSummary string `json:"last_summary,omitempty"`
-	// CostUSD is the task's cost so far, computed at read time; nil when
-	// no usage has a cost. CostPartial: part of the usage has none.
-	CostUSD     *float64 `json:"cost_usd,omitempty"`
-	CostPartial bool     `json:"cost_partial,omitempty"`
+	// CostUSD is the task's cost so far, priced at read time: reported
+	// costs plus estimates; nil when no usage has a cost. CostEstimated:
+	// part of it is an estimate. CostUnknown: part of the usage has no cost.
+	CostUSD       *float64 `json:"cost_usd,omitempty"`
+	CostEstimated bool     `json:"cost_estimated,omitempty"`
+	CostUnknown   bool     `json:"cost_unknown,omitempty"`
 }
 
 // NewReport builds the report of res for the thread (harness, session),
@@ -69,7 +72,7 @@ func NewReport(ctx context.Context, tasks *task.Service, ix *index.Index, in Inp
 	s := &TaskSummary{
 		ID: d.ID, ShortID: d.ShortID, Title: d.Title,
 		Tickets: d.Tickets, PullRequests: d.PullRequests,
-		CostUSD: d.Cost.TotalUSD, CostPartial: d.Cost.Partial && d.Cost.TotalUSD != nil,
+		CostUSD: d.Cost.CostUSD, CostEstimated: d.Cost.Estimated, CostUnknown: d.Cost.Unknown,
 	}
 	for _, th := range d.Threads {
 		if th.Harness != in.Harness || th.Session != in.Session {
@@ -94,7 +97,7 @@ const summaryMax = 100
 // not known:
 //
 //	[skein] Task "Export invoices as CSV" (1v6r4xna) · BLA-733 · PR #88 (open)
-//	        4 earlier threads · last: "pagination done, timezone bug left" · $3.10 so far
+//	        4 earlier threads · last: "pagination done, timezone bug left" · ~$3.10 so far
 func (s *TaskSummary) Context() string {
 	first := []string{`[skein] Task "` + s.Title + `" (` + s.ShortID + `)`}
 	var keys []string
@@ -127,12 +130,8 @@ func (s *TaskSummary) Context() string {
 	if text := clip(s.LastSummary, summaryMax); text != "" {
 		second = append(second, `last: "`+text+`"`)
 	}
-	if s.CostUSD != nil {
-		cost := "$" + strconv.FormatFloat(*s.CostUSD, 'f', 2, 64)
-		if s.CostPartial {
-			cost += "+"
-		}
-		second = append(second, cost+" so far")
+	if s.CostUSD != nil || s.CostUnknown {
+		second = append(second, format.USD(s.CostUSD, s.CostEstimated, s.CostUnknown)+" so far")
 	}
 
 	out := strings.Join(first, " · ")

@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/allanclempe/skein/internal/format"
 	"github.com/allanclempe/skein/internal/task"
 )
 
@@ -32,17 +32,18 @@ func newTable(w io.Writer) *tabwriter.Writer {
 // listedTask is a task as `list --json` prints it.
 type listedTask struct {
 	task.Task
-	Tickets []string `json:"tickets"`
+	Tickets []string   `json:"tickets"`
+	Cost    task.Spend `json:"cost"`
 }
 
-func listJSON(tasks []task.Task, tickets map[string][]string) []listedTask {
+func listJSON(tasks []task.Task, tickets map[string][]string, costs map[string]task.Spend) []listedTask {
 	out := make([]listedTask, 0, len(tasks))
 	for _, t := range tasks {
 		tk := tickets[t.ID]
 		if tk == nil {
 			tk = []string{}
 		}
-		out = append(out, listedTask{t, tk})
+		out = append(out, listedTask{t, tk, costs[t.ID]})
 	}
 	return out
 }
@@ -54,18 +55,28 @@ type changedJSON struct {
 }
 
 // writeTaskTable prints one line per task: short id, state, creation time,
-// title and, when tickets is not nil, linked tickets.
-func writeTaskTable(w io.Writer, tasks []task.Task, tickets map[string][]string, header bool) error {
+// when costs is not nil cost and runtime, title and, when tickets is not
+// nil, linked tickets.
+func writeTaskTable(w io.Writer, tasks []task.Task, tickets map[string][]string, costs map[string]task.Spend, header bool) error {
 	tw := newTable(w)
 	if header {
-		h := "ID\tSTATE\tCREATED\tTITLE"
+		h := "ID\tSTATE\tCREATED\t"
+		if costs != nil {
+			h += "COST\tRUNTIME\t"
+		}
+		h += "TITLE"
 		if tickets != nil {
 			h += "\tTICKETS"
 		}
 		fmt.Fprintln(tw, h)
 	}
 	for _, t := range tasks {
-		line := strings.Join([]string{t.ShortID, t.State(), timeOrNone(t.CreatedAt), orNone(t.Title)}, "\t")
+		cols := []string{t.ShortID, t.State(), timeOrNone(t.CreatedAt)}
+		if costs != nil {
+			c, ok := costs[t.ID]
+			cols = append(cols, costOrNone(c, ok), runtimeOrNone(c, ok))
+		}
+		line := strings.Join(append(cols, orNone(t.Title)), "\t")
 		if tickets != nil {
 			line += "\t" + orNone(strings.Join(tickets[t.ID], " "))
 		}
@@ -81,6 +92,9 @@ func writeDetail(w io.Writer, d task.Detail) error {
 	fmt.Fprintf(tw, "ID:\t%s\n", d.ID)
 	fmt.Fprintf(tw, "State:\t%s\n", d.State())
 	fmt.Fprintf(tw, "Created:\t%s\n", timeOrNone(d.CreatedAt))
+	used := len(d.Usage) > 0
+	fmt.Fprintf(tw, "Cost:\t%s\n", costOrNone(d.Cost, used))
+	fmt.Fprintf(tw, "Runtime:\t%s\n", runtimeOrNone(d.Cost, used))
 	if err := tw.Flush(); err != nil {
 		return err
 	}
@@ -112,19 +126,21 @@ func writeDetail(w io.Writer, d task.Detail) error {
 			if t.Dismissed {
 				notes = append(notes, "dismissed")
 			}
-			fmt.Fprintf(tw, "  %s %s\t%s\t%s\t%s\n", t.Harness, t.Session, timeOrNone(t.StartedAt), orNone(t.Cwd), strings.Join(notes, ", "))
+			used := t.Cost != (task.Spend{})
+			fmt.Fprintf(tw, "  %s %s\t%s\t%s\t%s\t%s\t%s\n", t.Harness, t.Session, timeOrNone(t.StartedAt),
+				runtimeOrNone(t.Cost, used), costOrNone(t.Cost, used), orNone(t.Cwd), strings.Join(notes, ", "))
 			if t.Summary != "" {
 				fmt.Fprintf(tw, "    %s\n", firstLine(t.Summary))
 			}
 		}
 	})
-	section(w, "Cost", len(d.Usage), func(tw *tabwriter.Writer) {
-		fmt.Fprintln(tw, "  MODEL\tINPUT\tOUTPUT\tCACHE READ\tCACHE WRITE\tRUNTIME\tCOST")
+	section(w, "Usage by model", len(d.Usage), func(tw *tabwriter.Writer) {
+		fmt.Fprintln(tw, "  MODEL\t"+usageColumns)
 		for _, u := range d.Usage {
-			usageLine(tw, u.Model, u.Tokens, u.CostUSD, u.Partial)
+			fmt.Fprintln(tw, "  "+u.Model+"\t"+usageCells(u.Spend))
 		}
 		if len(d.Usage) > 1 {
-			usageLine(tw, "total", d.Cost.Tokens, d.Cost.TotalUSD, d.Cost.Partial)
+			fmt.Fprintln(tw, "  total\t"+usageCells(d.Cost))
 		}
 	})
 	return nil
@@ -148,22 +164,33 @@ func section(w io.Writer, title string, n int, rows func(*tabwriter.Writer)) {
 	}
 }
 
-func usageLine(w io.Writer, model string, t task.Tokens, usd *float64, partial bool) {
-	fmt.Fprintf(w, "  %s\t%d\t%d\t%d\t%d\t%s\t%s\n", model, t.Input, t.Output, t.CacheRead, t.CacheWrite,
-		time.Duration(t.RuntimeMs)*time.Millisecond, money(usd, partial))
+// usageColumns are the headers of usageCells.
+const usageColumns = "INPUT\tOUTPUT\tCACHE READ\tCACHE WRITE\tRUNTIME\tCOST"
+
+// usageCells are the tab-separated cells of one usage row: tokens
+// compactly, then runtime and cost.
+func usageCells(s task.Spend) string {
+	return strings.Join([]string{format.Tokens(s.Input), format.Tokens(s.Output), format.Tokens(s.CacheRead),
+		format.Tokens(s.CacheWrite), format.Runtime(s.RuntimeMs), cost(s)}, "\t")
 }
 
-// money prints a cost in USD, "—" when unknown, with a "+" when part of the
-// usage has no cost so the real cost is higher.
-func money(usd *float64, partial bool) string {
-	if usd == nil {
+// cost prints what s cost: "$3.10", "~$3.10" when estimated, "?" when
+// unknown, "$3.10 + ?" when part is unknown.
+func cost(s task.Spend) string { return format.USD(s.CostUSD, s.Estimated, s.Unknown) }
+
+// costOrNone is cost, or — without usage.
+func costOrNone(s task.Spend, used bool) string {
+	if !used {
 		return none
 	}
-	s := "$" + strconv.FormatFloat(*usd, 'f', 2, 64)
-	if partial {
-		s += "+"
+	return cost(s)
+}
+
+func runtimeOrNone(s task.Spend, used bool) string {
+	if !used {
+		return none
 	}
-	return s
+	return format.Runtime(s.RuntimeMs)
 }
 
 func orNone(s string) string {

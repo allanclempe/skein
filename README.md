@@ -48,8 +48,9 @@ Work with tasks:
 
 ```bash
 skein new Export invoices as CSV   # prints the task's short id, e.g. 1v6r4xna
-skein list                          # open tasks, newest first (--all, --closed, --ticket BLA-733, -q "invoice timezone", --limit 10)
-skein show 1v6r4xna                 # tickets, PRs, commits, threads, tokens and cost
+skein list                          # open tasks, newest first, with cost and runtime (--all, --closed, --ticket BLA-733, -q "invoice timezone", --limit 10)
+skein show 1v6r4xna                 # tickets, PRs, commits, threads, tokens, runtime and cost per model and thread
+skein cost                          # tokens, runtime and cost per task (--by thread|model, --task 4xna, --since 7d)
 skein rename 4xna CSV invoice export
 skein close 1v6r4xna                # and skein reopen 1v6r4xna
 skein link 4xna --ticket linear:BLA-733 --pr '#88' --commit HEAD
@@ -76,7 +77,7 @@ Hooks run `skein resolve --harness claude --session <id>` (`--cwd` and `--branch
 
 ```
 [skein] Task "BLA-733: export csv" (1v6r4xna) · BLA-733 · PR #88 (open)
-        1 earlier thread · last: "pagination done" · $3.10 so far
+        1 earlier thread · last: "pagination done" · ~$3.10 so far
 ```
 
 `--read-only` resolves without writing anything.
@@ -84,6 +85,8 @@ Hooks run `skein resolve --harness claude --session <id>` (`--cwd` and `--branch
 `skein scan` backfills sessions the hooks missed from the transcripts harnesses leave on disk: threads they never saw and usage totals that changed, in one batch. Files unchanged since the last scan are skipped (`~/.skein/scan-state.json`, a local cache); `--full` re-parses everything, `--source` and `--path` narrow what is read, `--dry-run` writes nothing. Running it again records nothing new. Sources: `claude` reads Claude Code sessions from `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), subagents included, with per-model tokens, active runtime and the cost Claude Code itself reports when it is current ([ADR 0012](docs/adr/0012-claude-code-transcripts.md)). `codex` reads Codex sessions from `$CODEX_HOME/sessions` and `$CODEX_HOME/archived_sessions` (default `~/.codex`), subagents included, with per-model tokens (input net of cached input) and active runtime; Codex reports no cost, so it is estimated at read time ([ADR 0013](docs/adr/0013-codex-rollouts.md)).
 
 Where a harness reports no cost, skein estimates it at read time from a price table in USD per million tokens ([ADR 0014](docs/adr/0014-model-price-table.md)): a snapshot of [LiteLLM](https://github.com/BerriAI/litellm)'s prices built into skein, the newer `~/.skein/prices.json` that `skein prices update` fetched, and overrides in `config.toml` over both. Nothing is fetched in the background. `skein prices show <model>` shows the price used for a model as harnesses name it (`claude-opus-5-5[1m]`, `openai/gpt-6-luna`), `skein prices list --filter <text>` lists the table. Models the table lacks are left unpriced, never guessed.
+
+Costs are priced when shown, never stored ([ADR 0015](docs/adr/0015-cost-at-read-time.md)): `$3.10` is what the harness reported, `~$3.10` includes an estimate, `?` is usage no price covers (never `$0.00`), and `$3.10 + ?` means part of it is unpriced. A price added to `config.toml` or fetched by `skein prices update` shows up on the next `skein show` or `skein cost`. `skein cost --json` prints every breakdown per task, thread and model with exact tokens, `runtime_ms`, `cost_usd` and the `estimated` and `unknown` flags.
 
 ```toml
 prices_url = "https://mirror.example.com/litellm.json"   # top-level key: the source of `skein prices update`

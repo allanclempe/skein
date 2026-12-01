@@ -380,6 +380,32 @@ func checkCorpusState(t *testing.T, ix *Index) {
 		t.Errorf("task C usage = %+v, want none: its segment is not retroactive", usageC)
 	}
 
+	// Usage rows split a model's usage by whether its cost was reported,
+	// so each part can be priced on its own.
+	rowsB, err := ix.UsageRows(ctx, UsageFilter{Task: taskB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rowsB) != 3 || rowsB[0].Model != "opus" || rowsB[0].Input != 300 || *rowsB[0].CostUSD != 0.5 ||
+		rowsB[1].Model != "opus" || rowsB[1].Input != 70 || rowsB[1].CostUSD != nil ||
+		rowsB[2].Model != "sonnet" || rowsB[2].Task != taskB || rowsB[2].Session != "s1" {
+		t.Errorf("task B usage rows = %+v", rowsB)
+	}
+	allRows, err := ix.UsageRows(ctx, UsageFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allRows) != 6 || allRows[0].Task != "" || allRows[0].Session != "codex" || allRows[1].Task != "" || allRows[1].Session != "s2" {
+		t.Errorf("all usage rows = %+v", allRows)
+	}
+	recent, err := ix.UsageRows(ctx, UsageFilter{SinceHLC: fmt.Sprintf("%013d", 1764324000000+300)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recent) != 2 || recent[0].Task != taskA || recent[0].Input != 500 || recent[1].Task != taskB || recent[1].Input != 70 {
+		t.Errorf("usage rows since 300 = %+v", recent)
+	}
+
 	sum, ok, err := ix.Summary(ctx, "claude", "s1")
 	if err != nil || !ok || sum.Text != "second" || sum.Source != "user" {
 		t.Errorf("summary = %+v %v %v", sum, ok, err)

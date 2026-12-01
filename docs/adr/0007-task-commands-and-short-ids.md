@@ -16,7 +16,7 @@ Tasks are skein's primary unit. People create, find, inspect, rename, close and 
 - **Idempotent changes:** `close` on a closed task, `reopen` on an open one and `rename` to the current title write nothing and succeed; `--json` reports `changed`.
 - **`list`** shows open tasks, newest first; `--all` adds closed ones, `--closed` shows only them, `--ticket` keeps tasks linked to a ticket key (`BLA-733`, or `linear:BLA-733` for one tracker), `-q` runs the index's full-text search ([ADR 0006](0006-full-text-search.md)) and orders by relevance, `--limit` caps the count.
 - **Output:** aligned columns (`text/tabwriter`) for people, `--json` for scripts and agents. A value skein does not have prints as `—`.
-- **Cost in `show`:** tokens, runtime and harness-reported `cost_usd` per model and in total, from the index. A cost with usage lacking one is marked `+` (the real cost is higher) and flagged `partial` in JSON. Read-time estimates from a price table plug in through `task.Estimator`, which prices only models without a reported cost; it is unset until a price table exists. Estimates are never written into events.
+- **Cost in `show`:** tokens, runtime and harness-reported `cost_usd` per model and in total, from the index. A cost with usage lacking one is marked `+` (the real cost is higher) and flagged `partial` in JSON. Read-time estimates from a price table plug in through `task.Estimator`, which prices only models without a reported cost; it is unset until a price table exists. Estimates are never written into events. Superseded by [ADR 0015](0015-cost-at-read-time.md), which prices usage row by row and marks estimates `~` and unknown cost `?`.
 
 ## Consequences
 

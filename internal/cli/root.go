@@ -55,7 +55,7 @@ func newRootCmd(version string, stdout, stderr io.Writer) *cobra.Command {
 	root.SetVersionTemplate("skein {{.Version}}\n")
 	root.PersistentFlags().StringVar(&opts.home, "home", "", "data directory (default $"+config.EnvHome+" or ~/"+config.DirName+")")
 
-	root.AddCommand(newInitCmd(opts), newPricesCmd(opts), newReindexCmd(opts), newResolveCmd(opts), newScanCmd(opts), newVersionCmd(v))
+	root.AddCommand(newCostCmd(opts), newInitCmd(opts), newPricesCmd(opts), newReindexCmd(opts), newResolveCmd(opts), newScanCmd(opts), newVersionCmd(v))
 	root.AddCommand(newTaskCmds(opts)...)
 
 	root.InitDefaultHelpCmd()

@@ -2,6 +2,8 @@ package task
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/allanclempe/skein/internal/index"
@@ -15,8 +17,10 @@ type Detail struct {
 	PullRequests []PullRequest `json:"pull_requests"`
 	Commits      []Commit      `json:"commits"`
 	Threads      []Thread      `json:"threads"`
-	Usage        []ModelUsage  `json:"usage"`
-	Cost         Cost          `json:"cost"`
+	// Usage is the task's usage per model, ordered by model.
+	Usage []ModelUsage `json:"usage"`
+	// Cost is the task's usage over every model and thread.
+	Cost Spend `json:"cost"`
 }
 
 // Ticket is a linked tracker ticket, with its last refreshed title and
@@ -60,61 +64,9 @@ type Thread struct {
 	// false when it has moved on to another task since.
 	Current bool   `json:"current"`
 	Summary string `json:"summary,omitempty"`
+	// Cost is the thread's usage counting toward this task.
+	Cost Spend `json:"cost"`
 }
-
-// Tokens are token counts and agent runtime.
-type Tokens struct {
-	Input        int64 `json:"input"`
-	Output       int64 `json:"output"`
-	CacheRead    int64 `json:"cache_read"`
-	CacheWrite   int64 `json:"cache_write"`
-	CacheWrite1h int64 `json:"cache_write_1h"`
-	RuntimeMs    int64 `json:"runtime_ms"`
-}
-
-func (t *Tokens) add(u Tokens) {
-	t.Input += u.Input
-	t.Output += u.Output
-	t.CacheRead += u.CacheRead
-	t.CacheWrite += u.CacheWrite
-	t.CacheWrite1h += u.CacheWrite1h
-	t.RuntimeMs += u.RuntimeMs
-}
-
-// ModelUsage is one model's usage summed over the task's segments.
-type ModelUsage struct {
-	Model string `json:"model"`
-	Tokens
-	// ReportedUSD sums the costs the harness reported; nil when it reported
-	// none.
-	ReportedUSD *float64 `json:"reported_usd,omitempty"`
-	// EstimatedUSD is the read-time estimate, made only when no cost was
-	// reported and an Estimator is set; never stored in events.
-	EstimatedUSD *float64 `json:"estimated_usd,omitempty"`
-	// CostUSD is ReportedUSD, else EstimatedUSD; nil when neither is known.
-	CostUSD *float64 `json:"cost_usd,omitempty"`
-	// Partial is true when part of this usage has no cost.
-	Partial bool `json:"partial"`
-}
-
-// Cost is a task's usage and cost over every model.
-type Cost struct {
-	Tokens
-	ReportedUSD  *float64 `json:"reported_usd,omitempty"`
-	EstimatedUSD *float64 `json:"estimated_usd,omitempty"`
-	// TotalUSD sums each model's CostUSD; nil when no model has one.
-	TotalUSD *float64 `json:"total_usd,omitempty"`
-	// Partial is true when some usage has no cost, so the real total is
-	// higher than TotalUSD.
-	Partial bool `json:"partial"`
-}
-
-// Estimator prices one model's usage at read time, from a price table, for
-// usage the harness reported no cost for; ok is false when it cannot price
-// the model. Estimates are computed on every read and never written into
-// events (docs/spec/events.md). Service.Estimate is nil until a price table
-// exists, so cost is the reported cost alone.
-type Estimator func(u index.Usage) (usd float64, ok bool)
 
 // Show returns the task ref names with its links, threads and cost.
 func (s *Service) Show(ctx context.Context, ref string) (Detail, error) {
@@ -177,56 +129,16 @@ func (s *Service) Show(ctx context.Context, ref string) (Detail, error) {
 		d.Threads = append(d.Threads, out)
 	}
 
-	usage, err := s.index.TaskUsage(ctx, t.ID)
+	rows, err := s.usage(ctx, index.UsageFilter{Task: t.ID})
 	if err != nil {
 		return Detail{}, err
 	}
-	d.Usage, d.Cost = costOf(usage, s.Estimate)
+	threadCost := sumBy(rows, threadKey)
+	for i, th := range d.Threads {
+		d.Threads[i].Cost = threadCost[th.Harness+"\x00"+th.Session]
+	}
+	d.Usage = byModel(rows)
+	slices.SortFunc(d.Usage, func(a, b ModelUsage) int { return strings.Compare(a.Model, b.Model) })
+	d.Cost = total(rows)
 	return d, nil
-}
-
-// costOf prices each model's usage and adds it up. A model the harness
-// reported a cost for keeps it, even when only part of its usage had one;
-// estimate, when not nil, prices only models with no reported cost at all.
-func costOf(usage []index.Usage, estimate Estimator) ([]ModelUsage, Cost) {
-	out := []ModelUsage{}
-	var total Cost
-	for _, u := range usage {
-		m := ModelUsage{
-			Model: u.Model,
-			Tokens: Tokens{
-				Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite,
-				CacheWrite1h: u.CacheWrite1h, RuntimeMs: u.RuntimeMs,
-			},
-			ReportedUSD: u.CostUSD,
-			Partial:     u.CostPartial,
-		}
-		switch {
-		case u.CostUSD != nil:
-			m.CostUSD = u.CostUSD
-			total.ReportedUSD = addUSD(total.ReportedUSD, *u.CostUSD)
-		case estimate != nil:
-			if usd, ok := estimate(u); ok {
-				m.EstimatedUSD, m.CostUSD, m.Partial = &usd, &usd, false
-				total.EstimatedUSD = addUSD(total.EstimatedUSD, usd)
-			}
-		}
-		if m.CostUSD == nil {
-			m.Partial = true
-		} else {
-			total.TotalUSD = addUSD(total.TotalUSD, *m.CostUSD)
-		}
-		total.Partial = total.Partial || m.Partial
-		total.add(m.Tokens)
-		out = append(out, m)
-	}
-	return out, total
-}
-
-func addUSD(sum *float64, v float64) *float64 {
-	if sum == nil {
-		return &v
-	}
-	v += *sum
-	return &v
 }

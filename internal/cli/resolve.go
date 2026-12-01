@@ -73,7 +73,11 @@ line, nothing when the session is unattached. --read-only records nothing.`,
 			if err != nil {
 				return err
 			}
-			report, err := resolve.NewReport(ctx, d.tasks(), d.index, in, res, recorded)
+			tasks, err := d.tasks()
+			if err != nil {
+				return err
+			}
+			report, err := resolve.NewReport(ctx, tasks, d.index, in, res, recorded)
 			if err != nil {
 				return err
 			}

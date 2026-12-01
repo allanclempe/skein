@@ -283,9 +283,13 @@ func TestContextLine(t *testing.T) {
 		t.Errorf("full context =\n%s\nwant\n%s", got, want)
 	}
 
-	partial := TaskSummary{ShortID: "abcd", Title: "T", EarlierThreads: 1, CostUSD: &usd, CostPartial: true}
-	if got, want := partial.Context(), "[skein] Task \"T\" (abcd)\n        1 earlier thread · $3.10+ so far"; got != want {
+	partial := TaskSummary{ShortID: "abcd", Title: "T", EarlierThreads: 1, CostUSD: &usd, CostEstimated: true, CostUnknown: true}
+	if got, want := partial.Context(), "[skein] Task \"T\" (abcd)\n        1 earlier thread · ~$3.10 + ? so far"; got != want {
 		t.Errorf("partial context = %q, want %q", got, want)
+	}
+	unknown := TaskSummary{ShortID: "abcd", Title: "T", CostUnknown: true}
+	if got, want := unknown.Context(), "[skein] Task \"T\" (abcd)\n        ? so far"; got != want {
+		t.Errorf("unknown cost context = %q, want %q", got, want)
 	}
 	bare := TaskSummary{ShortID: "abcd", Title: "T"}
 	if got := bare.Context(); got != `[skein] Task "T" (abcd)` {

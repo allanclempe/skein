@@ -37,7 +37,11 @@ func withTasks(cmd *cobra.Command, opts *options, fn func(context.Context, *task
 		return err
 	}
 	defer d.Close()
-	return explain(fn(ctx, d.tasks()))
+	s, err := d.tasks()
+	if err != nil {
+		return err
+	}
+	return explain(fn(ctx, s))
 }
 
 // explain turns an ambiguous task id into an error listing the candidates.
@@ -48,7 +52,7 @@ func explain(err error) error {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "task id %q is ambiguous; it matches:\n", amb.Ref)
-	writeTaskTable(&b, amb.Candidates, nil, false)
+	writeTaskTable(&b, amb.Candidates, nil, nil, false)
 	return errors.New(strings.TrimRight(b.String(), "\n"))
 }
 
@@ -100,7 +104,9 @@ func newListCmd(opts *options) *cobra.Command {
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List tasks",
-		Long: `List open tasks, newest first.
+		Long: `List open tasks, newest first, with what each cost so far and its agent
+runtime: "~" marks a cost estimated from the price table, "?" usage it cannot
+price (skein cost explains).
 
 --all lists closed tasks too, --closed only closed ones. --ticket keeps the
 tasks linked to a ticket key (BLA-733, or linear:BLA-733 for one tracker).
@@ -128,14 +134,18 @@ lists the matches best first.`,
 						return err
 					}
 				}
+				costs, err := s.Costs(ctx)
+				if err != nil {
+					return err
+				}
 				if asJSON {
-					return writeJSON(cmd.OutOrStdout(), listJSON(tasks, tickets))
+					return writeJSON(cmd.OutOrStdout(), listJSON(tasks, tickets, costs))
 				}
 				if len(tasks) == 0 {
 					_, err := fmt.Fprintln(cmd.ErrOrStderr(), "No tasks.")
 					return err
 				}
-				return writeTaskTable(cmd.OutOrStdout(), tasks, tickets, true)
+				return writeTaskTable(cmd.OutOrStdout(), tasks, tickets, costs, true)
 			})
 		},
 	}
@@ -156,7 +166,11 @@ func newShowCmd(opts *options) *cobra.Command {
 		Use:   "show <id>",
 		Short: "Show a task with its links, threads and cost",
 		Long: `Show a task: its tickets, pull requests, commits, threads with their latest
-summaries, and token usage and cost per model.
+summaries, runtime and cost, and token usage, runtime and cost per model.
+
+Cost is priced when shown: the cost a harness reported, else an estimate from
+the price table marked "~" (skein prices), else "?" for a model the table
+lacks; "$3.10 + ?" means part of the usage is unpriced.
 
 <id> is the task's full id or a suffix of at least 4 characters, such as its
 short id, in either case. When a suffix matches several tasks, show lists

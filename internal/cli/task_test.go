@@ -51,7 +51,7 @@ func decodeJSON[T any](t *testing.T, out string) T {
 
 func TestTaskCommandsNeedInit(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "skein")
-	for _, args := range [][]string{{"new", "x"}, {"list"}, {"ls"}, {"show", "abcd"}, {"rename", "abcd", "x"}, {"close", "abcd"}, {"reopen", "abcd"}, {"link", "abcd", "--ticket", "A-1"}, {"unlink", "abcd", "--ticket", "A-1"}} {
+	for _, args := range [][]string{{"new", "x"}, {"list"}, {"ls"}, {"show", "abcd"}, {"rename", "abcd", "x"}, {"close", "abcd"}, {"reopen", "abcd"}, {"link", "abcd", "--ticket", "A-1"}, {"unlink", "abcd", "--ticket", "A-1"}, {"cost"}} {
 		if r := run(t, home, args...); r.code == 0 || !strings.Contains(r.stderr, "skein init") {
 			t.Errorf("%v before init = %d, stderr %q", args, r.code, r.stderr)
 		}
@@ -197,16 +197,18 @@ func TestShowRendersLinksThreadsAndCost(t *testing.T) {
 		"github.com/acme/app#88", "merged",
 		"abababababab  github.com/acme/app",
 		"claude s1", "bla-733", "pagination done, timezone left", "codex s2",
-		"opus", "1200", "1m30s", "$1.50",
-		"gpt", "total", "$1.50+",
+		"Cost:     $1.50 + ?", "Runtime:  1m 32s",
+		"1m 30s  $1.50  /work/app  bla-733", "2s      ?      /work/app",
+		"opus   1.2k   300     5k          400          1m 30s   $1.50",
+		"gpt", "total", "$1.50 + ?",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("show lacks %q:\n%s", want, out)
 		}
 	}
 	gpt := out[strings.Index(out, "  gpt"):]
-	if line, _, _ := strings.Cut(gpt, "\n"); !strings.HasSuffix(line, "—") {
-		t.Errorf("gpt usage without a reported cost = %q, want —", line)
+	if line, _, _ := strings.Cut(gpt, "\n"); !strings.HasSuffix(line, " ?") {
+		t.Errorf("gpt usage without a reported cost or a price = %q, want ?", line)
 	}
 
 	type shown struct {
@@ -216,14 +218,14 @@ func TestShowRendersLinksThreadsAndCost(t *testing.T) {
 			Summary string `json:"summary"`
 		} `json:"threads"`
 		Cost struct {
-			Input    int64    `json:"input"`
-			TotalUSD *float64 `json:"total_usd"`
-			Partial  bool     `json:"partial"`
+			Input   int64    `json:"input"`
+			CostUSD *float64 `json:"cost_usd"`
+			Unknown bool     `json:"unknown"`
 		} `json:"cost"`
 	}
 	d := decodeJSON[shown](t, mustRun(t, home, "show", task, "--json"))
 	if d.ShortID != "1v6r4xna" || len(d.Threads) != 2 || d.Threads[0].Session != "s2" || d.Threads[1].Summary == "" ||
-		d.Cost.Input != 1210 || d.Cost.TotalUSD == nil || *d.Cost.TotalUSD != 1.5 || !d.Cost.Partial {
+		d.Cost.Input != 1210 || d.Cost.CostUSD == nil || *d.Cost.CostUSD != 1.5 || !d.Cost.Unknown {
 		t.Errorf("show --json = %+v", d)
 	}
 

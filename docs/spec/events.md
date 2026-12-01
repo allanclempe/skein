@@ -79,7 +79,7 @@ v0.1 is the first contract that store, index, CLI, scanners, hooks and sync buil
 
 A writer reports a key only when its totals differ from what the log already holds for it, so rereading the same transcript writes nothing.
 
-Cost estimates are computed at read time from the current price table ([ADR 0014](../adr/0014-model-price-table.md)) and are never written into events: an estimate frozen into an immutable, synced log would stay wrong after the table is fixed.
+Cost estimates are computed at read time from the current price table ([ADR 0014](../adr/0014-model-price-table.md)) and are never written into events: an estimate frozen into an immutable, synced log would stay wrong after the table is fixed. Readers price each `(task, harness, session, model)` row of usage on its own: the reported `cost_usd`, else an estimate, else unknown ([ADR 0015](../adr/0015-cost-at-read-time.md)).
 
 ## Fold rules
 

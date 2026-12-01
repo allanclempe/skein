@@ -413,3 +413,57 @@ func (ix *Index) ThreadUsage(ctx context.Context, harness, session string) ([]Us
 			return u, err
 		})
 }
+
+// UsageFilter selects attributed usage. Empty fields match all usage.
+type UsageFilter struct {
+	// Task keeps the usage counting toward this task.
+	Task string
+	// SinceHLC keeps the usage whose latest report is at or after this HLC
+	// (or HLC prefix, such as a zero-padded wall time in milliseconds).
+	SinceHLC string
+}
+
+// UsageRow is usage summed per task, thread and model, split by whether
+// the harness reported its cost, so each row can be priced on its own.
+type UsageRow struct {
+	// Task is the task the usage counts toward; empty while nothing
+	// claims it.
+	Task         string
+	Harness      string
+	Session      string
+	Model        string
+	Input        int64
+	Output       int64
+	CacheRead    int64
+	CacheWrite   int64
+	CacheWrite1h int64
+	RuntimeMs    int64
+	// CostUSD sums the costs the harness reported; nil when the row's
+	// usage has none.
+	CostUSD *float64
+}
+
+// UsageRows returns the usage f selects through attributed_usage, so
+// unattached usage counts toward the task that retroactively adopted it,
+// one row per task, thread, model and whether a cost was reported, ordered
+// by task, harness, session and model.
+func (ix *Index) UsageRows(ctx context.Context, f UsageFilter) ([]UsageRow, error) {
+	return query(ctx, ix.db, "usage rows",
+		`SELECT coalesce(task, ''), harness, session, model, sum(input_tokens), sum(output_tokens),
+			sum(cache_read_tokens), sum(cache_write_tokens), sum(cache_write_1h_tokens),
+			sum(runtime_ms), sum(cost_usd)
+		FROM attributed_usage
+		WHERE (?1 = '' OR task = ?1) AND (?2 = '' OR hlc >= ?2)
+		GROUP BY coalesce(task, ''), harness, session, model, cost_usd IS NULL
+		ORDER BY 1, harness, session, model, cost_usd IS NULL`,
+		[]any{f.Task, f.SinceHLC}, func(r *sql.Rows) (UsageRow, error) {
+			var u UsageRow
+			var cost sql.NullFloat64
+			err := r.Scan(&u.Task, &u.Harness, &u.Session, &u.Model, &u.Input, &u.Output, &u.CacheRead,
+				&u.CacheWrite, &u.CacheWrite1h, &u.RuntimeMs, &cost)
+			if cost.Valid {
+				u.CostUSD = &cost.Float64
+			}
+			return u, err
+		})
+}

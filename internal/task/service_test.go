@@ -309,13 +309,16 @@ func TestShow(t *testing.T) {
 		d.Threads[0].StartedAt == nil || !d.Threads[0].StartedAt.Equal(started) || d.Threads[0].Branch != "bla-733" {
 		t.Errorf("threads = %+v", d.Threads)
 	}
-	if len(d.Usage) != 2 || d.Usage[0].Model != "haiku" || d.Usage[0].CostUSD != nil || !d.Usage[0].Partial ||
-		d.Usage[1].Model != "opus" || *d.Usage[1].CostUSD != 1.25 || d.Usage[1].Partial {
+	if len(d.Usage) != 2 || d.Usage[0].Model != "haiku" || d.Usage[0].CostUSD != nil || !d.Usage[0].Unknown ||
+		d.Usage[1].Model != "opus" || *d.Usage[1].CostUSD != 1.25 || d.Usage[1].Unknown || d.Usage[1].Estimated {
 		t.Errorf("usage = %+v", d.Usage)
 	}
-	if d.Cost.Input != 110 || d.Cost.RuntimeMs != 61000 || *d.Cost.TotalUSD != 1.25 || *d.Cost.ReportedUSD != 1.25 ||
-		d.Cost.EstimatedUSD != nil || !d.Cost.Partial {
+	if d.Cost.Input != 110 || d.Cost.RuntimeMs != 61000 || *d.Cost.CostUSD != 1.25 || *d.Cost.ReportedUSD != 1.25 ||
+		d.Cost.EstimatedUSD != nil || d.Cost.Estimated || !d.Cost.Unknown {
 		t.Errorf("cost = %+v", d.Cost)
+	}
+	if th := d.Threads[0].Cost; th.Input != 110 || *th.CostUSD != 1.25 || !th.Unknown {
+		t.Errorf("thread cost = %+v", th)
 	}
 
 	// The thread moves on to task B: still listed on A, no longer current.
@@ -334,38 +337,120 @@ func TestShow(t *testing.T) {
 			t.Errorf("JSON %s lacks %s", raw, want)
 		}
 	}
-	if strings.Contains(string(raw), "total_usd") {
+	if !strings.Contains(string(raw), `"cost":{"input":0,`) || !strings.Contains(string(raw), `"cost_usd":null,"estimated":false,"unknown":false`) {
 		t.Errorf("JSON of a task without usage has a cost: %s", raw)
 	}
 }
 
-func TestCostOf(t *testing.T) {
+func TestCost(t *testing.T) {
+	s, _ := newService(t)
+	ctx := context.Background()
+	a, _ := s.Create(ctx, "Invoice export")
+	b, _ := s.Create(ctx, "Reports")
 	usd := func(v float64) *float64 { return &v }
-	usage := []index.Usage{
-		{Model: "a", Input: 1, CostUSD: usd(1)},
-		{Model: "b", Input: 2, CostUSD: usd(2), CostPartial: true},
-		{Model: "c", Input: 4},
-		{Model: "d", Input: 8},
+
+	// s1 works on A; s2's usage is reported unattached, then A adopts it
+	// retroactively; s3 is on B; s4 stays unattached.
+	appendRaw(t, s, a.ID, event.SegmentStartedData{Harness: "claude", Session: "s1"})
+	appendRaw(t, s, b.ID, event.SegmentStartedData{Harness: "claude", Session: "s3"})
+	segs := map[string]string{}
+	read, err := s.store.ReadAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range read.Events {
+		if e.Type == event.SegmentStarted {
+			var p event.SegmentStartedData
+			if err := json.Unmarshal(e.Data, &p); err != nil {
+				t.Fatal(err)
+			}
+			segs[p.Session] = e.ID
+		}
+	}
+	appendRaw(t, s, "",
+		event.UsageReportedData{Harness: "claude", Session: "s1", Segment: segs["s1"], Model: "opus", Input: 100, RuntimeMs: 1000, CostUSD: usd(1.25)},
+		event.UsageReportedData{Harness: "claude", Session: "s1", Segment: segs["s1"], Model: "luna", Input: 200, RuntimeMs: 2000},
+		event.UsageReportedData{Harness: "codex", Session: "s2", Model: "luna", Input: 300, RuntimeMs: 3000},
+		event.UsageReportedData{Harness: "codex", Session: "s2", Model: "mystery", Input: 7, RuntimeMs: 4000},
+		event.UsageReportedData{Harness: "claude", Session: "s3", Segment: segs["s3"], Model: "opus", Input: 10, CostUSD: usd(0.5)},
+		event.UsageReportedData{Harness: "codex", Session: "s4", Model: "luna", Input: 1000},
+	)
+	appendRaw(t, s, a.ID, event.SegmentStartedData{Harness: "codex", Session: "s2", Retroactive: true})
+	before, _ := s.store.ReadAll(ctx)
+
+	// Without a price table, only reported costs count.
+	rep, err := s.Cost(ctx, CostOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *rep.Total.CostUSD != 1.75 || rep.Total.Estimated || !rep.Total.Unknown || rep.Total.Input != 1617 {
+		t.Errorf("total without estimates = %+v", rep.Total)
 	}
 
-	models, total := costOf(usage, nil)
-	if total.Input != 15 || *total.TotalUSD != 3 || *total.ReportedUSD != 3 || total.EstimatedUSD != nil || !total.Partial {
-		t.Errorf("total without an estimator = %+v", total)
+	// luna costs $0.01 per input token; mystery is not in the table.
+	s.Estimate = func(model string, u Tokens) (float64, bool) {
+		return float64(u.Input) / 100, model == "luna"
 	}
-	if models[2].CostUSD != nil || !models[2].Partial || !models[1].Partial || models[0].Partial {
-		t.Errorf("models without an estimator = %+v", models)
+	rep, err = s.Cost(ctx, CostOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1.25 + 0.5 reported, (200 + 300 + 1000) / 100 estimated.
+	if *rep.Total.CostUSD != 16.75 || *rep.Total.ReportedUSD != 1.75 || *rep.Total.EstimatedUSD != 15 ||
+		!rep.Total.Estimated || !rep.Total.Unknown || rep.Total.RuntimeMs != 10000 {
+		t.Errorf("total = %+v", rep.Total)
+	}
+	if len(rep.Tasks) != 3 || rep.Tasks[0].ID != "" || *rep.Tasks[0].CostUSD != 10 ||
+		rep.Tasks[1].ID != a.ID || rep.Tasks[1].ShortID != a.ShortID || rep.Tasks[1].Title != "Invoice export" ||
+		*rep.Tasks[1].CostUSD != 6.25 || !rep.Tasks[1].Estimated || !rep.Tasks[1].Unknown || rep.Tasks[1].Input != 607 ||
+		rep.Tasks[2].ID != b.ID || *rep.Tasks[2].CostUSD != 0.5 || rep.Tasks[2].Estimated || rep.Tasks[2].Unknown {
+		t.Errorf("tasks = %+v", rep.Tasks)
+	}
+	if len(rep.Threads) != 4 || rep.Threads[0].Session != "s4" || rep.Threads[1].Session != "s1" || *rep.Threads[1].CostUSD != 3.25 ||
+		rep.Threads[2].Session != "s2" || rep.Threads[2].Task != a.ID || *rep.Threads[2].CostUSD != 3 || !rep.Threads[2].Unknown {
+		t.Errorf("threads = %+v", rep.Threads)
+	}
+	if len(rep.Models) != 3 || rep.Models[0].Model != "luna" || *rep.Models[0].CostUSD != 15 || !rep.Models[0].Estimated ||
+		rep.Models[1].Model != "opus" || *rep.Models[1].CostUSD != 1.75 || rep.Models[1].Estimated ||
+		rep.Models[2].Model != "mystery" || rep.Models[2].CostUSD != nil || !rep.Models[2].Unknown {
+		t.Errorf("models = %+v", rep.Models)
 	}
 
-	// The seam for read-time estimates: only models with no reported cost.
-	estimate := func(u index.Usage) (float64, bool) { return float64(u.Input) * 10, u.Model != "d" }
-	models, total = costOf(usage, estimate)
-	if *total.TotalUSD != 43 || *total.ReportedUSD != 3 || *total.EstimatedUSD != 40 || !total.Partial {
-		t.Errorf("total with an estimator = %+v", total)
+	// Show prices the same rows: the task's adopted usage included.
+	d, err := s.Show(ctx, a.ShortID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if *models[2].EstimatedUSD != 40 || *models[2].CostUSD != 40 || models[2].Partial || models[1].EstimatedUSD != nil || models[3].CostUSD != nil {
-		t.Errorf("models with an estimator = %+v", models)
+	if *d.Cost.CostUSD != 6.25 || !d.Cost.Estimated || !d.Cost.Unknown || len(d.Usage) != 3 || d.Usage[0].Model != "luna" ||
+		*d.Usage[0].CostUSD != 5 || *d.Usage[0].EstimatedUSD != 5 || d.Usage[1].Model != "mystery" || d.Usage[1].CostUSD != nil {
+		t.Errorf("show cost = %+v, usage %+v", d.Cost, d.Usage)
 	}
-	if _, total := costOf(nil, estimate); total.TotalUSD != nil || total.Partial {
-		t.Errorf("total of no usage = %+v", total)
+	for _, th := range d.Threads {
+		if want := map[string]float64{"s1": 3.25, "s2": 3}[th.Session]; th.Cost.CostUSD == nil || *th.Cost.CostUSD != want {
+			t.Errorf("thread %s cost = %+v, want %v", th.Session, th.Cost, want)
+		}
+	}
+
+	one, err := s.Cost(ctx, CostOptions{Task: b.ShortID})
+	if err != nil || len(one.Tasks) != 1 || one.Tasks[0].ID != b.ID || len(one.Threads) != 1 || *one.Total.CostUSD != 0.5 {
+		t.Errorf("cost of B = %+v, %v", one, err)
+	}
+	costs, err := s.Costs(ctx)
+	if err != nil || len(costs) != 2 || *costs[a.ID].CostUSD != 6.25 || *costs[b.ID].CostUSD != 0.5 {
+		t.Errorf("costs = %+v, %v", costs, err)
+	}
+	if future, err := s.Cost(ctx, CostOptions{Since: time.Now().Add(time.Hour)}); err != nil || len(future.Tasks) != 0 || future.Total.CostUSD != nil || future.Since == nil {
+		t.Errorf("cost since the future = %+v, %v", future, err)
+	}
+	if recent, err := s.Cost(ctx, CostOptions{Since: time.Now().Add(-time.Hour)}); err != nil || *recent.Total.CostUSD != 16.75 {
+		t.Errorf("cost since an hour ago = %+v, %v", recent, err)
+	}
+	if _, err := s.Cost(ctx, CostOptions{Task: "zzzzzz"}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("cost of an unknown task = %v", err)
+	}
+
+	// Reading cost writes nothing.
+	if after, _ := s.store.ReadAll(ctx); len(after.Events) != len(before.Events) {
+		t.Errorf("cost wrote %d events", len(after.Events)-len(before.Events))
 	}
 }
