@@ -9,7 +9,7 @@ Resolution ([ADR 0009](0009-task-resolution.md)) leaves a thread unattached when
 
 ## Decision
 
-- **A non-interactive CLI first**, with no UI dependency (the TUI is SKE-32): `skein inbox [--json]` lists proposals; `skein inbox accept <ids|all> [--task <id> | --title <title>]`, `skein inbox dismiss <ids|all>`, `skein inbox attach <session> <task>` and `skein inbox restore <session>` act on them. Nothing is attached or dismissed without one of these commands: no auto-attach.
+- **A non-interactive CLI first**, with no UI dependency (the TUI came later, [ADR 0031](0031-inbox-tui.md)): `skein inbox [--json]` lists proposals; `skein inbox accept <ids|all> [--task <id> | --title <title>]`, `skein inbox dismiss <ids|all>`, `skein inbox attach <session> <task>` and `skein inbox restore <session>` act on them. Nothing is attached or dismissed without one of these commands: no auto-attach.
 - **Which threads.** The inbox holds every thread that has been seen, is not dismissed and has no segment at all. A thread that was ever on a task is not unattached, even when part of its usage is.
 - **Features** (`internal/inbox/features.go`). Affinity between two threads is a weighted sum, at most 1.40:
   - **branch +0.50** when both are on the same branch of the same repository and it is not a default branch (`[resolve] ignore_branches`, by default `main`, `master`, `develop`, `trunk`, `HEAD`);

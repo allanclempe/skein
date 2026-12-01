@@ -4,13 +4,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
+	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/inbox"
+	"github.com/allanclempe/skein/internal/inbox/tui"
 	"github.com/allanclempe/skein/internal/task"
 )
 
@@ -39,7 +42,7 @@ func withInbox(cmd *cobra.Command, opts *options, fn func(context.Context, *inbo
 }
 
 func newInboxCmd(opts *options) *cobra.Command {
-	var asJSON bool
+	var asJSON, noTUI bool
 	cmd := &cobra.Command{
 		Use:   "inbox",
 		Short: "Triage unattached threads in batches",
@@ -64,7 +67,16 @@ rather than applied to different threads.
   skein inbox restore <session>        bring a dismissed thread back
 
 Attaching counts the usage a thread reported before it had a task toward the
-task, whichever device reported it.`,
+task, whichever device reported it.
+
+On a terminal, skein inbox opens an interactive triage instead of printing
+the list (ADR 0031): move with the arrows, a accepts and d dismisses a group,
+A accepts every undecided group, e expands a group into its threads, s splits
+the thread under the cursor (or, on a group, every thread) into its own group,
+m picks an existing task by fuzzy search, r renames the new task, ctrl+r
+reloads. Nothing is written until w, which records every decision in one
+batch; q quits without writing. --no-tui, --json or a piped output print the
+list instead.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return withInbox(cmd, opts, func(ctx context.Context, s *inbox.Service) error {
@@ -79,10 +91,27 @@ task, whichever device reported it.`,
 					_, err := fmt.Fprintln(cmd.ErrOrStderr(), "Inbox empty: every thread is attached or dismissed.")
 					return err
 				}
-				return writeInbox(cmd.OutOrStdout(), in)
+				if noTUI || !interactive(cmd) {
+					return writeInbox(cmd.OutOrStdout(), in)
+				}
+				tasks, err := s.Tasks(ctx)
+				if err != nil {
+					return err
+				}
+				res, err := tui.Run(ctx, s, in, tasks, cmd.InOrStdin(), cmd.OutOrStdout())
+				if res == nil {
+					if err == nil {
+						_, err = fmt.Fprintln(cmd.ErrOrStderr(), "Nothing written.")
+					}
+					return err
+				}
+				writeAccepted(cmd.OutOrStdout(), res.Accepted)
+				writeDismissed(cmd.OutOrStdout(), res.Dismissed)
+				return err
 			})
 		},
 	}
+	cmd.Flags().BoolVar(&noTUI, "no-tui", false, "print the list instead of opening the interactive triage")
 	jsonFlag(cmd, &asJSON)
 	cmd.AddCommand(newInboxAcceptCmd(opts), newInboxDismissCmd(opts), newInboxAttachCmd(opts), newInboxRestoreCmd(opts))
 	return cmd
@@ -132,15 +161,7 @@ reported before it had a task.`,
 				if asJSON {
 					return writeJSON(cmd.OutOrStdout(), res)
 				}
-				w := cmd.OutOrStdout()
-				for _, a := range res {
-					verb := "Attached"
-					if a.Created {
-						verb = "Created " + a.Task.ShortID + " and attached"
-					}
-					fmt.Fprintf(w, "%s %d %s of %s to %s  %s\n", verb, len(a.Threads), plural(len(a.Threads), "thread", "threads"),
-						a.Proposal, a.Task.ShortID, a.Task.Title)
-				}
+				writeAccepted(cmd.OutOrStdout(), res)
 				return nil
 			})
 		},
@@ -174,9 +195,7 @@ deleted; skein inbox restore <session> brings a thread back.`,
 				if asJSON {
 					return writeJSON(cmd.OutOrStdout(), res)
 				}
-				for _, d := range res {
-					fmt.Fprintf(cmd.OutOrStdout(), "Dismissed %d %s of %s\n", len(d.Threads), plural(len(d.Threads), "thread", "threads"), d.Proposal)
-				}
+				writeDismissed(cmd.OutOrStdout(), res)
 				return nil
 			})
 		},
@@ -255,6 +274,33 @@ func newInboxRestoreCmd(opts *options) *cobra.Command {
 	harnessFlag(cmd, &harness)
 	jsonFlag(cmd, &asJSON)
 	return cmd
+}
+
+// interactive reports whether the command reads from and writes to a
+// terminal, where skein inbox opens the triage TUI.
+func interactive(cmd *cobra.Command) bool {
+	isTerm := func(v any) bool {
+		f, ok := v.(*os.File)
+		return ok && term.IsTerminal(f.Fd())
+	}
+	return isTerm(cmd.OutOrStdout()) && isTerm(cmd.InOrStdin())
+}
+
+func writeAccepted(w io.Writer, res []inbox.Accepted) {
+	for _, a := range res {
+		verb := "Attached"
+		if a.Created {
+			verb = "Created " + a.Task.ShortID + " and attached"
+		}
+		fmt.Fprintf(w, "%s %d %s of %s to %s  %s\n", verb, len(a.Threads), plural(len(a.Threads), "thread", "threads"),
+			a.Proposal, a.Task.ShortID, a.Task.Title)
+	}
+}
+
+func writeDismissed(w io.Writer, res []inbox.Dismissed) {
+	for _, d := range res {
+		fmt.Fprintf(w, "Dismissed %d %s of %s\n", len(d.Threads), plural(len(d.Threads), "thread", "threads"), d.Proposal)
+	}
 }
 
 // writeInbox prints the proposals, each with its threads.

@@ -79,6 +79,8 @@ skein inbox dismiss pfc37edc5 p0c1d2e3f       # hide them on every device; skein
 skein inbox attach <session> 4xna    # attach one thread to a task
 ```
 
+On a terminal, `skein inbox` opens an interactive triage: `a`/`d` accept or dismiss the group under the cursor, `A` accepts every undecided group, `e` expands a group into its threads, `s` splits a thread into its own group, `m` fuzzy-picks an existing task, `r` renames the new task, `w` writes every decision in one batch and `q` quits without writing anything. A proposal that changed since it was listed refuses the whole write; `ctrl+r` reloads. `--no-tui`, `--json` or a piped output print the list instead ([ADR 0031](docs/adr/0031-inbox-tui.md)).
+
 Threads are grouped by a shared feature branch, the files they edited, similar summaries, the same repository and close start times; a proposal's ID is made from its threads, so it never names a different group after new threads arrive. Attaching counts the usage the threads reported before they had a task toward it ([ADR 0023](docs/adr/0023-inbox-triage.md)).
 
 With the hooks installed, a Claude Code session that is on no task is asked once, when it stops, to attach itself: once its cost reaches $0.25 or it has 4 prompts, Claude Code shows `[skein] This session is on no task (~$0.42, 6 turns). Likely "Invoice export": skein inbox attach <session> 4xna` (or `skein inbox` when no open task matches). It never blocks the session, attaches nothing itself, and lags one turn behind, since it reads what the previous stop recorded. Codex sessions are not asked ([ADR 0024](docs/adr/0024-attach-nudge.md)):
@@ -234,6 +236,8 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0027: Task state derived from pull requests and lifecycle events](docs/adr/0027-derived-task-state.md)
 - [ADR 0028: Discovering and refreshing GitHub pull requests](docs/adr/0028-pull-request-discovery.md)
 - [ADR 0029: Optional LLM handoff summaries and `skein summarize`](docs/adr/0029-llm-summaries.md)
+- [ADR 0030: Global git hooks for every repository](docs/adr/0030-global-git-hooks.md)
+- [ADR 0031: An interactive TUI for inbox triage](docs/adr/0031-inbox-tui.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 
