@@ -292,6 +292,10 @@ func TestDigest(t *testing.T) {
 	if strings.Join(d.Texts, "|") != "Looking at the exporter.|CSV export done; timezone left." {
 		t.Errorf("texts = %q", d.Texts)
 	}
+	// Typed prompts count as turns; commands, context and tool results do not.
+	if d.Turns != 2 {
+		t.Errorf("turns = %d, want 2", d.Turns)
+	}
 	// Only edits, not reads.
 	if strings.Join(d.Files, ",") != "/w/internal/export.go,/w/internal/export_test.go,/w/n.ipynb" {
 		t.Errorf("files = %q", d.Files)

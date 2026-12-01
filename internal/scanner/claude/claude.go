@@ -487,10 +487,15 @@ func (s *session) digestOf(r *record) {
 	c := r.Message.Content
 	switch {
 	case r.prompt():
+		turn := false
 		for _, t := range c.texts {
 			if typed(t) {
 				s.digest.SetPrompt(t)
+				turn = true
 			}
+		}
+		if turn {
+			s.digest.Turns++
 		}
 	case r.Type == "assistant" && r.Message.Model != "<synthetic>":
 		for _, t := range c.texts {

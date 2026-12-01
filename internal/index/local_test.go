@@ -1,0 +1,66 @@
+package index
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/allanclempe/skein/internal/event"
+)
+
+func TestThreadLocalSurvivesRebuilds(t *testing.T) {
+	isolateGit(t)
+	ctx := context.Background()
+	me, _ := newDevice(t, laptop)
+	path := filepath.Join(t.TempDir(), FileName)
+	ix, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { ix.Close() }()
+	appendEvents(t, me, taskA, event.ThreadSeenData{Harness: "claude", Session: "s1", Cwd: "/w", StartedAt: time.Now()})
+	sync(t, ix, me)
+
+	turns := 3
+	mtime := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	want := ThreadLocal{Harness: "claude", Session: "s1", Files: []string{"a.go"}, Turns: &turns, SourceMtime: mtime}
+	if err := ix.PutThreadLocal(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	check := func(what string) {
+		t.Helper()
+		rows, err := ix.ThreadLocals(ctx)
+		got := rows[ThreadKey{"claude", "s1"}]
+		if err != nil || len(rows) != 1 || len(got.Files) != 1 || got.Files[0] != "a.go" || got.Turns == nil || *got.Turns != 3 || !got.SourceMtime.Equal(mtime) {
+			t.Fatalf("thread_local %s = %+v, %v", what, rows, err)
+		}
+	}
+	check("as written")
+
+	if _, err := ix.Rebuild(ctx, me); err != nil {
+		t.Fatal(err)
+	}
+	check("after a rebuild")
+
+	if _, err := ix.db.Exec(`UPDATE meta SET schema_version = 999`); err != nil {
+		t.Fatal(err)
+	}
+	if res := sync(t, ix, me); !res.Rebuilt {
+		t.Fatal("no rebuild on a schema change")
+	}
+	check("after a schema change")
+
+	// An index created before thread_local existed gets the table when
+	// opened.
+	if _, err := ix.db.Exec(`DROP TABLE thread_local`); err != nil {
+		t.Fatal(err)
+	}
+	ix.Close()
+	if ix, err = Open(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := ix.ThreadLocals(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("thread_local of an older index = %+v, %v", rows, err)
+	}
+}

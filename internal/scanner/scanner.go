@@ -82,6 +82,8 @@ type Digest struct {
 	// Files are the paths of the files the session edited, in the order
 	// first edited, at most DigestFiles.
 	Files []string
+	// Turns is how many prompts the user typed in the main thread.
+	Turns int
 }
 
 // SetPrompt records text as the first prompt unless one is recorded.

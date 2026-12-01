@@ -1,11 +1,14 @@
 // Package index is skein's derived SQLite index: the fold of the event log
 // into tables that queries read. It is never synced and can always be rebuilt
-// from the log (docs/spec/events.md, ADR 0004, ADR 0005).
+// from the log (docs/spec/events.md, ADR 0004, ADR 0005), except for its
+// local tables, which hold what this device read itself and are kept
+// across rebuilds (ADR 0023).
 package index
 
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -278,15 +281,21 @@ func schemaVersion(ctx context.Context, q queryer) (int, error) {
 	return v, err
 }
 
-// resetSchema drops every table, view and index and creates the current
-// schema, empty. It runs inside the caller's transaction, so readers keep
+// resetSchema drops every table, view and index derived from the log and
+// creates the current schema, empty; the local tables (localTables) are
+// kept as they are. It runs inside the caller's transaction, so readers keep
 // seeing the old tables until it commits.
 func resetSchema(ctx context.Context, tx *sql.Tx) error {
 	// Virtual tables are dropped as tables; their shadow tables go with them.
+	keep, err := json.Marshal(localTables)
+	if err != nil {
+		return err
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT CASE type WHEN 'view' THEN 'VIEW' ELSE 'TABLE' END, name
 		FROM pragma_table_list
 		WHERE schema = 'main' AND type IN ('view', 'table', 'virtual') AND name NOT LIKE 'sqlite_%'
-		ORDER BY type = 'view' DESC, name`)
+			AND name NOT IN (SELECT value FROM json_each(?))
+		ORDER BY type = 'view' DESC, name`, string(keep))
 	if err != nil {
 		return err
 	}
@@ -307,7 +316,7 @@ func resetSchema(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, schema); err != nil {
+	if _, err := tx.ExecContext(ctx, schema+localSchema); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO meta (id, schema_version) VALUES (1, ?)`, SchemaVersion)

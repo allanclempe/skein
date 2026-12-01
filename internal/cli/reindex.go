@@ -15,7 +15,10 @@ func newReindexCmd(opts *options) *cobra.Command {
 		Long: `Rebuild index.db, the local SQLite index, from the event log in store.git.
 
 The index is derived data and is never synced. reindex folds the whole log
-into it again, also when index.db is missing or corrupt.`,
+into it again, also when index.db is missing or corrupt. What skein inbox read
+from this device's transcripts (edited files, turn counts) is not in the log
+and is kept; a missing or corrupt index.db loses it, and the next skein inbox
+reads the transcripts again.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runReindex(cmd, opts)

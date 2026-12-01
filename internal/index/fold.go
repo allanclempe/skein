@@ -77,10 +77,15 @@ func open(ctx context.Context, path string) (*Index, error) {
 	return ix, nil
 }
 
-// init creates the schema in a database that has none.
+// init creates the schema in a database that has none, and the local
+// tables in one that lacks them (an index of an earlier version).
 func (ix *Index) init(ctx context.Context) error {
 	v, err := schemaVersion(ctx, ix.db)
-	if err != nil || v != 0 {
+	if err != nil {
+		return err
+	}
+	if v != 0 {
+		_, err := ix.db.ExecContext(ctx, localSchema)
 		return err
 	}
 	return ix.inTx(ctx, func(tx *sql.Tx) error {

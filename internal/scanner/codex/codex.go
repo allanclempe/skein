@@ -685,10 +685,15 @@ func (s *session) read(ctx context.Context, path string, m meta) (*thread, error
 func (t *thread) item(it *responseItem) {
 	switch {
 	case it.Type == "message" && it.Role == "user":
+		turn := false
 		for _, text := range it.texts("input_text") {
 			if typed(text) {
 				t.digest.SetPrompt(text)
+				turn = true
 			}
+		}
+		if turn {
+			t.digest.Turns++
 		}
 	case it.Type == "message" && it.Role == "assistant":
 		for _, text := range it.texts("output_text") {

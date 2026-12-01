@@ -58,6 +58,18 @@ skein unlink 4xna --pr '#88'
 skein new Timezone fix --ticket BLA-740  # create and link at once
 ```
 
+Triage the threads no task claims in batches:
+
+```bash
+skein inbox                          # proposals: threads likely to be one piece of work, the open task they match, why, and their cost
+skein inbox accept p5a9b3393         # attach to the matched task, or to a new task with the proposed title
+skein inbox accept p5a9b3393 --task 4xna      # or --title "Invoice export"
+skein inbox dismiss pfc37edc5 p0c1d2e3f       # hide them on every device; skein inbox restore <session> brings one back
+skein inbox attach <session> 4xna    # attach one thread to a task
+```
+
+Threads are grouped by a shared feature branch, the files they edited, similar summaries, the same repository and close start times; a proposal's ID is made from its threads, so it never names a different group after new threads arrive. Attaching counts the usage the threads reported before they had a task toward it ([ADR 0023](docs/adr/0023-inbox-triage.md)).
+
 `--ticket` takes `provider:key`, a bare key or a Linear or Jira issue URL; `--pr` a pull request URL, `owner/repo#N` or `#N`; `--commit` a SHA, `HEAD`, a branch or `<repo>@<sha>`. `#N` and bare commits refer to the git repository you run in, or to `--repo`.
 
 A task is named by its full id or any unique suffix of 4 or more characters. Every command takes `--json`.
@@ -160,6 +172,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0020: Offline handoff summaries](docs/adr/0020-handoff-summaries.md)
 - [ADR 0021: Linking commits by their Skein-Task trailers](docs/adr/0021-commit-trailers.md)
 - [ADR 0022: Opt-in git hooks that add Skein-Task trailers](docs/adr/0022-git-hooks.md)
+- [ADR 0023: Triaging unattached threads in batches](docs/adr/0023-inbox-triage.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 

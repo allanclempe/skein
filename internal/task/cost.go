@@ -292,3 +292,24 @@ func TableEstimator(t *pricing.Table) Estimator {
 		})
 	}
 }
+
+// UnclaimedSpend returns, per thread, the usage no task claims, priced at
+// read time; a thread without such usage is absent. It reads the index as
+// it is, without syncing it first, so it can run under the store lock.
+func (s *Service) UnclaimedSpend(ctx context.Context) (map[ThreadRef]Spend, error) {
+	rows, err := s.usage(ctx, index.UsageFilter{})
+	if err != nil {
+		return nil, err
+	}
+	out := map[ThreadRef]Spend{}
+	for _, r := range rows {
+		if r.Task != "" {
+			continue
+		}
+		k := ThreadRef{Harness: r.Harness, Session: r.Session}
+		sp := out[k]
+		sp.Add(r.Spend)
+		out[k] = sp
+	}
+	return out, nil
+}

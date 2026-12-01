@@ -278,6 +278,10 @@ func TestDigest(t *testing.T) {
 	if strings.Join(d.Files, ",") != "internal/export.go,internal/export_test.go,old.go,/w/README.md,/w/internal/export.go" {
 		t.Errorf("files = %q", d.Files)
 	}
+	// Typed prompts count as turns; commands, context and tool results do not.
+	if d.Turns != 2 {
+		t.Errorf("turns = %d, want 2", d.Turns)
+	}
 	// Usage parsing is unchanged.
 	checkTotals(t, sum(rep), map[string]totals{unknownModel: {Input: 3, CacheRead: 1, Output: 2}})
 }
