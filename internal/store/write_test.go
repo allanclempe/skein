@@ -240,6 +240,26 @@ func TestAppendEmptyBatchIsANoOp(t *testing.T) {
 	}
 }
 
+func TestAppendEmptyBatchSavesObservedClock(t *testing.T) {
+	s, home := newTestStore(t)
+	seen := hlc.Timestamp{WallMs: time.Now().Add(time.Hour).UnixMilli(), Counter: 3, Device: "other"}
+	_, err := s.Append(context.Background(), func(c *hlc.Clock) ([]event.Event, error) {
+		c.Observe(seen)
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(home, HLCFile))
+	want := hlc.Timestamp{WallMs: seen.WallMs, Counter: seen.Counter, Device: testDevice}.String()
+	if err != nil || strings.TrimSpace(string(raw)) != want {
+		t.Fatalf("watermark after an empty batch that observed %s = %q, %v; want %s", seen, raw, err, want)
+	}
+	if got, err := s.git.resolve(context.Background(), s.Ref()); err != nil || got != "" {
+		t.Fatalf("ref after an empty batch = %q, %v", got, err)
+	}
+}
+
 func TestAppendStampsAfterPersistedWatermark(t *testing.T) {
 	s, home := newTestStore(t)
 	future := hlc.Timestamp{WallMs: time.Now().Add(time.Hour).UnixMilli(), Counter: 7, Device: "other"}

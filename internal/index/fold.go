@@ -103,20 +103,40 @@ func (ix *Index) Close() error {
 // removed, so events may have gone), or when the file turns out to be
 // corrupt. It then advances the store's HLC watermark past what it read.
 func (ix *Index) Sync(ctx context.Context, s *store.Store) (SyncResult, error) {
-	res, err := ix.sync(ctx, s)
+	return ix.syncWith(ctx, s, s.ObserveHLC)
+}
+
+// SyncLocked is Sync for a caller that holds the store lock: inside a
+// store.Append callback, with its clock. It folds what other processes and
+// devices appended before the lock was taken, so the callback decides on
+// the latest log, and advances clock, not the persisted watermark (which
+// would take the lock again), past what it read; Append persists the
+// clock when it returns.
+func (ix *Index) SyncLocked(ctx context.Context, s *store.Store, clock *hlc.Clock) (SyncResult, error) {
+	return ix.syncWith(ctx, s, func(_ context.Context, ts hlc.Timestamp) error {
+		clock.Observe(ts)
+		return nil
+	})
+}
+
+// observer advances an HLC watermark past the latest HLC a read saw.
+type observer func(ctx context.Context, ts hlc.Timestamp) error
+
+func (ix *Index) syncWith(ctx context.Context, s *store.Store, obs observer) (SyncResult, error) {
+	res, err := ix.sync(ctx, s, obs)
 	if isCorrupt(err) {
-		return ix.recover(ctx, s)
+		return ix.recover(ctx, s, obs)
 	}
 	return res, wrap("sync", err)
 }
 
-func (ix *Index) sync(ctx context.Context, s *store.Store) (SyncResult, error) {
+func (ix *Index) sync(ctx context.Context, s *store.Store, obs observer) (SyncResult, error) {
 	v, err := schemaVersion(ctx, ix.db)
 	if err != nil {
 		return SyncResult{}, err
 	}
 	if v != SchemaVersion {
-		return ix.rebuild(ctx, s, nil)
+		return ix.rebuild(ctx, s, nil, obs)
 	}
 	cursors, err := ix.cursors(ctx)
 	if err != nil {
@@ -127,7 +147,7 @@ func (ix *Index) sync(ctx context.Context, s *store.Store) (SyncResult, error) {
 		return SyncResult{}, err
 	}
 	if len(read.ResetRefs) > 0 {
-		return ix.rebuild(ctx, s, read.ResetRefs)
+		return ix.rebuild(ctx, s, read.ResetRefs, obs)
 	}
 	var out SyncResult
 	err = ix.inTx(ctx, func(tx *sql.Tx) error {
@@ -137,7 +157,7 @@ func (ix *Index) sync(ctx context.Context, s *store.Store) (SyncResult, error) {
 	if err != nil {
 		return SyncResult{}, err
 	}
-	return out, observe(ctx, s, read)
+	return out, observe(ctx, obs, read)
 }
 
 // Rebuild folds the whole log into the index again. It replaces the tables
@@ -145,14 +165,15 @@ func (ix *Index) sync(ctx context.Context, s *store.Store) (SyncResult, error) {
 // index or the new one and no file is renamed over an open database (which
 // Windows forbids). A corrupt file is deleted and recreated first.
 func (ix *Index) Rebuild(ctx context.Context, s *store.Store) (SyncResult, error) {
-	res, err := ix.rebuild(ctx, s, nil)
+	obs := s.ObserveHLC
+	res, err := ix.rebuild(ctx, s, nil, obs)
 	if isCorrupt(err) {
-		return ix.recover(ctx, s)
+		return ix.recover(ctx, s, obs)
 	}
 	return res, wrap("rebuild", err)
 }
 
-func (ix *Index) rebuild(ctx context.Context, s *store.Store, reset []string) (SyncResult, error) {
+func (ix *Index) rebuild(ctx context.Context, s *store.Store, reset []string, obs observer) (SyncResult, error) {
 	read, err := s.ReadAll(ctx)
 	if err != nil {
 		return SyncResult{}, err
@@ -169,11 +190,11 @@ func (ix *Index) rebuild(ctx context.Context, s *store.Store, reset []string) (S
 		return SyncResult{}, err
 	}
 	out.Rebuilt, out.Reset = true, reset
-	return out, observe(ctx, s, read)
+	return out, observe(ctx, obs, read)
 }
 
 // recover replaces a corrupt database file with a new one and rebuilds it.
-func (ix *Index) recover(ctx context.Context, s *store.Store) (SyncResult, error) {
+func (ix *Index) recover(ctx context.Context, s *store.Store, obs observer) (SyncResult, error) {
 	if err := ix.db.Close(); err != nil && !isCorrupt(err) {
 		return SyncResult{}, wrap("recover", err)
 	}
@@ -185,7 +206,7 @@ func (ix *Index) recover(ctx context.Context, s *store.Store) (SyncResult, error
 		return SyncResult{}, wrap("recover", err)
 	}
 	ix.db = fresh.db
-	res, err := ix.rebuild(ctx, s, nil)
+	res, err := ix.rebuild(ctx, s, nil, obs)
 	return res, wrap("recover", err)
 }
 
@@ -196,12 +217,12 @@ func wrap(op string, err error) error {
 	return fmt.Errorf("index: %s: %w", op, err)
 }
 
-// observe advances the store's HLC watermark to the latest HLC read.
-func observe(ctx context.Context, s *store.Store, read store.ReadResult) error {
+// observe advances the HLC watermark obs keeps to the latest HLC read.
+func observe(ctx context.Context, obs observer, read store.ReadResult) error {
 	if read.MaxHLC == (hlc.Timestamp{}) {
 		return nil
 	}
-	return s.ObserveHLC(ctx, read.MaxHLC)
+	return obs(ctx, read.MaxHLC)
 }
 
 // inTx runs fn in a transaction, committing when it returns nil.

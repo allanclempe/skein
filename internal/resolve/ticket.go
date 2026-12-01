@@ -9,12 +9,12 @@ import (
 // Ticket is a ticket key found in a branch name.
 type Ticket struct {
 	// Provider is the tracker its prefix is configured for.
-	Provider string
+	Provider string `json:"provider"`
 	// Key is the key in upper case (BLA-733).
-	Key string
+	Key string `json:"key"`
 	// Slug is the part of the branch after the key, humanized ("export
 	// csv" in feat/bla-733-export-csv); empty when nothing follows it.
-	Slug string
+	Slug string `json:"slug,omitempty"`
 }
 
 // Title is the title of a task created for the ticket: the key and the

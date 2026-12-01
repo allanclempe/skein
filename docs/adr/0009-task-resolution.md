@@ -9,7 +9,7 @@ Hooks fire on every session start and prompt, and skein must say which task a se
 
 ## Decision
 
-- **Pure resolver** (`internal/resolve`): `Resolver.Resolve` reads the index (through a small read-only interface `*index.Index` implements) and git (`gitrepo.Inspect`), and writes nothing. Its caller records the outcome, inside a `store.Append` callback when it must not race other writers.
+- **Pure resolver** (`internal/resolve`): `Resolver.Resolve` reads the index (through a small read-only interface `*index.Index` implements) and git (`gitrepo.Inspect`), and writes nothing. Its caller records the outcome, inside a `store.Append` callback when it must not race other writers ([ADR 0010](0010-recording-resolution.md)).
 - **Strict order**, first match wins:
   1. **Session:** the task of the thread's latest `segment.started`.
   2. **Branch or worktree:** the current task (latest segment) of any thread whose `thread.seen` has the same `repo` and `branch`, or, in a linked worktree only, the same `worktree` on this device. Worktree paths are device-local. The primary checkout never maps by path, since whatever branch is checked out shares it; a linked worktree (`git-dir` differs from `git-common-dir`) stands for one line of work. When both match, the later activity wins.

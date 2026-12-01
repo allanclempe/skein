@@ -55,6 +55,10 @@ type Input struct {
 	// Cwd is the session's working directory; empty, or outside a git
 	// repository, skips every git step.
 	Cwd string
+	// Branch, when set, replaces the branch git reports for Cwd: a hook
+	// that knows the branch it fires for (a checkout in progress). Outside
+	// a repository it still names a ticket key.
+	Branch string
 }
 
 // Resolution is the outcome of Resolve.
@@ -117,9 +121,15 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Resolution, error) {
 			res.Git = &info
 		}
 	}
-	branch := ""
-	if res.Git != nil && !slices.Contains(r.ignored, res.Git.Branch) {
+	if in.Branch != "" && res.Git != nil {
+		res.Git.Branch = in.Branch
+	}
+	branch := in.Branch
+	if res.Git != nil {
 		branch = res.Git.Branch
+	}
+	if slices.Contains(r.ignored, branch) {
+		branch = ""
 	}
 	if branch != "" {
 		if t, ok := r.matcher.Find(branch); ok {

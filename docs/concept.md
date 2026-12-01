@@ -42,7 +42,7 @@ skein makes the **task** the first-class, local unit, linking many threads, tick
 
 ### Session start: resolving the task
 
-`skein resolve --cwd --branch --session <id>` tries, in order:
+`skein resolve --cwd --branch --harness --session <id>` tries, in order:
 
 1. the session is already linked → that task;
 2. the branch or worktree is mapped to a task → that task;
@@ -54,9 +54,11 @@ Only open tasks match, the most recently active one wins, shared branches (`main
 The hook injects one line of context, for example:
 
 ```
-[skein] Task "Export invoices as CSV" · BLA-733 · PR #88 (open)
+[skein] Task "Export invoices as CSV" (1v6r4xna) · BLA-733 · PR #88 (open)
         4 earlier threads · last: "pagination done, timezone bug left" · $3.10 so far
 ```
+
+It records what it finds in one locked batch, only what is missing, so calling it again writes nothing ([ADR 0010](adr/0010-recording-resolution.md)).
 
 ### Linking tickets
 

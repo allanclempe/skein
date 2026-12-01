@@ -22,6 +22,10 @@ const (
 
 var harnesses = map[string]bool{HarnessClaude: true, HarnessCodex: true}
 
+// KnownHarness reports whether name is a registered harness, one writers
+// may emit.
+func KnownHarness(name string) bool { return harnesses[name] }
+
 // Payload is the typed data of one event type.
 type Payload interface {
 	// EventType is the type whose data this payload is.

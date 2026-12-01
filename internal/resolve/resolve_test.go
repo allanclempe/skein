@@ -46,6 +46,7 @@ func isolate(t *testing.T) {
 // fixture is a data directory whose index holds what its events fold to.
 type fixture struct {
 	t     *testing.T
+	home  string
 	store *store.Store
 	index *index.Index
 }
@@ -70,7 +71,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ix.Close() })
-	return &fixture{t: t, store: s, index: ix}
+	return &fixture{t: t, home: home, store: s, index: ix}
 }
 
 // add appends one event, later than every earlier one, and folds it.

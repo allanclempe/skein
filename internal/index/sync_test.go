@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/event"
+	"github.com/allanclempe/skein/internal/hlc"
 	"github.com/allanclempe/skein/internal/store"
 )
 
@@ -299,4 +301,50 @@ func TestCorruptIndexIsReplaced(t *testing.T) {
 			t.Errorf("index differs from a rebuild:\n%s", got)
 		}
 	})
+}
+
+func TestSyncLockedFoldsAndAdvancesTheAppendClock(t *testing.T) {
+	isolateGit(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	me, home := newDevice(t, laptop)
+	other, otherHome := newDevice(t, phone)
+	ix := openTemp(t)
+
+	// Another process of this device, and another device whose clock runs
+	// an hour ahead.
+	again, err := store.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendEvents(t, again, "01JDW8H2C5E9QK7M3T1V6R4XNA", event.TaskCreatedData{Title: "local"})
+	ahead := hlc.Timestamp{WallMs: time.Now().Add(time.Hour).UnixMilli(), Device: phone}
+	_, err = other.Append(ctx, func(*hlc.Clock) ([]event.Event, error) {
+		raw, _ := json.Marshal(event.TaskCreatedData{Title: "remote"})
+		return []event.Event{{
+			V: event.Version, ID: "01JDXQ5V9K2M8T3R7N4P6W1ZBC", HLC: ahead.String(), Device: phone,
+			Type: event.TaskCreated, Task: "01JDW8H2C5E9QK7M3T1V6R4XNB", Data: raw,
+		}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch(t, home, otherHome, phone)
+
+	b, err := me.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+		if _, err := ix.SyncLocked(ctx, me, clock); err != nil {
+			return nil, err
+		}
+		if got := titles(t, ix); !slices.Equal(got, []string{"local", "remote"}) {
+			t.Errorf("titles under the lock = %v", got)
+		}
+		e, err := event.New(clock, event.TaskCreated, "01JDW8H2C5E9QK7M3T1V6R4XNC", event.TaskCreatedData{Title: "mine"})
+		return []event.Event{e}, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mine, _ := hlc.Parse(b.Events[0].HLC); mine.WallMs != ahead.WallMs || mine.Counter != 1 {
+		t.Errorf("event appended after SyncLocked has hlc %s, want right after %s", b.Events[0].HLC, ahead)
+	}
 }

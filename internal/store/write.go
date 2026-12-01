@@ -39,11 +39,14 @@ type Batch struct {
 // for the device and calls build with it; build returns the events to write,
 // typically made with event.New(clock, ...). Every event must pass
 // event.ValidateWrite, be this device's, and have an HLC later than the
-// watermark and than the event before it. An empty batch writes nothing and
-// returns a zero Batch.
+// watermark and than the event before it. An empty batch writes no commit
+// and returns a zero Batch.
 //
 // build runs while the lock is held, so it must be quick and must not call
-// back into the store.
+// a store method that takes the lock (Append, AppendEvents, ObserveHLC);
+// reading is fine. It may advance the clock past what it read
+// (index.SyncLocked); the watermark is saved with that, even when the batch
+// is empty.
 func (s *Store) Append(ctx context.Context, build func(*hlc.Clock) ([]event.Event, error)) (Batch, error) {
 	unlock, err := s.lock(ctx)
 	if err != nil {
@@ -63,6 +66,10 @@ func (s *Store) Append(ctx context.Context, build func(*hlc.Clock) ([]event.Even
 		return Batch{}, err
 	}
 	if len(events) == 0 {
+		if next := clock.Last(); next.WallMs > watermark.WallMs ||
+			(next.WallMs == watermark.WallMs && next.Counter > watermark.Counter) {
+			return Batch{}, s.saveWatermark(next)
+		}
 		return Batch{}, nil
 	}
 	if err := s.checkBatch(watermark, events); err != nil {
