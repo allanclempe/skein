@@ -96,6 +96,14 @@ func (c *Clock) Observe(remote Timestamp) {
 	}
 }
 
+// Last returns the latest timestamp this clock has issued or observed, the
+// watermark every later timestamp sorts after. Its device is this clock's.
+func (c *Clock) Last() Timestamp {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return Timestamp{WallMs: c.last.WallMs, Counter: c.last.Counter, Device: c.device}
+}
+
 // advance moves past c.last without relying on the wall clock. When the
 // counter is exhausted it borrows the next millisecond.
 func (c *Clock) advance() {
