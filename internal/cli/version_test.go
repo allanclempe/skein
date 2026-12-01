@@ -1,7 +1,6 @@
-package main
+package cli
 
 import (
-	"bytes"
 	"runtime/debug"
 	"testing"
 )
@@ -37,16 +36,13 @@ func TestResolveVersion(t *testing.T) {
 	}
 }
 
-func TestRunVersion(t *testing.T) {
-	old := version
-	version = "v0.1.0"
-	defer func() { version = old }()
+func TestVersionFromBuildInfo(t *testing.T) {
+	old := readBuildInfo
+	readBuildInfo = buildInfo("v1.2.3", true)
+	defer func() { readBuildInfo = old }()
 
-	var stdout, stderr bytes.Buffer
-	if code := run([]string{"version"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("run(version) = %d, stderr %q", code, stderr.String())
-	}
-	if got, want := stdout.String(), "skein v0.1.0\n"; got != want {
-		t.Errorf("stdout = %q, want %q", got, want)
+	r := runWith(t, t.TempDir(), "dev", nil, "version")
+	if r.code != 0 || r.stdout != "skein v1.2.3\n" {
+		t.Errorf("version = %d %q %q", r.code, r.stdout, r.stderr)
 	}
 }

@@ -23,6 +23,10 @@ skein is one binary used by people (CLI), by harness hooks that fire on every se
 | `hlc` | persisted HLC watermark |
 | `index.db` | derived SQLite index; deletable, rebuilt from the log |
 
+The same single root is used on every OS; skein does not split config, data and state across XDG or platform-specific directories.
+
+**Device identity:** `skein init` creates the data directory, the bare `store.git` (`git init --bare`) and `config.toml`, in that order, so a directory with a `config.toml` always has its repository. The device id is a lowercase DNS label (`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`): it names the device's ref and is the last part of every HLC, so it can hold no `.` or `/`. It defaults to `<short-host>-<4 hex>` (the host name up to its first `.`, normalised to the label alphabet, plus a random suffix so two machines with the same host name differ) and can be chosen with `--device`. Running `init` again is idempotent: it keeps the device id and every ref, and fails when `--device` names a different id, since changing it would orphan the device's ref.
+
 **Event store:** native `git` plumbing on `store.git`, without a working tree (ADR 0001: reuses the user's git, credentials and SSH config). A batch is written by staging its blob in a temporary index (`read-tree`, `update-index`, `write-tree`), `commit-tree`, then a compare-and-swap `update-ref refs/skein/dev/<me> <new> <old>`. Reads stream blobs through one `git cat-file --batch` per ref and validate each line with the spec's lenient read rules.
 
 **Concurrency and clock:** writers take an exclusive [`github.com/gofrs/flock`](https://github.com/gofrs/flock) lock on `store.lock`. Under the lock a writer loads the persisted `hlc` watermark, stamps its events after it, writes the commit, updates the ref and saves the new watermark. Events are only stamped this way, never by a free-standing in-memory clock, so HLCs are strictly increasing across short-lived processes. Reading remote events advances the watermark too.

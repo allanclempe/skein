@@ -1,0 +1,185 @@
+// Package config resolves skein's data directory and reads and writes its
+// config.toml, which holds the device identity.
+package config
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+)
+
+const (
+	// EnvHome overrides the data directory when no --home flag is given.
+	EnvHome = "SKEIN_HOME"
+	// DirName is the data directory's name under the user's home directory.
+	DirName = ".skein"
+	// FileName is the config file's name in the data directory.
+	FileName = "config.toml"
+
+	dirMode  = 0o700
+	fileMode = 0o600
+)
+
+// ErrNotInitialized is returned by Load when the data directory holds no
+// config.toml, that is, `skein init` has not run for it.
+var ErrNotInitialized = errors.New("skein is not initialized")
+
+// Config is the content of config.toml.
+type Config struct {
+	Device Device `toml:"device"`
+}
+
+// Device identifies this machine. Its id names the device's git ref and is
+// part of every HLC timestamp it issues.
+type Device struct {
+	ID string `toml:"id"`
+}
+
+// ResolveHome returns the absolute data directory: flag when set, else
+// $SKEIN_HOME when set, else ~/.skein. It is the same on every OS.
+func ResolveHome(flag string) (string, error) {
+	dir := flag
+	if dir == "" {
+		dir = os.Getenv(EnvHome)
+	}
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		dir = filepath.Join(home, DirName)
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve data directory %q: %w", dir, err)
+	}
+	return abs, nil
+}
+
+// Path returns the path of config.toml in home.
+func Path(home string) string {
+	return filepath.Join(home, FileName)
+}
+
+// EnsureHome creates home with mode 0700 when it does not exist.
+func EnsureHome(home string) error {
+	if err := os.MkdirAll(home, dirMode); err != nil {
+		return fmt.Errorf("create data directory: %w", err)
+	}
+	return nil
+}
+
+// Load reads config.toml from home. It returns an error wrapping
+// ErrNotInitialized when the file does not exist, and an error when the
+// device id is invalid. Unknown keys are ignored.
+func Load(home string) (*Config, error) {
+	var cfg Config
+	if _, err := toml.DecodeFile(Path(home), &cfg); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("%w in %s", ErrNotInitialized, home)
+		}
+		return nil, fmt.Errorf("read %s: %w", Path(home), err)
+	}
+	if err := ValidateDeviceID(cfg.Device.ID); err != nil {
+		return nil, fmt.Errorf("%s: %w", Path(home), err)
+	}
+	return &cfg, nil
+}
+
+// Save writes cfg to config.toml in home atomically (temporary file, then
+// rename) with mode 0600, creating home when needed.
+func Save(home string, cfg *Config) error {
+	if err := ValidateDeviceID(cfg.Device.ID); err != nil {
+		return err
+	}
+	if err := EnsureHome(home); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(home, "."+FileName+"-*")
+	if err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	defer os.Remove(tmp.Name()) // no-op once renamed
+	if err := tmp.Chmod(fileMode); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write config: %w", err)
+	}
+	if err := toml.NewEncoder(tmp).Encode(cfg); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), Path(home)); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	return nil
+}
+
+// deviceIDPattern is a lowercase DNS label: 1 to 63 characters of a-z, 0-9
+// and '-', not starting or ending with '-'. It has no '.', which separates
+// the parts of an HLC timestamp.
+var deviceIDPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
+
+const maxDeviceIDLen = 63
+
+// ValidateDeviceID reports whether id is a valid device id.
+func ValidateDeviceID(id string) error {
+	if len(id) > maxDeviceIDLen || !deviceIDPattern.MatchString(id) {
+		return fmt.Errorf("invalid device id %q: use 1 to 63 lowercase letters, digits and '-', not starting or ending with '-'", id)
+	}
+	return nil
+}
+
+// GenerateDeviceID returns a default device id, "<short-host>-<4 hex>", from
+// the machine's host name and a random suffix.
+func GenerateDeviceID() (string, error) {
+	host, err := os.Hostname()
+	if err != nil {
+		host = ""
+	}
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate device id: %w", err)
+	}
+	return deviceID(host, hex.EncodeToString(b[:])), nil
+}
+
+// deviceID builds "<short-host>-<suffix>": the host name up to its first '.',
+// lowercased, with runs of other characters turned into '-', trimmed to fit
+// a DNS label, or "device" when nothing usable is left.
+func deviceID(host, suffix string) string {
+	short, _, _ := strings.Cut(strings.ToLower(host), ".")
+	var sb strings.Builder
+	dash := false
+	for _, r := range short {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			sb.WriteRune(r)
+			dash = false
+		} else if !dash {
+			sb.WriteByte('-')
+			dash = true
+		}
+	}
+	name := strings.Trim(sb.String(), "-")
+	if limit := maxDeviceIDLen - len(suffix) - 1; len(name) > limit {
+		name = strings.TrimRight(name[:limit], "-")
+	}
+	if name == "" {
+		name = "device"
+	}
+	return name + "-" + suffix
+}

@@ -23,7 +23,7 @@ v0.1 is the first contract that store, index, CLI, scanners, hooks and sync buil
 | `v` | envelope version, `0` |
 | `id` | ULID, unique per event |
 | `hlc` | hybrid logical clock, `<unix ms, 13 digits>.<counter, 5 digits>.<device>`; sorts lexicographically in causal order |
-| `device` | id of the writing device; must equal the device in `hlc`; each device writes only its own ref |
+| `device` | id of the writing device, a lowercase DNS label (1 to 63 of `a-z`, `0-9`, `-`, not starting or ending with `-`); must equal the device in `hlc`; each device writes only its own ref |
 | `type` | event type, `noun.verb` |
 | `task` | id (ULID) of the task the event applies to; required for `task.*`, `ticket.*`, `pr.*`, `commit.*` and `segment.started`, absent otherwise |
 | `data` | type-specific payload; absent for types without one |

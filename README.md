@@ -37,6 +37,13 @@ On Windows without Go, download `skein_windows_<arch>.zip` from the [releases pa
 
 Check the install with `skein version`.
 
+Then set up this machine once:
+
+```bash
+skein init                 # creates ~/.skein (or $SKEIN_HOME) with a generated device id
+skein init --device laptop # or pick the device id yourself
+```
+
 ## The model in one picture
 
 ```
