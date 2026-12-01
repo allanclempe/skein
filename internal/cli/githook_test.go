@@ -375,3 +375,168 @@ func TestGitHooksEndToEnd(t *testing.T) {
 		t.Errorf("commit without a data directory: %v: %s", err, out)
 	}
 }
+
+func TestHooksInstallGitGlobal(t *testing.T) {
+	home := initHome(t)
+	dir, _ := workRepo(t, "")
+	gd := filepath.Join(os.Getenv("HOME"), ".skein", "git-hooks")
+	globalConfig := os.Getenv("GIT_CONFIG_GLOBAL")
+	hooksPath := func() string {
+		out, _ := exec.Command("git", "config", "--global", "--get", "core.hooksPath").Output()
+		return strings.TrimSpace(string(out))
+	}
+
+	r := run(t, home, "hooks", "install", "git", "--global", "--binary", "skein")
+	if r.code != 0 || !strings.Contains(r.stdout, "Installed skein's git hooks in "+gd+" (global scope)") ||
+		!strings.Contains(r.stdout, "core.hooksPath  added") {
+		t.Fatalf("install --global = %+v", r)
+	}
+	if hooksPath() != gd {
+		t.Errorf("core.hooksPath = %q", hooksPath())
+	}
+	// Status reports the repository's hooks and the global ones.
+	r = run(t, home, "hooks", "status", "git")
+	if r.code != 0 || !strings.Contains(r.stdout, "repo     "+filepath.Join(dir, ".git", "hooks")) ||
+		!strings.Contains(r.stdout, "global     "+gd) || !strings.Contains(r.stdout, "installed  skein hook git commit-msg") {
+		t.Errorf("status git = %+v", r)
+	}
+	// Outside a repository only the global hooks are reported.
+	t.Chdir(t.TempDir())
+	if r := run(t, home, "hooks", "status", "git", "--json"); r.code != 0 || strings.Count(r.stdout, `"scope"`) != 1 || !strings.Contains(r.stdout, `"scope": "global"`) {
+		t.Errorf("status git outside a repository = %+v", r)
+	}
+	if r := run(t, home, "hooks", "install", "claude", "--global"); r.code == 0 || !strings.Contains(r.stderr, "--global applies only to git hooks") {
+		t.Errorf("install claude --global = %+v", r)
+	}
+
+	r = run(t, home, "hooks", "uninstall", "git", "--global")
+	if r.code != 0 || !strings.Contains(r.stdout, "Removed skein's git hooks from "+gd) {
+		t.Errorf("uninstall --global = %+v", r)
+	}
+	if _, err := os.Stat(gd); !os.IsNotExist(err) || hooksPath() != "" {
+		t.Errorf("after uninstall: %v, core.hooksPath %q", err, hooksPath())
+	}
+
+	// Another global core.hooksPath: refused with the snippet, nothing changed.
+	if out, err := exec.Command("git", "config", "--global", "core.hooksPath", "~/hooks").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	before, _ := os.ReadFile(globalConfig)
+	r = run(t, home, "hooks", "install", "git", "--global", "--binary", "skein")
+	if r.code == 0 || !strings.Contains(r.stderr, "global core.hooksPath") || !strings.Contains(r.stderr, `skein hook git commit-msg "$1" || true`) {
+		t.Errorf("install over another core.hooksPath = %+v", r)
+	}
+	if after, _ := os.ReadFile(globalConfig); string(after) != string(before) {
+		t.Errorf("global config changed to %s", after)
+	}
+	if _, err := os.Stat(gd); !os.IsNotExist(err) {
+		t.Errorf("install wrote %s", gd)
+	}
+}
+
+// TestGitHooksGlobalEndToEnd builds skein, installs its global git hooks
+// and commits in two repositories through git, one of them with its own
+// commit-msg hook and one with skein's per-repository hooks too.
+func TestGitHooksGlobalEndToEnd(t *testing.T) {
+	if testing.Short() || runtime.GOOS == "windows" {
+		t.Skip("builds skein and runs POSIX sh hooks")
+	}
+	bin := filepath.Join(t.TempDir(), "skein")
+	build := exec.Command("go", "build", "-o", bin, "../../cmd/skein")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	home := initHome(t)
+	first, _ := workRepo(t, "")
+	second := filepath.Join(t.TempDir(), "other")
+	noSession(t)
+	t.Setenv(config.EnvHome, home)
+	gitIn := func(dir string, args ...string) (string, error) {
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	must := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := gitIn(dir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return out
+	}
+	must(first, "config", "--global", "user.name", "Test")
+	must(first, "config", "--global", "user.email", "test@example.com")
+	must(first, "init", "-q", "-b", "main", second)
+	mustRun(t, home, "hooks", "install", "git", "--global", "--binary", bin)
+
+	a := decodeJSON[jsonTask](t, mustRun(t, home, "new", "Export invoices", "--json"))
+	t.Setenv(githook.EnvTask, a.ID)
+
+	// The first repository's own commit-msg runs and rejects "bad".
+	ran := filepath.Join(t.TempDir(), "ran")
+	hook := "#!/bin/sh\necho ran >> '" + ran + "'\ngrep -q bad \"$1\" && { echo rejected >&2; exit 3; }; exit 0\n"
+	if err := os.WriteFile(filepath.Join(first, ".git", "hooks", "commit-msg"), []byte(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	trailers := func(dir string) string {
+		return must(dir, "log", "-1", "--format=%(trailers:key=Skein-Task,valueonly)")
+	}
+	for _, dir := range []string{first, second} {
+		must(dir, "commit", "-q", "--allow-empty", "-m", "Export CSV")
+		if got := trailers(dir); got != a.ID {
+			t.Errorf("%s: trailers = %q", dir, got)
+		}
+		if show := mustRun(t, home, "show", a.ShortID); !strings.Contains(show, must(dir, "rev-parse", "HEAD")[:12]) {
+			t.Errorf("%s: show after commit:\n%s", dir, show)
+		}
+	}
+	if b, _ := os.ReadFile(ran); strings.Count(string(b), "ran") != 1 {
+		t.Errorf("the repository's commit-msg ran %q", b)
+	}
+	head := must(first, "rev-parse", "HEAD")
+	if out, err := gitIn(first, "commit", "-q", "--allow-empty", "-m", "bad"); err == nil || !strings.Contains(out, "rejected") || must(first, "rev-parse", "HEAD") != head {
+		t.Errorf("commit rejected by the repository's hook = %v: %s", err, out)
+	}
+
+	// The opt-out leaves the message alone and still runs the local hook.
+	_ = os.Remove(ran)
+	must(first, "config", "--local", "skein.trailers", "false")
+	must(first, "commit", "-q", "--allow-empty", "-m", "Opted out")
+	if got := trailers(first); got != "" {
+		t.Errorf("opted out: trailers = %q", got)
+	}
+	if b, _ := os.ReadFile(ran); strings.Count(string(b), "ran") != 1 {
+		t.Errorf("opted out: the repository's commit-msg ran %q", b)
+	}
+	must(first, "config", "--local", "--unset", "skein.trailers")
+
+	// skein's per-repository hooks too: one trailer, one link, the
+	// repository's own hook run once.
+	_ = os.Remove(ran)
+	t.Chdir(first)
+	mustRun(t, home, "hooks", "install", "git", "--binary", bin)
+	events := eventCount(t, home)
+	must(first, "commit", "-q", "--allow-empty", "-m", "Both")
+	if msg := must(first, "log", "-1", "--format=%B"); strings.Count(msg, "Skein-Task") != 1 {
+		t.Errorf("both: message = %q", msg)
+	}
+	if n := eventCount(t, home); n != events+1 {
+		t.Errorf("both: %d events written, want 1", n-events)
+	}
+	if b, _ := os.ReadFile(ran); strings.Count(string(b), "ran") != 1 {
+		t.Errorf("both: the repository's commit-msg ran %q", b)
+	}
+	// post-commit linking is idempotent all the same.
+	events = eventCount(t, home)
+	if r := runStdin(t, home, "", "hook", "git", "post-commit"); r.code != 0 || eventCount(t, home) != events {
+		t.Errorf("post-commit again = %+v, %d events written", r, eventCount(t, home)-events)
+	}
+
+	mustRun(t, home, "hooks", "uninstall", "git", "--global")
+	if out, err := gitIn(first, "config", "--global", "--get", "core.hooksPath"); err == nil {
+		t.Errorf("core.hooksPath left: %s", out)
+	}
+	if got := must(first, "config", "--global", "--get", "user.name"); got != "Test" {
+		t.Errorf("user.name = %q", got)
+	}
+}

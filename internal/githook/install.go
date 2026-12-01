@@ -60,11 +60,14 @@ func Script(binary, name string) string {
 }
 
 // UnmanagedError is returned when a repository's hooks live outside its
-// git directory (core.hooksPath, such as .husky), which skein does not
-// write to.
+// git directory (core.hooksPath, such as .husky), or the global
+// core.hooksPath points at another directory than skein's, which skein
+// does not write to.
 type UnmanagedError struct {
 	Dir    string
 	Binary string
+	// Global is set when Dir is the global core.hooksPath.
+	Global bool
 }
 
 func (e *UnmanagedError) Error() string {
@@ -72,13 +75,18 @@ func (e *UnmanagedError) Error() string {
 	if bin == "" {
 		bin = "skein"
 	}
-	return fmt.Sprintf("hooks run from %s (core.hooksPath), which skein does not manage; add `%s \"$1\" || true` to its commit-msg and `%s || true` to its post-commit",
-		e.Dir, command(bin, "commit-msg"), command(bin, "post-commit"))
+	setting := "core.hooksPath"
+	if e.Global {
+		setting = "global core.hooksPath"
+	}
+	return fmt.Sprintf("hooks run from %s (%s), which skein does not manage; add `%s \"$1\" || true` to its commit-msg and `%s || true` to its post-commit",
+		e.Dir, setting, command(bin, "commit-msg"), command(bin, "post-commit"))
 }
 
-// hooksDir returns the directory git runs the hooks of the repository dir
-// is in from, and whether it is inside the repository's git directory,
-// where skein may manage hooks.
+// hooksDir returns the directory of the hooks of the repository dir is in,
+// and whether it is inside the repository's git directory, where skein may
+// manage hooks. When git runs skein's global hooks (ADR 0030), it is the
+// repository's own <git-common-dir>/hooks, which they run first.
 func hooksDir(ctx context.Context, dir string) (string, bool, error) {
 	out, err := gitrepo.Git(ctx, dir, "rev-parse", "--path-format=absolute", "--git-path", "hooks", "--git-common-dir")
 	lines := strings.Split(out, "\n")
@@ -86,6 +94,9 @@ func hooksDir(ctx context.Context, dir string) (string, bool, error) {
 		return "", false, fmt.Errorf("%s: %w", dir, gitrepo.ErrNotRepo)
 	}
 	hd, common := filepath.Clean(lines[0]), filepath.Clean(lines[1])
+	if isGlobalDir(hd) {
+		return filepath.Join(common, "hooks"), true, nil
+	}
 	rel, err := filepath.Rel(common, hd)
 	managed := err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 	return hd, managed, nil

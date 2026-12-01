@@ -169,6 +169,8 @@ type hooksFlags struct {
 	binary  string
 	dryRun  bool
 	jsonOut bool
+	// global sets up git hooks for every repository (ADR 0030).
+	global bool
 }
 
 func newHooksCmd() *cobra.Command {
@@ -201,8 +203,18 @@ commit whose session or branch resolves to a task and link the commit to it
 first, with its exit code kept; uninstall puts it back. Hooks that live
 outside the git directory (core.hooksPath, such as .husky) are left alone:
 install prints the line to add to them instead. Turn trailers off for a
-repository with ` + "`git config skein.trailers false`" + `, or for one commit
-with SKEIN_NO_TRAILER=1.`,
+repository with ` + "`git config --local skein.trailers false`" + `, or for one
+commit with SKEIN_NO_TRAILER=1.
+
+--harness git --global installs them for every repository instead: in
+~/.skein/git-hooks, with the global core.hooksPath pointing there. They run
+each repository's own .git/hooks hook first, with its exit code kept, and
+run skein only when that hook is not skein's per-repository one. A global
+core.hooksPath already set to another directory is left alone: install
+prints the line to add to its hooks instead. Uninstall --global unsets
+core.hooksPath only while it points at ~/.skein/git-hooks. A repository's
+own core.hooksPath (.husky, lefthook) still wins over the global one
+(ADR 0030).`,
 		Args: cobra.NoArgs,
 	}
 	pf := cmd.PersistentFlags()
@@ -223,6 +235,7 @@ the shell as needed. The harness may be named as an argument instead of with
 	}
 	install.Flags().StringVar(&f.binary, "binary", "", "how hooks run skein (default: skein when on PATH, else this executable)")
 	install.Flags().BoolVar(&f.dryRun, "dry-run", false, "report the change without writing it")
+	install.Flags().BoolVar(&f.global, "global", false, "git hooks for every repository, through the global core.hooksPath")
 
 	uninstall := &cobra.Command{
 		Use:   "uninstall [<harness>]",
@@ -231,13 +244,15 @@ the shell as needed. The harness may be named as an argument instead of with
 		RunE:  func(cmd *cobra.Command, args []string) error { return runHooksChange(cmd, f, args, false) },
 	}
 	uninstall.Flags().BoolVar(&f.dryRun, "dry-run", false, "report the change without writing it")
+	uninstall.Flags().BoolVar(&f.global, "global", false, "the git hooks for every repository, and the global core.hooksPath")
 
 	status := &cobra.Command{
 		Use:   "status [<harness>]",
 		Short: "Show which of skein's hooks are installed",
 		Long: `Show which of skein's hooks are installed, in every scope unless --scope names
 one, and for Codex whether each is trusted, disabled or waiting for review.
---harness git shows the git hooks of the repository the command runs in.`,
+--harness git shows the git hooks of the repository the command runs in, when
+it runs in one, and the global git hooks (--global).`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error { return runHooksStatus(cmd, f, args) },
 	}
@@ -330,13 +345,20 @@ func runGitHooksChange(cmd *cobra.Command, f *hooksFlags, install bool) error {
 		return err
 	}
 	o := hooks.InstallOptions{DryRun: f.dryRun}
-	var ch hooks.Change
 	if install {
 		if o.Binary, err = binary(f); err != nil {
 			return err
 		}
+	}
+	var ch hooks.Change
+	switch {
+	case install && f.global:
+		ch, err = githook.InstallGlobal(cmd.Context(), o)
+	case install:
 		ch, err = githook.Install(cmd.Context(), dir, o)
-	} else {
+	case f.global:
+		ch, err = githook.UninstallGlobal(cmd.Context(), o)
+	default:
 		ch, err = githook.Uninstall(cmd.Context(), dir, o)
 	}
 	if err != nil {
@@ -355,6 +377,9 @@ func runHooksChange(cmd *cobra.Command, f *hooksFlags, args []string, install bo
 	}
 	if f.harness == githook.Harness {
 		return runGitHooksChange(cmd, f, install)
+	}
+	if f.global {
+		return fmt.Errorf("--global applies only to git hooks (skein hooks %s git --global)", cmd.Name())
 	}
 	hs, err := selectHarnesses(f.harness, false)
 	if err != nil {
@@ -475,11 +500,19 @@ func hooksStatuses(ctx context.Context, f *hooksFlags) ([]hooks.Status, error) {
 		if err != nil {
 			return nil, err
 		}
+		var all []hooks.Status
 		st, err := githook.Status(ctx, dir)
+		switch {
+		case err == nil:
+			all = append(all, st)
+		case !errors.Is(err, gitrepo.ErrNotRepo):
+			return nil, fmt.Errorf("%s: %w", githook.Harness, err)
+		}
+		gst, err := githook.StatusGlobal(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", githook.Harness, err)
 		}
-		return []hooks.Status{st}, nil
+		return append(all, gst), nil
 	}
 	hs, err := selectHarnesses(f.harness, true)
 	if err != nil {
