@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/allanclempe/skein/internal/config"
+	"github.com/allanclempe/skein/internal/hooks"
 	skeinsync "github.com/allanclempe/skein/internal/sync"
 )
 
@@ -20,9 +23,10 @@ var probeClient = &http.Client{Timeout: skeinsync.ProbeTimeout}
 
 func newSyncCmd(opts *options) *cobra.Command {
 	var (
-		quiet     bool
-		pushOnly  bool
-		fetchOnly bool
+		quiet      bool
+		pushOnly   bool
+		fetchOnly  bool
+		background bool
 	)
 	cmd := &cobra.Command{
 		Use:   "sync",
@@ -33,9 +37,28 @@ fast-forward only, to refs/skein/dev/<device> on the remote (ref mode custom)
 or to the branch skein/dev/<device> (ref mode branch); fetches every device's
 ref from the remote into refs/skein/remote/*; and folds the new events into the
 index. git runs with your credentials and never prompts; each call times out
-after 30 seconds. Only one sync runs at a time.`,
+after 30 seconds. Only one sync runs at a time.
+
+--background is the sync a session end starts on its own when auto_sync is on
+(ADR 0026): it prints nothing and always exits 0. It does nothing when no
+remote is set, another sync is running, or a sync started within
+min_interval_secs; what a sync it runs ends with, an offline or refused remote
+included, goes to sync.state in the data directory, which
+` + "`skein sync status`" + ` shows.`,
 		Args: cobra.NoArgs,
+		// --background must stay silent even before `skein init`; every
+		// other use keeps the init guard.
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if f := cmd.Flags().Lookup("background"); f != nil && f.Changed {
+				return nil
+			}
+			return requireInit(cmd, opts)
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if background {
+				runBackgroundSync(cmd.Context(), opts)
+				return nil
+			}
 			home, err := config.ResolveHome(opts.home)
 			if err != nil {
 				return err
@@ -60,9 +83,98 @@ after 30 seconds. Only one sync runs at a time.`,
 	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "print nothing but warnings and errors")
 	cmd.Flags().BoolVar(&pushOnly, "push-only", false, "only push this device's events")
 	cmd.Flags().BoolVar(&fetchOnly, "fetch-only", false, "only fetch other devices' events")
+	cmd.Flags().BoolVar(&background, "background", false, "sync silently, at most once per min_interval_secs, recording the outcome in sync.state")
 	cmd.MarkFlagsMutuallyExclusive("push-only", "fetch-only")
-	cmd.AddCommand(newSyncRemoteCmd(opts))
+	cmd.MarkFlagsMutuallyExclusive("background", "push-only")
+	cmd.MarkFlagsMutuallyExclusive("background", "fetch-only")
+	cmd.AddCommand(newSyncRemoteCmd(opts), newSyncStatusCmd(opts))
 	return cmd
+}
+
+// runBackgroundSync runs `skein sync --background`: whatever happens, it
+// prints nothing. A sync that runs records its own outcome in sync.state;
+// anything that fails before then is dropped, as nobody is there to read it.
+func runBackgroundSync(ctx context.Context, opts *options) {
+	defer func() { _ = recover() }()
+	home, err := config.ResolveHome(opts.home)
+	if err != nil {
+		return
+	}
+	_, _ = skeinsync.Background(ctx, home, time.Now())
+}
+
+// spawnSync starts `skein sync --background` detached, for the data
+// directory home. Tests replace it.
+var spawnSync = func(home string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	_, err = hooks.SpawnDetached(exe, []string{"--home", home, "sync", "--background"}, "", nil)
+	return err
+}
+
+// startBackgroundSync is the last step of a Stop or SessionEnd worker: once
+// the session's usage is recorded, it starts a background sync, so the
+// freshest events are pushed, when a sync remote is set, auto_sync is on and
+// no sync started within min_interval_secs (ADR 0026).
+func startBackgroundSync(home string, cfg *config.Config, log *hooks.Logger) {
+	if !cfg.Sync.AutoSyncEnabled() || !skeinsync.Due(home, cfg, time.Now()) {
+		return
+	}
+	if err := spawnSync(home); err != nil {
+		log.Printf("start background sync: %v", err)
+	}
+}
+
+func newSyncStatusCmd(opts *options) *cobra.Command {
+	return &cobra.Command{
+		Use:   "status",
+		Short: "Show the sync remote and how the last sync went",
+		Long: `Show the sync remote, its ref mode, whether sessions sync on their own, and,
+from sync.state, when the last sync started, when the last one succeeded and
+why the last one failed.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			home, cfg, err := loadConfig(opts)
+			if err != nil {
+				return err
+			}
+			st, err := skeinsync.LoadState(home)
+			if err != nil {
+				return err
+			}
+			return printSyncStatus(cmd.OutOrStdout(), cfg.Sync, st)
+		},
+	}
+}
+
+func printSyncStatus(out io.Writer, s config.Sync, st skeinsync.State) error {
+	if s.RemoteURL == "" {
+		if _, err := fmt.Fprintln(out, "No sync remote is set; run `skein sync remote set <url>`."); err != nil {
+			return err
+		}
+	} else {
+		auto := "off"
+		if s.AutoSyncEnabled() {
+			auto = fmt.Sprintf("on, at most every %ds", s.MinInterval())
+		}
+		if _, err := fmt.Fprintf(out, "remote        %s\nref mode      %s\nauto sync     %s\n", s.RemoteURL, s.Mode(), auto); err != nil {
+			return err
+		}
+	}
+	when := func(t time.Time) string {
+		if t.IsZero() {
+			return "never"
+		}
+		return t.Local().Format(time.RFC3339)
+	}
+	lastErr := st.LastError
+	if lastErr == "" {
+		lastErr = "none"
+	}
+	_, err := fmt.Fprintf(out, "last attempt  %s\nlast success  %s\nlast error    %s\n", when(st.LastAttemptAt), when(st.LastSuccessAt), lastErr)
+	return err
 }
 
 func printSync(out io.Writer, res skeinsync.Result) error {

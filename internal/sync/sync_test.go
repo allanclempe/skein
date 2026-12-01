@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -406,5 +407,158 @@ func TestProbe(t *testing.T) {
 	srv.Close()
 	if res := Probe(ctx, srv.Client(), remote); res.Visibility != Unknown || res.Err == nil {
 		t.Errorf("closed server: %+v", res)
+	}
+}
+
+// unreachable returns remote URLs that fail the way an offline device or a
+// refused credential does, without leaving this machine: a path that does
+// not exist, a closed localhost port, and a local server asking for a
+// password git may not prompt for.
+func unreachable(t *testing.T) map[string]string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := "http://" + ln.Addr().String() + "/me/skein-data.git"
+	ln.Close()
+	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(auth.Close)
+	return map[string]string{
+		"missing path": filepath.Join(t.TempDir(), "missing.git"),
+		"closed port":  closed,
+		"auth refused": auth.URL + "/me/skein-data.git",
+	}
+}
+
+func TestBackgroundOffline(t *testing.T) {
+	isolateGit(t)
+	ctx := context.Background()
+	for name, url := range unreachable(t) {
+		t.Run(name, func(t *testing.T) {
+			home := newDevice(t, "laptop-a1", url, "")
+			createTask(t, home, "Offline work")
+			now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+			got, err := Background(ctx, home, now)
+			if got != Synced || err == nil {
+				t.Fatalf("Background = %v, %v", got, err)
+			}
+			st, err := LoadState(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !st.LastAttemptAt.Equal(now) || !st.LastSuccessAt.IsZero() || st.LastError == "" {
+				t.Errorf("state = %+v", st)
+			}
+			// Back to back: the second call within min_interval_secs does
+			// not reach the remote again.
+			if got, err := Background(ctx, home, now.Add(29*time.Second)); got != SkippedRecent || err != nil {
+				t.Errorf("second Background = %v, %v", got, err)
+			}
+			if again, _ := LoadState(home); again != st {
+				t.Errorf("a skipped sync changed the state: %+v", again)
+			}
+		})
+	}
+}
+
+func TestBackground(t *testing.T) {
+	isolateGit(t)
+	ctx := context.Background()
+	remote := newRemote(t)
+
+	if got, err := Background(ctx, newDevice(t, "laptop-a1", "", ""), time.Now()); got != SkippedNoRemote || err != nil {
+		t.Errorf("Background without remote = %v, %v", got, err)
+	}
+
+	home := newDevice(t, "laptop-a1", remote, "")
+	createTask(t, home, "Ship background sync")
+
+	l := flock.New(filepath.Join(home, LockFile))
+	if ok, err := l.TryLock(); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if got, err := Background(ctx, home, time.Now()); got != SkippedBusy || err != nil {
+		t.Errorf("Background while locked = %v, %v", got, err)
+	}
+	l.Close()
+	if _, err := os.Stat(StatePath(home)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a skipped sync wrote %s: %v", StateFile, err)
+	}
+
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if got, err := Background(ctx, home, t0); got != Synced || err != nil {
+		t.Fatalf("Background = %v, %v", got, err)
+	}
+	if refs := remoteRefs(t, remote); !slices.Contains(refs, "refs/skein/dev/laptop-a1") {
+		t.Errorf("remote refs = %v", refs)
+	}
+	st, _ := LoadState(home)
+	if want := (State{LastAttemptAt: t0, LastSuccessAt: t0}); st != want {
+		t.Errorf("state = %+v, want %+v", st, want)
+	}
+	if got, _ := Background(ctx, home, t0.Add(10*time.Second)); got != SkippedRecent {
+		t.Errorf("Background 10s later = %v", got)
+	}
+	if got, err := Background(ctx, home, t0.Add(30*time.Second)); got != Synced || err != nil {
+		t.Errorf("Background 30s later = %v, %v", got, err)
+	}
+
+	// A failure is recorded, and the next success clears it.
+	cfg, _ := config.Load(home)
+	cfg.Sync.RemoteURL = filepath.Join(t.TempDir(), "missing.git")
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	t1 := t0.Add(time.Minute)
+	if _, err := Background(ctx, home, t1); err == nil {
+		t.Fatal("Background to a missing remote succeeded")
+	}
+	if st, _ := LoadState(home); st.LastError == "" || !st.LastSuccessAt.Equal(t0.Add(30*time.Second)) {
+		t.Errorf("state after a failure = %+v", st)
+	}
+	cfg.Sync.RemoteURL, cfg.Sync.MinIntervalSecs = remote, 5
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Background(ctx, home, t1.Add(5*time.Second)); got != Synced || err != nil {
+		t.Errorf("Background after min_interval_secs 5 = %v, %v", got, err)
+	}
+	if st, _ := LoadState(home); st.LastError != "" || !st.LastSuccessAt.Equal(t1.Add(5*time.Second)) {
+		t.Errorf("state after recovering = %+v", st)
+	}
+
+	// A foreground sync records its outcome too.
+	before := time.Now()
+	mustSync(t, home, Options{})
+	if st, _ := LoadState(home); st.LastSuccessAt.Before(before) || st.LastError != "" {
+		t.Errorf("state after skein sync = %+v", st)
+	}
+	if Due(home, cfg, time.Now()) {
+		t.Error("Due right after a sync")
+	}
+	if !Due(home, cfg, time.Now().Add(5*time.Second)) {
+		t.Error("not Due after min_interval_secs")
+	}
+}
+
+func TestStateDue(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		st   State
+		now  time.Time
+		want bool
+	}{
+		{State{}, t0, true},
+		{State{LastAttemptAt: t0}, t0.Add(29 * time.Second), false},
+		{State{LastAttemptAt: t0}, t0.Add(30 * time.Second), true},
+		{State{LastAttemptAt: t0}, t0.Add(-time.Hour), true}, // clock set back
+	} {
+		if got := c.st.Due(30, c.now); got != c.want {
+			t.Errorf("%+v.Due(30, %s) = %t", c.st, c.now, got)
+		}
 	}
 }

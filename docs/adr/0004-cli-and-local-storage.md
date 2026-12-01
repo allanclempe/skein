@@ -21,6 +21,7 @@ skein is one binary used by people (CLI), by harness hooks that fire on every se
 | `store.git/` | bare repo holding the event log ([spec](../spec/events.md)) |
 | `store.lock` | lock file serialising writers |
 | `sync.lock` | held by the one `skein sync` running ([ADR 0025](0025-sync-command.md)) |
+| `sync.state` | when the last sync started and succeeded, and its last error ([ADR 0026](0026-background-sync.md)) |
 | `hlc` | persisted HLC watermark |
 | `index.db` | derived SQLite index; deletable, rebuilt from the log |
 | `scan-state.json` | `skein scan`'s cache of parsed inputs; local, never synced, deletable ([ADR 0011](0011-transcript-scanner.md)) |

@@ -245,8 +245,23 @@ func TestHookClaudeLiveCapture(t *testing.T) {
 	if err := os.WriteFile(transcriptPath, []byte(transcript), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// With a sync remote set, the worker then starts a background sync.
+	syncCfg, _ := config.Load(home)
+	syncCfg.Sync.RemoteURL = filepath.Join(t.TempDir(), "data.git")
+	if err := config.Save(home, syncCfg); err != nil {
+		t.Fatal(err)
+	}
+	var synced []string
+	defer func(orig func(string) error) { spawnSync = orig }(spawnSync)
+	spawnSync = func(h string) error {
+		synced = append(synced, h)
+		return nil
+	}
 	if r := runStdin(t, home, "", "hook", "claude", "Stop", "--worker", "--payload-b64", hooks.EncodePayload(spawned[0])); r.code != 0 || r.stdout != "" {
 		t.Fatalf("worker = %+v", r)
+	}
+	if len(synced) != 1 || synced[0] != home {
+		t.Errorf("background syncs started by the worker = %v", synced)
 	}
 	if b, _ := os.ReadFile(filepath.Join(home, hooks.LogFile)); len(b) != 0 {
 		t.Errorf("hook.log = %s", b)

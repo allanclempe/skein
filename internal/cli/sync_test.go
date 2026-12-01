@@ -1,15 +1,23 @@
 package cli
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gofrs/flock"
 
 	"github.com/allanclempe/skein/internal/config"
+	"github.com/allanclempe/skein/internal/hooks"
 	"github.com/allanclempe/skein/internal/store"
+	skeinsync "github.com/allanclempe/skein/internal/sync"
 )
 
 func bareRemote(t *testing.T) string {
@@ -149,5 +157,159 @@ func TestSyncRemoteSetForeignRefs(t *testing.T) {
 	r := run(t, home, "sync", "remote", "set", remote)
 	if r.code != 0 || !strings.Contains(r.stderr, "not skein's (such as refs/heads/main)") {
 		t.Errorf("set with foreign refs = %d, stderr %q", r.code, r.stderr)
+	}
+}
+
+// backgroundSilent runs `skein sync --background` and fails unless it
+// printed nothing and exited 0.
+func backgroundSilent(t *testing.T, home string) {
+	t.Helper()
+	if r := run(t, home, "sync", "--background"); r.code != 0 || r.stdout != "" || r.stderr != "" {
+		t.Errorf("sync --background = %+v", r)
+	}
+}
+
+func syncState(t *testing.T, home string) skeinsync.State {
+	t.Helper()
+	st, err := skeinsync.LoadState(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestSyncBackground(t *testing.T) {
+	// Before init, and without a remote, it does nothing.
+	backgroundSilent(t, filepath.Join(t.TempDir(), "skein"))
+	home := initHome(t)
+	backgroundSilent(t, home)
+	if _, err := os.Stat(skeinsync.StatePath(home)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("sync.state without a remote: %v", err)
+	}
+
+	// Offline: silent, exit 0, the error in sync.state.
+	mustRun(t, home, "new", "Ship sync")
+	cfg, _ := config.Load(home)
+	cfg.Sync.RemoteURL = filepath.Join(t.TempDir(), "missing.git")
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	backgroundSilent(t, home)
+	st := syncState(t, home)
+	if st.LastAttemptAt.IsZero() || !st.LastSuccessAt.IsZero() || !strings.Contains(st.LastError, "missing.git") {
+		t.Errorf("state after an offline sync = %+v", st)
+	}
+	// Back to back within min_interval_secs: nothing runs.
+	backgroundSilent(t, home)
+	if again := syncState(t, home); again != st {
+		t.Errorf("the second background sync ran: %+v", again)
+	}
+
+	// While another sync holds the lock: silent, nothing runs.
+	remote := bareRemote(t)
+	cfg.Sync.RemoteURL = remote
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(skeinsync.StatePath(home)); err != nil {
+		t.Fatal(err)
+	}
+	l := flock.New(filepath.Join(home, skeinsync.LockFile))
+	if ok, err := l.TryLock(); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	backgroundSilent(t, home)
+	l.Close()
+	if _, err := os.Stat(skeinsync.StatePath(home)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a background sync ran while the lock was held: %v", err)
+	}
+
+	// Online: it pushes.
+	backgroundSilent(t, home)
+	if out := git(t, remote, "for-each-ref", "--format=%(refname)"); !strings.Contains(out, "refs/skein/dev/"+cfg.Device.ID) {
+		t.Errorf("remote refs after a background sync = %q", out)
+	}
+	ok := syncState(t, home)
+	if ok.LastSuccessAt.IsZero() || ok.LastError != "" {
+		t.Errorf("state after a background sync = %+v", ok)
+	}
+	out := mustRun(t, home, "sync", "status")
+	for _, want := range []string{"remote        " + remote, "ref mode      custom", "auto sync     on, at most every 30s", "last success  " + ok.LastSuccessAt.Local().Format(time.RFC3339), "last error    none"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status = %q, want %q", out, want)
+		}
+	}
+
+	// Offline again, once min_interval_secs has passed: status shows the
+	// last success and the offline error.
+	ok.LastAttemptAt = ok.LastAttemptAt.Add(-time.Hour)
+	b, _ := json.Marshal(ok)
+	if err := os.WriteFile(skeinsync.StatePath(home), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Sync.RemoteURL = filepath.Join(t.TempDir(), "gone.git")
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	backgroundSilent(t, home)
+	out = mustRun(t, home, "sync", "status")
+	for _, want := range []string{"last success  " + ok.LastSuccessAt.Local().Format(time.RFC3339), "last error    push to " + cfg.Sync.RemoteURL} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status = %q, want %q", out, want)
+		}
+	}
+
+	// The init guard still applies without --background.
+	if r := run(t, filepath.Join(t.TempDir(), "skein"), "sync", "status"); r.code == 0 || !strings.Contains(r.stderr, "skein init") {
+		t.Errorf("status before init = %+v", r)
+	}
+	if r := run(t, home, "sync", "--background", "--push-only"); r.code == 0 {
+		t.Error("--background --push-only succeeded")
+	}
+}
+
+func TestSyncStatusWithoutRemote(t *testing.T) {
+	home := initHome(t)
+	out := mustRun(t, home, "sync", "status")
+	for _, want := range []string{"No sync remote is set", "last attempt  never", "last success  never", "last error    none"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status = %q, want %q", out, want)
+		}
+	}
+}
+
+func TestStartBackgroundSync(t *testing.T) {
+	home := initHome(t)
+	var spawned []string
+	defer func(orig func(string) error) { spawnSync = orig }(spawnSync)
+	spawnSync = func(h string) error {
+		spawned = append(spawned, h)
+		return nil
+	}
+	log := hooks.NewLogger(home)
+	off := false
+	for _, c := range []struct {
+		name  string
+		sync  config.Sync
+		state *skeinsync.State
+		want  int
+	}{
+		{"no remote", config.Sync{}, nil, 0},
+		{"auto_sync off", config.Sync{RemoteURL: "/x.git", AutoSync: &off}, nil, 0},
+		{"synced just now", config.Sync{RemoteURL: "/x.git"}, &skeinsync.State{LastAttemptAt: time.Now()}, 0},
+		{"due", config.Sync{RemoteURL: "/x.git"}, &skeinsync.State{LastAttemptAt: time.Now().Add(-time.Minute)}, 1},
+	} {
+		spawned = nil
+		os.Remove(skeinsync.StatePath(home))
+		if c.state != nil {
+			b, _ := json.Marshal(c.state)
+			if err := os.WriteFile(skeinsync.StatePath(home), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		startBackgroundSync(home, &config.Config{Sync: c.sync}, log)
+		if len(spawned) != c.want || (c.want == 1 && spawned[0] != home) {
+			t.Errorf("%s: spawned %v", c.name, spawned)
+		}
 	}
 }

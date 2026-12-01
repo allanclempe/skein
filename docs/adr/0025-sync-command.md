@@ -24,7 +24,7 @@
 - **One sync at a time.** A sync holds `~/.skein/sync.lock` (`gofrs/flock`, non-blocking `TryLock`) and fails with "another skein sync is running" when it is held. It is separate from `store.lock`, so local writers are not held up by the network.
 - **Public repositories are refused.** `remote set` sends an unauthenticated `GET https://<host>/<path>.git/info/refs?service=git-upload-pack` (10 s timeout, no credentials, userinfo dropped) for https URLs on any host and for SSH URLs on github.com, gitlab.com and bitbucket.org, which serve the same path over https. 200 means public: the URL is refused unless `--allow-public`, and allowed with a warning. 401, 403 and 404 mean private. A network error or any other status is unknown, and the output says it could not check and asks the user to make sure it is private. Local paths, `file://` and SSH to other hosts are not probed.
 - **A dedicated data repository is expected.** `remote set` lists the remote (`git ls-remote`) and warns when it has refs outside `refs/skein/` and `refs/heads/skein/`. A remote that cannot be listed (offline, no credentials yet) is still set, with a warning.
-- **Background sync is configuration only here.** `auto_sync` (default true) and `min_interval_secs` (default 30) are read and validated but nothing runs on its own yet.
+- **Background sync is configuration only here.** `auto_sync` (default true) and `min_interval_secs` (default 30) are read and validated; [ADR 0026](0026-background-sync.md) runs a sync in the background after sessions end.
 
 ## Consequences
 

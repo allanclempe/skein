@@ -41,7 +41,8 @@ task and tells the agent both; user-prompt suggests the tasks of ticket keys
 the prompt names, without storing the prompt; stop and session-end start a
 detached worker (--worker) that records the session's usage from its
 transcript, which for Codex is looked up by session id when the input names
-none (ADR 0017, ADR 0018).
+none (ADR 0017, ADR 0018), then starts ` + "`skein sync --background`" + ` when a sync
+remote is set and auto_sync is on (ADR 0026).
 
 ` + "`skein hook git commit-msg <file>`" + ` adds a Skein-Task trailer naming the task of
 the commit being made, and ` + "`skein hook git post-commit`" + ` links the commit just
@@ -138,6 +139,7 @@ func runHook(ctx context.Context, opts *options, f *hookFlags, args []string, st
 	capture := newCapture(home, cfg, log)
 	if f.worker {
 		runWorker(ctx, capture, h, native, f.payload, log)
+		startBackgroundSync(home, cfg, log)
 		return
 	}
 	hooks.Run(ctx, h, capture.Dispatcher(), native, stdin, stdout, log)

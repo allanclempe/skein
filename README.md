@@ -149,16 +149,19 @@ Sync between your machines through a private git repository you create for it (f
 skein sync remote set git@github.com:me/skein-data.git   # --ref-mode branch for hosts that accept only branches
 skein sync                                               # push this device's events, fetch the others', update the index
 skein sync remote show                                   # and skein sync remote remove
+skein sync status                                        # the last sync, the last success and the last error
 ```
 
 `skein sync` pushes `refs/skein/dev/<device>` (fast-forward only) and fetches every device's ref into `refs/skein/remote/*`; `--push-only`, `--fetch-only` and `--quiet` narrow it. git never prompts and each call times out after 30 seconds. `remote set` refuses a repository that answers an anonymous clone (public) unless `--allow-public`, says when it could not tell, and warns when the remote holds branches that are not skein's. When a host refuses the custom refs, the error says to switch to `--ref-mode branch`, which pushes branches `skein/dev/<device>` instead.
+
+Once a remote is set, every session end syncs on its own: after the hook's detached worker has recorded the session's usage, it starts `skein sync --background`, which prints nothing, always exits 0, runs at most once per `min_interval_secs`, and skips while another sync runs. Its outcome, an offline remote or refused credentials included, goes to `~/.skein/sync.state`, which `skein sync status` shows. Set `auto_sync = false` to sync only by hand ([ADR 0026](docs/adr/0026-background-sync.md)).
 
 ```toml
 [sync]
 remote_url = "git@github.com:me/skein-data.git"
 ref_mode = "custom"      # or "branch"
-auto_sync = true         # reserved for background sync after sessions end
-min_interval_secs = 30
+auto_sync = true         # sync in the background after sessions end
+min_interval_secs = 30   # at most one background sync per 30 seconds
 ```
 
 `skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
@@ -201,6 +204,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0023: Triaging unattached threads in batches](docs/adr/0023-inbox-triage.md)
 - [ADR 0024: A one-time nudge to attach a substantial unattached session](docs/adr/0024-attach-nudge.md)
 - [ADR 0025: Syncing through one git remote](docs/adr/0025-sync-command.md)
+- [ADR 0026: Background sync after sessions end](docs/adr/0026-background-sync.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 

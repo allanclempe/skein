@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/gofrs/flock"
 
@@ -92,24 +93,114 @@ func (e *DivergedError) Error() string {
 // refs/skein/remote/* (forced, so a compacted ref is taken as it is), and
 // folds what was fetched into the index, which also advances the HLC
 // watermark past the newest fetched event. It holds sync.lock and fails with
-// ErrBusy when another sync does.
+// ErrBusy when another sync does. It records the attempt and its outcome in
+// sync.state.
 func Run(ctx context.Context, home string, opts Options) (Result, error) {
 	if opts.PushOnly && opts.FetchOnly {
 		return Result{}, errors.New("push-only and fetch-only exclude each other")
 	}
-	cfg, err := config.Load(home)
+	cfg, err := loadRemote(home)
 	if err != nil {
 		return Result{}, err
-	}
-	if cfg.Sync.RemoteURL == "" {
-		return Result{}, ErrNoRemote
 	}
 	unlock, err := lock(home)
 	if err != nil {
 		return Result{}, err
 	}
 	defer unlock()
+	st, _ := LoadState(home) // an unreadable state is started afresh
+	return runRecorded(ctx, home, cfg, opts, st, time.Now())
+}
 
+// BackgroundOutcome is what Background did.
+type BackgroundOutcome int
+
+const (
+	// Synced: a sync ran; its error, if any, is returned and recorded.
+	Synced BackgroundOutcome = iota
+	// SkippedNoRemote: no sync remote is set.
+	SkippedNoRemote
+	// SkippedBusy: another sync holds sync.lock.
+	SkippedBusy
+	// SkippedRecent: a sync started within min_interval_secs.
+	SkippedRecent
+)
+
+func (o BackgroundOutcome) String() string {
+	return [...]string{"synced", "no remote", "busy", "recent"}[o]
+}
+
+// Background is the sync a session end starts (ADR 0026): it pushes and
+// fetches like Run, unless no remote is set, another sync holds sync.lock,
+// or a sync started within min_interval_secs of now, which it skips
+// without touching sync.state. A sync that runs records its attempt and
+// its outcome, an offline or refused remote included, in sync.state.
+func Background(ctx context.Context, home string, now time.Time) (BackgroundOutcome, error) {
+	cfg, err := loadRemote(home)
+	if errors.Is(err, ErrNoRemote) {
+		return SkippedNoRemote, nil
+	}
+	if err != nil {
+		return Synced, err
+	}
+	unlock, err := lock(home)
+	if errors.Is(err, ErrBusy) {
+		return SkippedBusy, nil
+	}
+	if err != nil {
+		return Synced, err
+	}
+	defer unlock()
+	st, _ := LoadState(home)
+	if !st.Due(cfg.Sync.MinInterval(), now) {
+		return SkippedRecent, nil
+	}
+	_, err = runRecorded(ctx, home, cfg, Options{}, st, now)
+	return Synced, err
+}
+
+// Due reports whether a background sync of home would run at now: a sync
+// remote is set and no sync started within min_interval_secs. It reads
+// without the lock, so a sync may still be skipped once started.
+func Due(home string, cfg *config.Config, now time.Time) bool {
+	if cfg.Sync.RemoteURL == "" {
+		return false
+	}
+	st, _ := LoadState(home)
+	return st.Due(cfg.Sync.MinInterval(), now)
+}
+
+// loadRemote loads home's config and fails with ErrNoRemote when it sets no
+// sync remote.
+func loadRemote(home string) (*config.Config, error) {
+	cfg, err := config.Load(home)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Sync.RemoteURL == "" {
+		return nil, ErrNoRemote
+	}
+	return cfg, nil
+}
+
+// runRecorded runs a sync with sync.lock held, recording in sync.state
+// first that it started at now, then how it ended. A state that cannot be
+// written never fails the sync itself.
+func runRecorded(ctx context.Context, home string, cfg *config.Config, opts Options, st State, now time.Time) (Result, error) {
+	st.LastAttemptAt = now
+	_ = saveState(home, st)
+	res, err := run(ctx, home, cfg, opts)
+	if err != nil {
+		st.LastError = err.Error()
+	} else {
+		st.LastSuccessAt, st.LastError = now, ""
+	}
+	_ = saveState(home, st)
+	return res, err
+}
+
+// run syncs home through cfg's remote; the caller holds sync.lock.
+func run(ctx context.Context, home string, cfg *config.Config, opts Options) (Result, error) {
 	s, err := store.Open(home)
 	if err != nil {
 		return Result{}, err
