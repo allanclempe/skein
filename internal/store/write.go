@@ -45,15 +45,11 @@ type Batch struct {
 // build runs while the lock is held, so it must be quick and must not call
 // back into the store.
 func (s *Store) Append(ctx context.Context, build func(*hlc.Clock) ([]event.Event, error)) (Batch, error) {
-	lock := flock.New(s.lockPath(), flock.SetPermissions(fileMode))
-	locked, err := lock.TryLockContext(ctx, lockRetry)
+	unlock, err := s.lock(ctx)
 	if err != nil {
-		return Batch{}, fmt.Errorf("lock %s: %w", s.lockPath(), err)
+		return Batch{}, err
 	}
-	if !locked {
-		return Batch{}, fmt.Errorf("lock %s: %w", s.lockPath(), ctx.Err())
-	}
-	defer lock.Close()
+	defer unlock()
 
 	watermark, err := s.loadWatermark()
 	if err != nil {
@@ -98,6 +94,20 @@ func (s *Store) AppendEvents(ctx context.Context, events []event.Event) (Batch, 
 		}
 		return stamped, nil
 	})
+}
+
+// lock takes the store lock, waiting for other writers until ctx is done,
+// and returns the function that releases it.
+func (s *Store) lock(ctx context.Context) (func(), error) {
+	lock := flock.New(s.lockPath(), flock.SetPermissions(fileMode))
+	locked, err := lock.TryLockContext(ctx, lockRetry)
+	if err != nil {
+		return nil, fmt.Errorf("lock %s: %w", s.lockPath(), err)
+	}
+	if !locked {
+		return nil, fmt.Errorf("lock %s: %w", s.lockPath(), ctx.Err())
+	}
+	return func() { lock.Close() }, nil
 }
 
 // checkBatch enforces the write rules on a batch before anything is written.

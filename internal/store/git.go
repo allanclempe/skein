@@ -40,9 +40,8 @@ type gitCall struct {
 	env   []string // extra variables, applied last
 }
 
-// run executes c and returns its trimmed standard output. A failure wraps
-// git's standard error.
-func (g *gitRunner) run(ctx context.Context, c gitCall) (string, error) {
+// command builds the git command for c, without its output streams.
+func (g *gitRunner) command(ctx context.Context, c gitCall) *exec.Cmd {
 	args := append([]string{"-c", "core.quotepath=false", "-c", "core.autocrlf=false"}, c.args...)
 	cmd := exec.CommandContext(ctx, g.bin, args...)
 	cmd.Env = append(gitEnv(),
@@ -55,6 +54,13 @@ func (g *gitRunner) run(ctx context.Context, c gitCall) (string, error) {
 	)
 	cmd.Env = append(cmd.Env, c.env...)
 	cmd.Stdin = c.stdin
+	return cmd
+}
+
+// run executes c and returns its trimmed standard output. A failure wraps
+// git's standard error.
+func (g *gitRunner) run(ctx context.Context, c gitCall) (string, error) {
+	cmd := g.command(ctx, c)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -62,6 +68,34 @@ func (g *gitRunner) run(ctx context.Context, c gitCall) (string, error) {
 		return "", fmt.Errorf("git %s: %w: %s", c.args[0], err, strings.TrimSpace(stderr.String()))
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+// stream executes c and hands its standard output to read while it runs, so
+// large output is never held in memory at once. An error from read stops git.
+func (g *gitRunner) stream(ctx context.Context, c gitCall, read func(io.Reader) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := g.command(ctx, c)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("git %s: %w", c.args[0], err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("git %s: %w", c.args[0], err)
+	}
+	if err := read(stdout); err != nil {
+		cancel()
+		_ = cmd.Wait()
+		return err
+	}
+	// Drain what read left, so git never blocks writing.
+	_, _ = io.Copy(io.Discard, stdout)
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("git %s: %w: %s", c.args[0], err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 // git runs git with args and no input.
