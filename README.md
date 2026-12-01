@@ -60,6 +60,15 @@ skein new Timezone fix --ticket BLA-740  # create and link at once
 
 Each task has a status derived from its lifecycle events and its pull requests' last refreshed status (`pr.refreshed`): `done` when closed, or when a linked pull request is merged, none is open or a draft, and no session has started work on it since; `in review` while a linked pull request is open and not a draft; `active` otherwise. It is computed from the local index on every read, never written as an event, and never closes a task: a merged task stays open, and hooks and `skein resolve` still treat it as open, until `skein close` ([ADR 0027](docs/adr/0027-derived-task-state.md)).
 
+Pull requests on GitHub are found and kept up to date on their own:
+
+```bash
+skein pr refresh            # link the pull requests of task branches, refresh linked ones
+skein pr refresh --task 4xna --verbose   # one task; --all includes closed tasks
+```
+
+`skein pr refresh` asks GitHub's GraphQL API about the branches the open tasks' threads ran on (skipping `main`, `master` and the default branch) and the pull requests linked to them, links each pull request newly found (`pr.linked`), and records a `pr.refreshed` only when its state, draft flag or title changed, so every device derives the same status from the synced events, offline. A pull request already merged when found is not linked, and one you unlinked is never linked again. The token is `GH_TOKEN`, else `GITHUB_TOKEN`, else `gh auth token`; without one, offline, or while GitHub's rate limit holds, it prints nothing and exits 0. A `skein sync` that reaches its remote, in the foreground or the background, ends with a refresh at most once every 5 minutes (`~/.skein/pr.state`), and a refresh never fails the sync ([ADR 0028](docs/adr/0028-pull-request-discovery.md)).
+
 Triage the threads no task claims in batches:
 
 ```bash
@@ -207,6 +216,8 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0024: A one-time nudge to attach a substantial unattached session](docs/adr/0024-attach-nudge.md)
 - [ADR 0025: Syncing through one git remote](docs/adr/0025-sync-command.md)
 - [ADR 0026: Background sync after sessions end](docs/adr/0026-background-sync.md)
+- [ADR 0027: Task state derived from pull requests and lifecycle events](docs/adr/0027-derived-task-state.md)
+- [ADR 0028: Discovering and refreshing GitHub pull requests](docs/adr/0028-pull-request-discovery.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 

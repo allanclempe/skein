@@ -37,7 +37,9 @@ fast-forward only, to refs/skein/dev/<device> on the remote (ref mode custom)
 or to the branch skein/dev/<device> (ref mode branch); fetches every device's
 ref from the remote into refs/skein/remote/*; and folds the new events into the
 index. git runs with your credentials and never prompts; each call times out
-after 30 seconds. Only one sync runs at a time.
+after 30 seconds. Only one sync runs at a time. A sync that reaches the remote
+ends with ` + "`skein pr refresh`" + `, at most once every 5 minutes, which never fails
+the sync (ADR 0028).
 
 --background is the sync a session end starts on its own when auto_sync is on
 (ADR 0026): it prints nothing and always exits 0. It does nothing when no
@@ -74,10 +76,15 @@ included, goes to sync.state in the data directory, which
 			if err != nil {
 				return err
 			}
-			if quiet {
-				return nil
+			var out io.Writer
+			if !quiet {
+				out = cmd.OutOrStdout()
+				if err := printSync(out, res); err != nil {
+					return err
+				}
 			}
-			return printSync(cmd.OutOrStdout(), res)
+			refreshAfterSync(cmd.Context(), home, out)
+			return nil
 		},
 	}
 	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "print nothing but warnings and errors")
@@ -100,7 +107,9 @@ func runBackgroundSync(ctx context.Context, opts *options) {
 	if err != nil {
 		return
 	}
-	_, _ = skeinsync.Background(ctx, home, time.Now())
+	if outcome, err := skeinsync.Background(ctx, home, time.Now()); outcome == skeinsync.Synced && err == nil {
+		refreshAfterSync(ctx, home, nil)
+	}
 }
 
 // spawnSync starts `skein sync --background` detached, for the data

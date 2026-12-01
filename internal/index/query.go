@@ -512,3 +512,61 @@ func (ix *Index) UsageRows(ctx context.Context, f UsageFilter) ([]UsageRow, erro
 			return u, err
 		})
 }
+
+// PRLinkKey is the natural key of a pull request link.
+type PRLinkKey struct {
+	Task     string
+	Provider string
+	Repo     string
+	Number   int
+}
+
+// PRLinkHistory returns every (task, provider, repo, number) that has ever
+// been linked, unlinked or not: true while at least one of its links is
+// active, false once every one was unlinked. Writers that discover pull
+// requests check it so they never link again what a person unlinked.
+func (ix *Index) PRLinkHistory(ctx context.Context) (map[PRLinkKey]bool, error) {
+	type seen struct {
+		key    PRLinkKey
+		active bool
+	}
+	rows, err := query(ctx, ix.db, "pr link history",
+		`SELECT l.task, l.provider, l.repo, l.number, max(NOT EXISTS (SELECT 1 FROM pr_unlinks u WHERE u.link = l.id))
+		FROM pr_links l GROUP BY l.task, l.provider, l.repo, l.number`,
+		nil, func(r *sql.Rows) (seen, error) {
+			var v seen
+			err := r.Scan(&v.key.Task, &v.key.Provider, &v.key.Repo, &v.key.Number, &v.active)
+			return v, err
+		})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[PRLinkKey]bool, len(rows))
+	for _, v := range rows {
+		out[v.key] = v.active
+	}
+	return out, nil
+}
+
+// PullRequest is a pull request's folded state from pr.refreshed.
+type PullRequest struct {
+	State string // open, merged or closed; empty until refreshed
+	Draft bool
+	Title string
+}
+
+// PullRequest returns the folded state of a pull request; ok is false when
+// no pr.refreshed for it has been folded.
+func (ix *Index) PullRequest(ctx context.Context, provider, repo string, number int) (p PullRequest, ok bool, err error) {
+	rows, err := query(ctx, ix.db, "pull request",
+		`SELECT state, draft, title FROM pull_requests WHERE provider = ? AND repo = ? AND number = ?`,
+		[]any{provider, repo, number}, func(r *sql.Rows) (PullRequest, error) {
+			var p PullRequest
+			err := r.Scan(&p.State, &p.Draft, &p.Title)
+			return p, err
+		})
+	if err != nil || len(rows) == 0 {
+		return PullRequest{}, false, err
+	}
+	return rows[0], true, nil
+}
