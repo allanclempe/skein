@@ -18,16 +18,18 @@ import (
 //
 // and receive a JSON object on stdin with session_id, transcript_path, cwd
 // and hook_event_name, plus source on SessionStart, prompt on
-// UserPromptSubmit and reason on SessionEnd. Plain stdout of a
-// SessionStart or UserPromptSubmit hook that exits 0 becomes context the
-// model sees.
+// UserPromptSubmit and reason on SessionEnd. A SessionStart or
+// UserPromptSubmit hook that exits 0 passes context to the model in
+// hookSpecificOutput.additionalContext of a JSON object on stdout.
 type Claude struct{}
 
 func init() { register(Claude{}) }
 
 // claudeEvent is one Claude Code event skein hooks into.
 type claudeEvent struct {
-	native, event string
+	// native is Claude Code's name of the event, arg the one hook commands
+	// use (`skein hook claude session-start`), event the normalized one.
+	native, arg, event string
 	// timeout is the settings' timeout in seconds, the most Claude Code
 	// waits: well above Budget, which bounds the hook itself.
 	timeout int
@@ -36,23 +38,32 @@ type claudeEvent struct {
 // claudeEvents are the events install adds, in order. SessionEnd keeps a
 // short timeout: Claude Code waits for it while exiting.
 var claudeEvents = []claudeEvent{
-	{"SessionStart", EventSessionStart, 10},
-	{"UserPromptSubmit", EventPrompt, 10},
-	{"Stop", EventStop, 10},
-	{"SessionEnd", EventSessionEnd, 5},
+	{"SessionStart", "session-start", EventSessionStart, 10},
+	{"UserPromptSubmit", "user-prompt", EventPrompt, 10},
+	{"Stop", "stop", EventStop, 10},
+	{"SessionEnd", "session-end", EventSessionEnd, 5},
 }
 
 // Name implements Harness.
 func (Claude) Name() string { return "claude" }
 
-// Normalize implements Harness.
+// Normalize implements Harness. It takes the event as Claude Code names it
+// (SessionStart) or as hook commands do (session-start).
 func (Claude) Normalize(native string) string {
-	for _, e := range claudeEvents {
-		if e.native == native {
-			return e.event
-		}
+	if e, ok := claudeEventOf(native); ok {
+		return e.event
 	}
 	return ""
+}
+
+// claudeEventOf finds the event named name, natively or as an argument.
+func claudeEventOf(name string) (claudeEvent, bool) {
+	for _, e := range claudeEvents {
+		if e.native == name || e.arg == name {
+			return e, true
+		}
+	}
+	return claudeEvent{}, false
 }
 
 // ConfigDir is $CLAUDE_CONFIG_DIR, else ~/.claude.
@@ -99,8 +110,14 @@ var claudeCommand = regexp.MustCompile(`\S\s+hook\s+claude(\s|$)`)
 // hooks.
 func (Claude) IsSkeinCommand(command string) bool { return claudeCommand.MatchString(command) }
 
-// Command returns the hook command of a native event for binary.
-func (Claude) Command(binary, native string) string { return binary + " hook claude " + native }
+// Command returns the hook command of a native event for binary, which
+// names the event as an argument (session-start).
+func (Claude) Command(binary, native string) string {
+	if e, ok := claudeEventOf(native); ok {
+		native = e.arg
+	}
+	return binary + " hook claude " + native
+}
 
 // Install implements Harness. A skein hook already in an event is updated
 // in place, and any further one removed, so running it again changes
@@ -375,7 +392,8 @@ type claudeInput struct {
 }
 
 // Decode implements Harness. The event named in the command wins over
-// hook_event_name, which only fills it in when the command names none.
+// hook_event_name, which only fills it in when the command names none;
+// NativeEvent is Claude Code's name either way.
 func (c Claude) Decode(native string, raw []byte) (HookInput, error) {
 	var ci claudeInput
 	if err := json.Unmarshal(raw, &ci); err != nil {
@@ -383,6 +401,9 @@ func (c Claude) Decode(native string, raw []byte) (HookInput, error) {
 	}
 	if native == "" {
 		native = ci.HookEventName
+	}
+	if e, ok := claudeEventOf(native); ok {
+		native = e.native
 	}
 	return HookInput{
 		Harness:        c.Name(),
@@ -398,13 +419,30 @@ func (c Claude) Decode(native string, raw []byte) (HookInput, error) {
 	}, nil
 }
 
-// Encode implements Harness: the context as plain text on the events that
-// pass stdout on to the model, nothing otherwise.
+// Encode implements Harness: on the events whose output Claude Code passes
+// on to the model, the context as hookSpecificOutput.additionalContext;
+// nothing otherwise.
 func (Claude) Encode(in HookInput, out HookOutput) []byte {
 	if out.Context == "" || (in.Event != EventSessionStart && in.Event != EventPrompt) {
 		return nil
 	}
-	return []byte(out.Context + "\n")
+	type specific struct {
+		HookEventName     string `json:"hookEventName"`
+		AdditionalContext string `json:"additionalContext"`
+	}
+	var native string
+	for _, e := range claudeEvents {
+		if e.event == in.Event {
+			native = e.native
+		}
+	}
+	b, err := json.Marshal(struct {
+		HookSpecificOutput specific `json:"hookSpecificOutput"`
+	}{specific{native, out.Context}})
+	if err != nil {
+		return nil
+	}
+	return append(b, '\n')
 }
 
 func scopeOrUser(s Scope) Scope {

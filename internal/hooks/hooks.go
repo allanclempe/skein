@@ -5,6 +5,7 @@ package hooks
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/allanclempe/skein/internal/config"
+	"github.com/allanclempe/skein/internal/index"
+	"github.com/allanclempe/skein/internal/resolve"
+	"github.com/allanclempe/skein/internal/store"
+	"github.com/allanclempe/skein/internal/task"
 )
 
 // Normalized events, the same for every harness.
@@ -353,4 +360,218 @@ func ShellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// Data is the opened data directory live capture works on.
+type Data struct {
+	Home  string
+	Store *store.Store
+	Index *index.Index
+	// Tasks reads tasks with costs priced leniently: a broken price table
+	// never fails a hook (ADR 0015).
+	Tasks *task.Service
+}
+
+// Capture is live capture (ADR 0017): the handlers of the four normalized
+// events. Only what a handler needs is opened: a prompt without a ticket
+// key never touches the index.
+type Capture struct {
+	// Config is the loaded config.toml; its [tickets] prefixes are
+	// compiled once into a TicketMatcher.
+	Config *config.Config
+	// Open opens the data directory and returns it with its closer.
+	Open func(context.Context) (*Data, func() error, error)
+	// Spawn starts the detached worker that runs Work for in.
+	Spawn func(in HookInput) error
+	// Log receives what handlers recover from without failing.
+	Log *Logger
+
+	once    sync.Once
+	tickets *TicketMatcher
+}
+
+// Dispatcher routes the normalized events to c's handlers: SessionStart
+// resolves and records the session, a prompt suggests the tasks of the
+// ticket keys it names, and Stop and SessionEnd hand the transcript to a
+// detached worker.
+func (c *Capture) Dispatcher() *Dispatcher {
+	d := NewDispatcher()
+	d.Handle(EventSessionStart, c.SessionStart)
+	d.Handle(EventPrompt, c.Prompt)
+	d.Handle(EventStop, c.Detach)
+	d.Handle(EventSessionEnd, c.Detach)
+	return d
+}
+
+// SessionStart records the thread and resolves its task in-process, as
+// `skein resolve` does (thread.seen, and task.created and segment.started
+// as needed; nothing twice, so resume, clear and compact add nothing), and
+// tells the agent its task and session id. The session id is given even
+// when recording fails, so the agent can always name its session.
+func (c *Capture) SessionStart(ctx context.Context, in HookInput) (HookOutput, error) {
+	if in.SessionID == "" {
+		return HookOutput{}, errors.New("no session id in the hook input")
+	}
+	report, err := c.resolve(ctx, in)
+	if err != nil {
+		c.Log.Printf("%s %s: %v", in.Harness, in.NativeEvent, err)
+	}
+	return HookOutput{Context: SessionContext(in.SessionID, report)}, nil
+}
+
+func (c *Capture) resolve(ctx context.Context, in HookInput) (resolve.Report, error) {
+	d, closeData, err := c.Open(ctx)
+	if err != nil {
+		return resolve.Report{}, err
+	}
+	defer closeData()
+	ri := resolve.Input{
+		Harness: in.Harness, Session: in.SessionID, Device: d.Store.Device(),
+		Cwd: in.Cwd, Path: in.TranscriptPath,
+	}
+	res, rec, err := resolve.NewRecorder(d.Store, d.Index, c.Config).Record(ctx, ri)
+	if err != nil {
+		return resolve.Report{}, err
+	}
+	return resolve.NewReport(ctx, d.Tasks, d.Index, ri, res, rec)
+}
+
+// SessionContext is what SessionStart shows the agent: the task's context
+// lines and the session id, or a line saying the session is on no task.
+func SessionContext(session string, r resolve.Report) string {
+	if r.Context == "" {
+		return "[skein] No task for this session yet (session:" + session + ")"
+	}
+	return r.Context + "\n        session:" + session
+}
+
+// matcher returns the compiled ticket key matcher.
+func (c *Capture) matcher() *TicketMatcher {
+	c.once.Do(func() {
+		var prefixes map[string]string
+		if c.Config != nil {
+			prefixes = c.Config.Tickets.Prefixes
+		}
+		c.tickets = NewTicketMatcher(prefixes)
+	})
+	return c.tickets
+}
+
+// Prompt suggests, for each configured ticket key the prompt names, the
+// task linked to it, unless the session is on that task already. It only
+// suggests: nothing is recorded, and the prompt is never stored or
+// logged. A prompt without a key returns before opening anything.
+func (c *Capture) Prompt(ctx context.Context, in HookInput) (HookOutput, error) {
+	keys := c.matcher().ExtractTicketKeys(in.Prompt)
+	if len(keys) == 0 || in.SessionID == "" {
+		return HookOutput{}, nil
+	}
+	d, closeData, err := c.Open(ctx)
+	if err != nil {
+		return HookOutput{}, err
+	}
+	defer closeData()
+	if _, err := d.Index.Sync(ctx, d.Store); err != nil {
+		return HookOutput{}, err
+	}
+	cur, on, err := d.Index.SessionCurrentTask(ctx, in.Harness, in.SessionID)
+	if err != nil {
+		return HookOutput{}, err
+	}
+	var lines []string
+	for _, k := range keys {
+		found, err := d.Index.TasksByTicketKey(ctx, k.Provider, k.Key)
+		if err != nil {
+			return HookOutput{}, err
+		}
+		var open *index.Candidate
+		for i := range found {
+			if !found[i].Closed {
+				open = &found[i]
+				break
+			}
+		}
+		switch {
+		case open == nil:
+			lines = append(lines, "[skein] "+k.Key+" has no open task yet")
+		case on && open.ID == cur.ID:
+		default:
+			t, err := d.Tasks.Resolve(ctx, open.ID)
+			if err != nil {
+				return HookOutput{}, err
+			}
+			lines = append(lines, `[skein] `+k.Key+` is task "`+t.Title+`" (`+t.ShortID+`)`)
+		}
+	}
+	if len(lines) == 0 {
+		return HookOutput{}, nil
+	}
+	where := "this session is on no task"
+	if on {
+		where = `this session is on "` + cur.Title + `"`
+	}
+	lines = append(lines, "        "+where+"; if the work moves there, switch this session (session:"+in.SessionID+")")
+	return HookOutput{Context: strings.Join(lines, "\n")}, nil
+}
+
+// Detach hands in to a detached worker, so Stop and SessionEnd return at
+// once and the transcript is parsed after the hook has exited.
+func (c *Capture) Detach(_ context.Context, in HookInput) (HookOutput, error) {
+	if in.TranscriptPath == "" {
+		return HookOutput{}, nil
+	}
+	return HookOutput{}, c.Spawn(in)
+}
+
+// Work is the detached worker of Stop and SessionEnd: it records the
+// session's usage from its transcript (RecordUsage).
+func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
+	d, closeData, err := c.Open(ctx)
+	if err != nil {
+		return UsageResult{}, err
+	}
+	defer closeData()
+	return RecordUsage(ctx, d, in)
+}
+
+// WorkerBudget bounds a detached worker. Nobody waits for it, but a stuck
+// worker must not hold the store lock forever.
+const WorkerBudget = 2 * time.Minute
+
+// workerPayload is the part of a HookInput a worker gets: never the
+// prompt or the raw input.
+type workerPayload struct {
+	Harness        string `json:"harness"`
+	Event          string `json:"event"`
+	NativeEvent    string `json:"native_event"`
+	SessionID      string `json:"session_id"`
+	TranscriptPath string `json:"transcript_path"`
+	Cwd            string `json:"cwd"`
+	Reason         string `json:"reason,omitempty"`
+}
+
+// EncodePayload renders in for a worker's --payload-b64, leaving out the
+// prompt and the raw input.
+func EncodePayload(in HookInput) string {
+	b, _ := json.Marshal(workerPayload{
+		Harness: in.Harness, Event: in.Event, NativeEvent: in.NativeEvent, SessionID: in.SessionID,
+		TranscriptPath: in.TranscriptPath, Cwd: in.Cwd, Reason: in.Reason,
+	})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// DecodePayload reads a worker's --payload-b64.
+func DecodePayload(s string) (HookInput, error) {
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return HookInput{}, fmt.Errorf("worker payload: %w", err)
+	}
+	var p workerPayload
+	if err := json.Unmarshal(b, &p); err != nil {
+		return HookInput{}, fmt.Errorf("worker payload: %w", err)
+	}
+	return HookInput{
+		Harness: p.Harness, Event: p.Event, NativeEvent: p.NativeEvent, SessionID: p.SessionID,
+		TranscriptPath: p.TranscriptPath, Cwd: p.Cwd, Reason: p.Reason,
+	}, nil
 }

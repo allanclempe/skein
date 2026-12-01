@@ -106,6 +106,52 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 		}
 	}
 
+	if err := r.record(ctx, sessions, &res); err != nil {
+		return res, err
+	}
+	if opts.DryRun {
+		return res, nil
+	}
+	return res, cache.Save()
+}
+
+// Report records reports as Run records what sources find, for a caller
+// that parsed them itself (a hook worker that knows its transcript): the
+// same thread.seen and usage.reported diff against the latest log, in one
+// batch. Reports of one session are merged. The result has one source
+// per harness, named after it; the scan cache is the caller's business.
+func (r *Runner) Report(ctx context.Context, reports []SessionReport) (Result, error) {
+	var (
+		res      Result
+		sessions []session
+	)
+	byKey := map[[2]string]int{}
+	bySource := map[string]int{}
+	for _, rep := range reports {
+		if err := checkReport(rep); err != nil {
+			return res, err
+		}
+		i, ok := bySource[rep.Harness]
+		if !ok {
+			i = len(res.Sources)
+			bySource[rep.Harness] = i
+			res.Sources = append(res.Sources, SourceResult{Source: rep.Harness})
+		}
+		k := [2]string{rep.Harness, rep.Session}
+		if j, ok := byKey[k]; ok {
+			sessions[j].SessionReport = merge(sessions[j].SessionReport, rep)
+			continue
+		}
+		byKey[k] = len(sessions)
+		sessions = append(sessions, session{source: i, SessionReport: rep})
+		res.Sources[i].Sessions++
+	}
+	return res, r.record(ctx, sessions, &res)
+}
+
+// record writes what sessions add to the log, in one batch under the
+// store lock, or only counts it on a dry run.
+func (r *Runner) record(ctx context.Context, sessions []session, res *Result) error {
 	build := func(clock *hlc.Clock) ([]event.Event, error) {
 		for i := range res.Sources {
 			res.Sources[i].ThreadsSeen, res.Sources[i].UsageReported = 0, 0
@@ -123,13 +169,13 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 		return events, nil
 	}
 
-	if opts.DryRun {
+	if res.DryRun {
 		if _, err := r.index.Sync(ctx, r.store); err != nil {
-			return res, err
+			return err
 		}
 		events, err := build(hlc.New(r.store.Device()))
 		res.Events = len(events)
-		return res, err
+		return err
 	}
 
 	batch, err := r.store.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
@@ -139,15 +185,15 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 		return build(clock)
 	})
 	if err != nil {
-		return res, err
+		return err
 	}
 	res.Events, res.Commit = len(batch.Events), batch.Commit
 	if res.Events > 0 {
 		if _, err := r.index.Sync(ctx, r.store); err != nil {
-			return res, fmt.Errorf("events written, but the index was not updated (run skein reindex): %w", err)
+			return fmt.Errorf("events written, but the index was not updated (run skein reindex): %w", err)
 		}
 	}
-	return res, cache.Save()
+	return nil
 }
 
 // checkReport rejects a report that could not become valid events.
@@ -292,6 +338,7 @@ type usageKey struct{ segment, model string }
 // point belongs to the latest segment that started at or before it, by the
 // wall time of its HLC, and to "" before the first. Points are summed in
 // time order so the totals, costs included, are the same on every run.
+// Harness costs are dropped when the points span several segments.
 func partition(points []UsagePoint, segments []index.Segment) (map[usageKey]index.UsageTotals, error) {
 	starts := make([]int64, len(segments))
 	for i, s := range segments {
@@ -329,6 +376,21 @@ func partition(points []UsagePoint, segments []index.Segment) (map[usageKey]inde
 			t.CostUSD = &c
 		}
 		out[k] = t
+	}
+	// A harness cost covers the whole session (ADR 0012), so it is kept
+	// only while the usage sits in one segment; split across several, each
+	// segment's cost is estimated at read time instead (ADR 0017).
+	if len(out) > 0 {
+		segs := map[string]bool{}
+		for k := range out {
+			segs[k.segment] = true
+		}
+		if len(segs) > 1 {
+			for k, t := range out {
+				t.CostUSD = nil
+				out[k] = t
+			}
+		}
 	}
 	return out, nil
 }

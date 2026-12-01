@@ -568,3 +568,50 @@ func TestWalkGroups(t *testing.T) {
 		t.Errorf("second walk parsed %v, %d files, skipped %d", parsed, sc.parsed, sc.skipped)
 	}
 }
+
+func TestScanDropsHarnessCostAcrossSegments(t *testing.T) {
+	f := newFixture(t)
+	m := newMock()
+	a, b := taskid.New(), taskid.New()
+	f.add(a, event.TaskCreatedData{Title: "A"})
+	f.add(b, event.TaskCreatedData{Title: "B"})
+	_, atA := f.add(a, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "s1"})
+	cost := 0.5
+	withCost := point(atA.Add(time.Millisecond), "opus", 10, 0)
+	withCost.CostUSD = &cost
+
+	// In one segment, the harness's cost is kept.
+	m.set("/mock/s1.jsonl", report("s1", withCost))
+	f.scan(m, Options{})
+	if c := f.usage("s1")[f.segments("s1")[0]+"/opus"].CostUSD; c == nil || *c != cost {
+		t.Errorf("one segment: cost = %v", c)
+	}
+
+	// Once the usage spans two segments, the session-wide cost would land
+	// on one of them: it is dropped and estimated at read time instead.
+	_, atB := f.add(b, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "s1"})
+	later := point(atB.Add(time.Minute), "opus", 5, 0)
+	later.CostUSD = &cost
+	m.set("/mock/s1.jsonl", report("s1", point(atA.Add(time.Millisecond), "opus", 10, 0), later))
+	if res := f.scan(m, Options{}); res.Events != 2 {
+		t.Errorf("scan = %+v", res)
+	}
+	for k, u := range f.usage("s1") {
+		if u.CostUSD != nil {
+			t.Errorf("%s: cost %v kept across segments", k, *u.CostUSD)
+		}
+	}
+}
+
+func (f *fixture) segments(session string) []string {
+	f.t.Helper()
+	segs, err := f.index.ThreadSegments(context.Background(), event.HarnessClaude, session)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	ids := make([]string, len(segs))
+	for i, s := range segs {
+		ids[i] = s.ID
+	}
+	return ids
+}

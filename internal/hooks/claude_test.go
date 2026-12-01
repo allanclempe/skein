@@ -86,14 +86,14 @@ func TestClaudeInstall(t *testing.T) {
 		if len(hs) != 1 {
 			t.Fatalf("%s: %d skein hooks", e.native, len(hs))
 		}
-		if got := hs[0].vals["command"]; got != "skein hook claude "+e.native {
+		if got := hs[0].vals["command"]; got != "skein hook claude "+e.arg {
 			t.Errorf("%s command = %v", e.native, got)
 		}
 		if got := hs[0].vals["type"]; got != "command" {
 			t.Errorf("%s type = %v", e.native, got)
 		}
 	}
-	if !strings.Contains(read(t, path), `"command": "skein hook claude SessionEnd",`+"\n"+`            "timeout": 5`) {
+	if !strings.Contains(read(t, path), `"command": "skein hook claude session-end",`+"\n"+`            "timeout": 5`) {
 		t.Errorf("SessionEnd timeout missing:\n%s", read(t, path))
 	}
 
@@ -135,7 +135,7 @@ func TestClaudeInstallUpdatesInPlace(t *testing.T) {
 		t.Fatalf("hooks = %v", hs)
 	}
 	first := hs[0].(*Object)
-	if first.vals["command"] != "'/new path/skein' hook claude Stop" || first.vals["timeout"].(interface{ String() string }).String() != "10" {
+	if first.vals["command"] != "'/new path/skein' hook claude stop" || first.vals["timeout"].(interface{ String() string }).String() != "10" {
 		t.Errorf("updated hook = %v", first.vals)
 	}
 	if hs[1].(*Object).vals["command"] != "mine.sh" {
@@ -321,6 +321,12 @@ func TestClaudeDecode(t *testing.T) {
 			}
 		}
 	}
+	for arg, native := range map[string]string{"session-start": "SessionStart", "user-prompt": "UserPromptSubmit", "stop": "Stop", "session-end": "SessionEnd"} {
+		in, err := c.Decode(arg, []byte(`{}`))
+		if err != nil || in.NativeEvent != native || in.Event != c.Normalize(native) || in.Event == "" {
+			t.Errorf("Decode(%q) = %+v, %v", arg, in, err)
+		}
+	}
 	if in, err := c.Decode("Notification", []byte(`{}`)); err != nil || in.Event != "" {
 		t.Errorf("unknown event = %+v, %v", in, err)
 	}
@@ -333,8 +339,8 @@ func TestClaudeEncode(t *testing.T) {
 	c := Claude{}
 	out := HookOutput{Context: "[skein] Task"}
 	for event, want := range map[string]string{
-		EventSessionStart: "[skein] Task\n",
-		EventPrompt:       "[skein] Task\n",
+		EventSessionStart: `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"[skein] Task"}}` + "\n",
+		EventPrompt:       `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"[skein] Task"}}` + "\n",
 		EventStop:         "",
 		EventSessionEnd:   "",
 	} {

@@ -13,26 +13,32 @@ import (
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/gitrepo"
 	"github.com/allanclempe/skein/internal/hooks"
+	"github.com/allanclempe/skein/internal/task"
 )
 
-// hookDispatcher returns the handlers of `skein hook`. They are stubs that
-// answer nothing until live capture lands (SKE-25).
-func hookDispatcher() *hooks.Dispatcher {
-	d := hooks.NewDispatcher()
-	noop := func(context.Context, hooks.HookInput) (hooks.HookOutput, error) { return hooks.HookOutput{}, nil }
-	for _, ev := range []string{hooks.EventSessionStart, hooks.EventPrompt, hooks.EventStop, hooks.EventSessionEnd} {
-		d.Handle(ev, noop)
-	}
-	return d
+// hookFlags are the flags of `skein hook`.
+type hookFlags struct {
+	// worker runs the detached work of an event instead of the hook.
+	worker bool
+	// payload is the worker's input, from hooks.EncodePayload.
+	payload string
 }
 
 func newHookCmd(opts *options) *cobra.Command {
-	return &cobra.Command{
+	f := &hookFlags{}
+	cmd := &cobra.Command{
 		Use:   "hook <harness> [<event>]",
 		Short: "Handle a harness hook (run by the harness, not by hand)",
 		Long: `Handle one hook event of a harness: read its JSON input on stdin and print
 what the harness should pass on to the agent, if anything. The event defaults
 to the one the input names. ` + "`skein hooks install`" + ` sets harnesses up to run it.
+
+Claude Code's events are session-start, user-prompt, stop and session-end
+(its own names, such as SessionStart, work too). session-start records the
+thread and its task and tells the agent both; user-prompt suggests the tasks
+of ticket keys the prompt names, without storing the prompt; stop and
+session-end start a detached worker (--worker) that records the session's
+usage from its transcript (ADR 0017).
 
 It always exits 0 and prints nothing when anything goes wrong: errors, panics
 and timeouts go to hook.log in the data directory. Before ` + "`skein init`" + ` it
@@ -41,15 +47,55 @@ does nothing at all.`,
 		Args:               cobra.ArbitraryArgs,
 		FParseErrWhitelist: cobra.FParseErrWhitelist{UnknownFlags: true},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			runHook(cmd.Context(), opts, args, cmd.InOrStdin(), cmd.OutOrStdout())
+			runHook(cmd.Context(), opts, f, args, cmd.InOrStdin(), cmd.OutOrStdout())
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&f.worker, "worker", false, "run the detached work of the event (started by the hook itself)")
+	cmd.Flags().StringVar(&f.payload, "payload-b64", "", "the worker's input")
+	_ = cmd.Flags().MarkHidden("worker")
+	_ = cmd.Flags().MarkHidden("payload-b64")
+	return cmd
 }
 
-// runHook runs one hook, failing open: it returns without output whatever
-// happens.
-func runHook(ctx context.Context, opts *options, args []string, stdin io.Reader, stdout io.Writer) {
+// spawnWorker starts `skein hook <harness> <event> --worker` detached,
+// for the same data directory. Tests replace it.
+var spawnWorker = func(home string, in hooks.HookInput) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	args := []string{"--home", home, "hook", in.Harness, in.NativeEvent, "--worker", "--payload-b64", hooks.EncodePayload(in)}
+	_, err = hooks.SpawnDetached(exe, args, "", nil)
+	return err
+}
+
+// newCapture returns live capture over the data directory home, opening it
+// only when a handler needs it.
+func newCapture(home string, cfg *config.Config, log *hooks.Logger) *hooks.Capture {
+	return &hooks.Capture{
+		Config: cfg,
+		Log:    log,
+		Open: func(ctx context.Context) (*hooks.Data, func() error, error) {
+			d, err := openData(ctx, &options{home: home})
+			if err != nil {
+				return nil, nil, err
+			}
+			tasks := d.tasks()
+			// Hooks fail open: a broken price table leaves costs to the
+			// built-in snapshot, or unknown (ADR 0015).
+			if prices, _ := loadPricesLeniently(home, cfg); prices != nil {
+				tasks.Estimate = task.TableEstimator(prices)
+			}
+			return &hooks.Data{Home: home, Store: d.store, Index: d.index, Tasks: tasks}, d.Close, nil
+		},
+		Spawn: func(in hooks.HookInput) error { return spawnWorker(home, in) },
+	}
+}
+
+// runHook runs one hook, or one worker, failing open: it returns without
+// output whatever happens.
+func runHook(ctx context.Context, opts *options, f *hookFlags, args []string, stdin io.Reader, stdout io.Writer) {
 	var log *hooks.Logger
 	defer func() {
 		if r := recover(); r != nil {
@@ -60,7 +106,8 @@ func runHook(ctx context.Context, opts *options, args []string, stdin io.Reader,
 	if err != nil {
 		return
 	}
-	if _, err := config.Load(home); err != nil {
+	cfg, err := config.Load(home)
+	if err != nil {
 		if !errors.Is(err, config.ErrNotInitialized) {
 			hooks.NewLogger(home).Printf("hook %v: %v", args, err)
 		}
@@ -80,7 +127,29 @@ func runHook(ctx context.Context, opts *options, args []string, stdin io.Reader,
 	if len(args) > 1 {
 		native = args[1]
 	}
-	hooks.Run(ctx, h, hookDispatcher(), native, stdin, stdout, log)
+	capture := newCapture(home, cfg, log)
+	if f.worker {
+		runWorker(ctx, capture, h, native, f.payload, log)
+		return
+	}
+	hooks.Run(ctx, h, capture.Dispatcher(), native, stdin, stdout, log)
+}
+
+// runWorker runs the detached work of an event within hooks.WorkerBudget,
+// logging what goes wrong.
+func runWorker(ctx context.Context, c *hooks.Capture, h hooks.Harness, native, payload string, log *hooks.Logger) {
+	label := h.Name() + " " + native + " worker"
+	hooks.RunSafe(ctx, io.Discard, hooks.WorkerBudget, log, label, func(ctx context.Context) ([]byte, error) {
+		in, err := hooks.DecodePayload(payload)
+		if err != nil {
+			return nil, err
+		}
+		if in.Harness != h.Name() {
+			return nil, fmt.Errorf("payload of harness %q", in.Harness)
+		}
+		_, err = c.Work(ctx, in)
+		return nil, err
+	})
 }
 
 // hooksFlags are the flags of `skein hooks` and its subcommands.

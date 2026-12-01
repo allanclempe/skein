@@ -119,7 +119,7 @@ func TestRun(t *testing.T) {
 	log := newTestLogger(t)
 	var out bytes.Buffer
 	Run(context.Background(), Claude{}, d, "SessionStart", stdin("SessionStart"), &out, log)
-	if out.String() != "[skein] hello\n" || seen.Source != "startup" || len(seen.Raw) == 0 {
+	if out.String() != `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"[skein] hello"}}`+"\n" || seen.Source != "startup" || len(seen.Raw) == 0 {
 		t.Errorf("SessionStart: out %q, input %+v", out.String(), seen)
 	}
 

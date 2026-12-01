@@ -59,6 +59,9 @@ type Input struct {
 	// that knows the branch it fires for (a checkout in progress). Outside
 	// a repository it still names a ticket key.
 	Branch string
+	// Path is the thread's transcript, when the harness names it (a hook);
+	// recorded in thread.seen, unused by resolution.
+	Path string
 }
 
 // Resolution is the outcome of Resolve.

@@ -70,31 +70,43 @@ func (Source) Scan(ctx context.Context, sc *scanner.Scope) error {
 // ParseSession reads the session of the transcript at transcriptPath, with
 // its subagents, for hooks that know the transcript.
 func ParseSession(ctx context.Context, transcriptPath string) (scanner.SessionReport, error) {
-	abs, err := filepath.Abs(transcriptPath)
+	paths, err := SessionFiles(transcriptPath)
 	if err != nil {
 		return scanner.SessionReport{}, err
+	}
+	return parse(ctx, strings.TrimSuffix(paths[0], ".jsonl"), paths)
+}
+
+// SessionFiles returns the files of the session of the transcript at
+// transcriptPath, the ones a scan groups together: the transcript first
+// (made absolute), then its subagents and the legacy agent files beside it
+// that name it.
+func SessionFiles(transcriptPath string) ([]string, error) {
+	abs, err := filepath.Abs(transcriptPath)
+	if err != nil {
+		return nil, err
 	}
 	key := strings.TrimSuffix(abs, ".jsonl")
 	paths := []string{abs}
 	subs, err := filepath.Glob(filepath.Join(key, "subagents", "agent-*.jsonl"))
 	if err != nil {
-		return scanner.SessionReport{}, err
+		return nil, err
 	}
 	paths = append(paths, subs...)
 	legacy, err := filepath.Glob(filepath.Join(filepath.Dir(abs), "agent-*.jsonl"))
 	if err != nil {
-		return scanner.SessionReport{}, err
+		return nil, err
 	}
 	for _, p := range legacy {
 		k, err := sessionKey(p)
 		if err != nil {
-			return scanner.SessionReport{}, err
+			return nil, err
 		}
 		if k == key {
 			paths = append(paths, p)
 		}
 	}
-	return parse(ctx, key, paths)
+	return paths, nil
 }
 
 // sessionKey names the session a file belongs to: its transcript's path

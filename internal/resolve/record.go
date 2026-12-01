@@ -58,10 +58,10 @@ func (r *Recorder) Peek(ctx context.Context, in Input) (Resolution, error) {
 
 // Record resolves in and records the outcome in one batch, under the store
 // lock: the task to create for the branch's ticket key (task.created and
-// ticket.linked), the thread when it is new or its cwd or branch changed
-// (thread.seen), and a segment when the thread is not on the task yet
-// (segment.started, not retroactive: usage counts toward the task from
-// now on). Before deciding, it folds what other processes appended before
+// ticket.linked), the thread when it is new or its cwd, branch or
+// transcript path changed (thread.seen), and a segment when the thread is
+// not on the task yet (segment.started, not retroactive: usage counts
+// toward the task from now on). Before deciding, it folds what other processes appended before
 // the lock was taken, so concurrent calls neither create a task twice nor
 // start the same segment twice, and calling it again writes nothing.
 // Without a harness and session it records no thread or segment. The
@@ -127,6 +127,9 @@ func (r *Recorder) events(ctx context.Context, clock *hlc.Clock, in Input, res *
 		return nil, err
 	}
 	next := event.ThreadSeenData{Harness: in.Harness, Session: in.Session, Cwd: in.Cwd, Path: th.Path}
+	if in.Path != "" {
+		next.Path = in.Path
+	}
 	if seen && !th.StartedAt.IsZero() {
 		next.StartedAt = th.StartedAt.UTC()
 	} else {
@@ -137,7 +140,7 @@ func (r *Recorder) events(ctx context.Context, clock *hlc.Clock, in Input, res *
 	} else {
 		next.Branch = in.Branch
 	}
-	if !seen || th.Cwd != next.Cwd || th.Branch != next.Branch {
+	if !seen || th.Cwd != next.Cwd || th.Branch != next.Branch || th.Path != next.Path {
 		if err := add("", next); err != nil {
 			return nil, err
 		}
@@ -161,7 +164,7 @@ func (r *Recorder) events(ctx context.Context, clock *hlc.Clock, in Input, res *
 }
 
 // checkInput rejects a thread half named, an unregistered harness, or a
-// relative cwd, which thread.seen could not carry.
+// relative cwd or transcript path, which thread.seen could not carry.
 func checkInput(in Input) error {
 	switch {
 	case (in.Harness == "") != (in.Session == ""):
@@ -172,6 +175,8 @@ func checkInput(in Input) error {
 		return fmt.Errorf("cwd %q is not absolute", in.Cwd)
 	case in.Harness != "" && in.Cwd == "":
 		return errors.New("a thread needs its cwd")
+	case in.Path != "" && !filepath.IsAbs(in.Path):
+		return fmt.Errorf("transcript path %q is not absolute", in.Path)
 	}
 	return nil
 }

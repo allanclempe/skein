@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/hooks"
@@ -65,9 +67,9 @@ func TestHookFailsOpen(t *testing.T) {
 		stdin string
 		log   string
 	}{
-		{[]string{"hook", "claude", "SessionStart"}, sessionStart, ""},
-		{[]string{"hook", "claude"}, sessionStart, ""},
 		{[]string{"hook", "claude", "Notification"}, `{}`, ""},
+		{[]string{"hook", "claude"}, `{"hook_event_name":"PreToolUse"}`, ""},
+		{[]string{"hook", "claude", "stop", "--worker", "--payload-b64", "!!"}, ``, "worker payload"},
 		{[]string{"hook", "claude", "Stop", "--bogus"}, `not json`, "decode Claude Code hook input"},
 		{[]string{"hook", "emacs", "Stop"}, `{}`, `unknown harness "emacs"`},
 		{[]string{"hook"}, ``, "no harness named"},
@@ -92,7 +94,7 @@ func TestHooksInstallStatusUninstall(t *testing.T) {
 	}
 
 	r := run(t, home, "hooks", "install", "--dry-run", "--binary", "/opt/my tools/skein")
-	if r.code != 0 || !strings.Contains(r.stdout, "nothing was written") || !strings.Contains(r.stdout, "'/opt/my tools/skein' hook claude SessionStart") {
+	if r.code != 0 || !strings.Contains(r.stdout, "nothing was written") || !strings.Contains(r.stdout, "'/opt/my tools/skein' hook claude session-start") {
 		t.Fatalf("dry run = %+v", r)
 	}
 	if b, _ := os.ReadFile(path); strings.Contains(string(b), "skein") {
@@ -173,5 +175,80 @@ func TestHooksProjectScope(t *testing.T) {
 	}
 	if r := run(t, home, "hooks", "status", "--harness", "emacs"); r.code != 1 {
 		t.Errorf("bad harness = %+v", r)
+	}
+}
+
+func TestHookClaudeLiveCapture(t *testing.T) {
+	home := initHome(t)
+	cfg, err := config.Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Tickets.Prefixes = map[string]string{"BLA": "linear"}
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	work, _ := workRepo(t, "https://github.com/acme/app.git")
+	if out, err := exec.Command("git", "-C", work, "checkout", "-q", "-b", "feat/bla-1-x").CombinedOutput(); err != nil {
+		t.Fatalf("git checkout: %v: %s", err, out)
+	}
+	transcriptPath := filepath.Join(t.TempDir(), "s1.jsonl")
+	input := func(event, extra string) string {
+		b, _ := json.Marshal(map[string]string{"session_id": "s1", "transcript_path": transcriptPath, "cwd": work, "hook_event_name": event})
+		return strings.TrimSuffix(string(b), "}") + extra + "}"
+	}
+
+	r := runStdin(t, home, input("SessionStart", `,"source":"startup"`), "hook", "claude", "session-start")
+	var out struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &out); err != nil || out.HookSpecificOutput.HookEventName != "SessionStart" ||
+		!strings.HasPrefix(out.HookSpecificOutput.AdditionalContext, `[skein] Task "BLA-1: x"`) ||
+		!strings.HasSuffix(out.HookSpecificOutput.AdditionalContext, "session:s1") {
+		t.Fatalf("session-start = %+v (%v)", r, err)
+	}
+
+	// A prompt without a ticket key prints nothing.
+	if r := runStdin(t, home, input("UserPromptSubmit", `,"prompt":"say hi"`), "hook", "claude", "user-prompt"); r.stdout != "" || r.code != 0 {
+		t.Errorf("user-prompt = %+v", r)
+	}
+
+	// Stop hands the transcript to a detached worker, without the prompt.
+	var spawned []hooks.HookInput
+	defer func(orig func(string, hooks.HookInput) error) { spawnWorker = orig }(spawnWorker)
+	spawnWorker = func(_ string, in hooks.HookInput) error {
+		spawned = append(spawned, in)
+		return nil
+	}
+	if r := runStdin(t, home, input("Stop", ""), "hook", "claude", "stop"); r.stdout != "" || len(spawned) != 1 ||
+		spawned[0].NativeEvent != "Stop" || spawned[0].TranscriptPath != transcriptPath {
+		t.Fatalf("stop = %+v, spawned %+v", r, spawned)
+	}
+
+	// The worker records the usage.
+	ts := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	transcript := `{"type":"user","message":{"role":"user","content":"hi"},"uuid":"u1","timestamp":"` + ts + `","cwd":"` + work + `","sessionId":"s1"}` + "\n" +
+		`{"type":"assistant","message":{"model":"claude-opus-4-5","id":"m1","role":"assistant","content":[],"usage":{"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3}},"uuid":"a1","timestamp":"` + ts + `","cwd":"` + work + `","sessionId":"s1"}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := runStdin(t, home, "", "hook", "claude", "Stop", "--worker", "--payload-b64", hooks.EncodePayload(spawned[0])); r.code != 0 || r.stdout != "" {
+		t.Fatalf("worker = %+v", r)
+	}
+	if b, _ := os.ReadFile(filepath.Join(home, hooks.LogFile)); len(b) != 0 {
+		t.Errorf("hook.log = %s", b)
+	}
+	var report struct {
+		Tasks []struct {
+			Title string `json:"title"`
+			Input int64  `json:"input"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal([]byte(mustRun(t, home, "cost", "--json")), &report); err != nil || len(report.Tasks) != 1 ||
+		report.Tasks[0].Title != "BLA-1: x" || report.Tasks[0].Input != 12 {
+		t.Errorf("cost = %+v, %v", report, err)
 	}
 }

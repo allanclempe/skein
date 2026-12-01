@@ -243,6 +243,17 @@ func (s *Scope) SetCursor(key, value string) { s.cache.SetCursor(s.source, key, 
 // Report hands over one session the source read.
 func (s *Scope) Report(r SessionReport) { s.reports = append(s.reports, r) }
 
+// StatFile returns the state of the file at path as the cache records it
+// once parsed by parserVersion, for callers that parse files outside a
+// scan and keep the cache current (hook workers).
+func StatFile(path string, parserVersion int) (FileState, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return FileState{}, err
+	}
+	return fileState(info, parserVersion), nil
+}
+
 func fileState(info fs.FileInfo, parserVersion int) FileState {
 	return FileState{Size: info.Size(), MtimeNs: info.ModTime().UnixNano(), ParserVersion: parserVersion}
 }

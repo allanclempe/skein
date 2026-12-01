@@ -75,9 +75,9 @@ v0.1 is the first contract that store, index, CLI, scanners, hooks and sync buil
 | `cache_write` | input tokens written to the cache, at any TTL |
 | `cache_write_1h` | the part of `cache_write` written with a 1 hour TTL; never more than `cache_write` |
 | `runtime_ms` | active agent time for this segment and model, in milliseconds (time the agent spent working, not wall time the session was open) |
-| `cost_usd` | cost in USD, only when the harness itself reports it; absent otherwise |
+| `cost_usd` | cost in USD, only when the harness itself reports it for exactly this usage; absent otherwise. A session-wide harness cost (Claude Code's `cost-state`) is reported only while the thread's usage sits in one segment, and dropped from every key once it spans several ([ADR 0017](../adr/0017-claude-code-live-capture.md)) |
 
-A writer reports a key only when its totals differ from what the log already holds for it, so rereading the same transcript writes nothing.
+A writer reports a key only when its totals differ from what the log already holds for it, so rereading the same transcript writes nothing. `skein scan` and the hooks' detached workers share one writer for this, so they never disagree on a key. Hooks never write prompt text into any event.
 
 Cost estimates are computed at read time from the current price table ([ADR 0014](../adr/0014-model-price-table.md)) and are never written into events: an estimate frozen into an immutable, synced log would stay wrong after the table is fixed. Readers price each `(task, harness, session, model)` row of usage on its own: the reported `cost_usd`, else an estimate, else unknown ([ADR 0015](../adr/0015-cost-at-read-time.md)).
 
