@@ -250,3 +250,62 @@ func TestRegistered(t *testing.T) {
 		t.Errorf("claude source = %v, %v", got, err)
 	}
 }
+
+func TestDigest(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "d1.jsonl")
+	rec := func(typ, uuid, content string) string {
+		model := ""
+		if typ == "assistant" {
+			model = `"model":"claude-opus-4-5","id":"msg_` + uuid + `","usage":{"input_tokens":1,"output_tokens":1},`
+		}
+		return `{"type":"` + typ + `","uuid":"` + uuid + `","sessionId":"d1","cwd":"/w","timestamp":"2026-11-30T10:00:00Z","message":{` +
+			model + `"role":"` + typ + `","content":` + content + `}}`
+	}
+	lines := []string{
+		rec("user", "u0", `"<command-name>/clear</command-name>"`),
+		rec("user", "u1", `"Export invoices as CSV"`),
+		rec("assistant", "a1", `[{"type":"text","text":"Looking at the exporter."}]`),
+		rec("assistant", "a2", `[{"type":"tool_use","name":"Edit","input":{"file_path":"/w/internal/export.go","old_string":"a","new_string":"b"}}]`),
+		rec("user", "u2", `[{"type":"tool_result","tool_use_id":"t","content":"ok"}]`),
+		rec("assistant", "a3", `[{"type":"tool_use","name":"Read","input":{"file_path":"/w/README.md"}},{"type":"tool_use","name":"Write","input":{"file_path":"/w/internal/export_test.go","content":"x"}}]`),
+		rec("assistant", "a4", `[{"type":"tool_use","name":"NotebookEdit","input":{"notebook_path":"/w/n.ipynb"}}]`),
+		rec("user", "u3", `[{"type":"text","text":"and the timezone"}]`),
+		rec("assistant", "a5", `[{"type":"text","text":"CSV export done; timezone left."}]`),
+		rec("assistant", "a6", `[{"type":"text","text":"CSV export done; timezone left."}]`),
+		`{"type":"ai-title","sessionId":"d1","aiTitle":"Generated title"}`,
+		`{"type":"assistant","uuid":"x","sessionId":"d1","cwd":"/w","timestamp":"2026-11-30T10:00:01Z","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error"}]}}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := ParseSession(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := rep.Digest
+	if d == nil || d.FirstPrompt != "Export invoices as CSV" || d.Title != "Generated title" {
+		t.Fatalf("digest = %+v", d)
+	}
+	// Texts repeated by a copy count once; <synthetic> texts are not the
+	// model's.
+	if strings.Join(d.Texts, "|") != "Looking at the exporter.|CSV export done; timezone left." {
+		t.Errorf("texts = %q", d.Texts)
+	}
+	// Only edits, not reads.
+	if strings.Join(d.Files, ",") != "/w/internal/export.go,/w/internal/export_test.go,/w/n.ipynb" {
+		t.Errorf("files = %q", d.Files)
+	}
+
+	// A custom title wins over the generated one.
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString(`{"type":"custom-title","sessionId":"d1","customTitle":"Invoices CSV"}` + "\n")
+	f.Close()
+	if rep, err := ParseSession(context.Background(), path); err != nil || rep.Digest.Title != "Invoices CSV" {
+		t.Errorf("custom title = %+v, %v", rep.Digest, err)
+	}
+	// Subagents' texts are not the session's.
+	if rep := parseFixture(t, "parent"); strings.Join(rep.Digest.Texts, "|") != "fixed" {
+		t.Errorf("parent texts = %q", rep.Digest.Texts)
+	}
+}

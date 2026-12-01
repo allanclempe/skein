@@ -6,7 +6,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/scanner"
+	"github.com/allanclempe/skein/internal/summary"
 	// Built-in scan sources register themselves.
 	_ "github.com/allanclempe/skein/internal/scanner/claude"
 	_ "github.com/allanclempe/skein/internal/scanner/codex"
@@ -26,7 +28,10 @@ func newScanCmd(opts *options) *cobra.Command {
 		Use:   "scan",
 		Short: "Backfill harness sessions from their transcripts",
 		Long: `Read the sessions harnesses left on disk and record what the event log is
-missing: threads hooks never saw, and usage totals that changed (ADR 0011).
+missing: threads hooks never saw, usage totals that changed (ADR 0011), and
+the handoff summary of sessions idle for [summary] idle_minutes (default 5)
+whose summary is missing or out of date (ADR 0020). A session still active is
+read again by the next scan; a summary an LLM wrote is never replaced.
 
 Files parsed before and unchanged since (same size and modification time) are
 skipped, using the local cache scan-state.json; --full re-parses everything.
@@ -66,7 +71,13 @@ what would be recorded and writes nothing.`,
 				return err
 			}
 			defer d.Close()
-			res, err := scanner.NewRunner(d.store, d.index, d.home).Run(ctx, sources, run)
+			cfg, err := config.Load(d.home)
+			if err != nil {
+				return err
+			}
+			runner := scanner.NewRunner(d.store, d.index, d.home)
+			runner.Summarize = summary.Policy{Config: cfg.Summary}.Func(summary.Scan)
+			res, err := runner.Run(ctx, sources, run)
 			if err != nil {
 				return err
 			}
@@ -74,8 +85,8 @@ what would be recorded and writes nothing.`,
 				return writeJSON(out, res)
 			}
 			for _, s := range res.Sources {
-				fmt.Fprintf(out, "%s: %d files parsed, %d unchanged, %d sessions: %d thread.seen, %d usage.reported\n",
-					s.Source, s.FilesParsed, s.FilesUnchanged, s.Sessions, s.ThreadsSeen, s.UsageReported)
+				fmt.Fprintf(out, "%s: %d files parsed, %d unchanged, %d sessions: %d thread.seen, %d usage.reported, %d summary.written\n",
+					s.Source, s.FilesParsed, s.FilesUnchanged, s.Sessions, s.ThreadsSeen, s.UsageReported, s.SummaryWritten)
 			}
 			switch {
 			case res.Events == 0:

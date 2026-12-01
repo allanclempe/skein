@@ -247,3 +247,37 @@ func TestFindRollout(t *testing.T) {
 		t.Errorf("FindRollout with default roots = %s, %v", got, err)
 	}
 }
+
+func TestDigest(t *testing.T) {
+	dir := t.TempDir()
+	item := func(at, payload string) string {
+		return `{"timestamp":"2026-11-24T10:00:` + at + `Z","type":"response_item","payload":` + payload + `}`
+	}
+	write(t, filepath.Join(dir, "rollout-s.jsonl"), metaS,
+		item("01", `{"type":"message","role":"developer","content":[{"type":"input_text","text":"system rules"}]}`),
+		item("02", `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n<cwd>/w</cwd>"}]}`),
+		item("03", `{"type":"message","role":"user","content":[{"type":"input_text","text":"Export invoices as CSV"}]}`),
+		item("04", `{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Looking at the exporter."}]}`),
+		item("05", `{"type":"custom_tool_call","name":"apply_patch","call_id":"c1","input":"*** Begin Patch\n*** Update File: internal/export.go\n@@\n*** Add File: internal/export_test.go\n*** End Patch"}`),
+		item("06", `{"type":"function_call","name":"apply_patch","call_id":"c2","arguments":"{\"input\":\"*** Begin Patch\\n*** Delete File: old.go\\n*** End Patch\"}"}`),
+		`{"timestamp":"2026-11-24T10:00:07Z","type":"event_msg","payload":{"type":"patch_apply_end","changes":{"/w/README.md":{"update":{}},"/w/internal/export.go":{"update":{}}}}}`,
+		item("08", `{"type":"message","role":"user","content":[{"type":"input_text","text":"also the timezone"}]}`),
+		item("09", `{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"CSV export done; timezone left."}]}`),
+		usageS)
+	rep, err := ParseSession(context.Background(), filepath.Join(dir, "rollout-s.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := rep.Digest
+	if d == nil || d.FirstPrompt != "Export invoices as CSV" || d.Title != "" {
+		t.Fatalf("digest = %+v", d)
+	}
+	if strings.Join(d.Texts, "|") != "Looking at the exporter.|CSV export done; timezone left." {
+		t.Errorf("texts = %q", d.Texts)
+	}
+	if strings.Join(d.Files, ",") != "internal/export.go,internal/export_test.go,old.go,/w/README.md,/w/internal/export.go" {
+		t.Errorf("files = %q", d.Files)
+	}
+	// Usage parsing is unchanged.
+	checkTotals(t, sum(rep), map[string]totals{unknownModel: {Input: 3, CacheRead: 1, Output: 2}})
+}

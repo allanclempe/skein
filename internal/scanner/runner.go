@@ -33,6 +33,7 @@ type SourceResult struct {
 	Sessions       int      `json:"sessions"`
 	ThreadsSeen    int      `json:"thread_seen"`
 	UsageReported  int      `json:"usage_reported"`
+	SummaryWritten int      `json:"summary_written"`
 }
 
 // Result is what a run did.
@@ -43,13 +44,33 @@ type Result struct {
 	DryRun bool `json:"dry_run"`
 	// Commit is the commit that holds them; empty when nothing was written.
 	Commit string `json:"commit,omitempty"`
+	// Deferred are the (harness, session) threads whose summary was held
+	// back to be written later.
+	Deferred [][2]string `json:"-"`
 }
+
+// SummaryDecision is what a session's report adds to its handoff summary.
+type SummaryDecision struct {
+	// Write is the summary.written to add; nil adds none.
+	Write *event.SummaryWrittenData
+	// Defer is true when a summary is held back for later (the session is
+	// still active, or one was written moments ago): the session's files
+	// are then left out of the scan cache so they are read again.
+	Defer bool
+}
+
+// SummaryFunc decides the summary a session's report adds, given the
+// thread's current summary (nil when it has none), on the latest log.
+type SummaryFunc func(rep SessionReport, have *index.Summary) SummaryDecision
 
 // Runner runs sources and records what they find.
 type Runner struct {
 	store *store.Store
 	index *index.Index
 	cache string
+	// Summarize, when set, adds each session's summary.written to the
+	// batch (ADR 0020); nil writes no summaries.
+	Summarize SummaryFunc
 }
 
 // NewRunner returns a runner writing to s, deciding on ix, which it keeps
@@ -80,6 +101,7 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 	}
 
 	var sessions []session
+	var scopes []*Scope
 	byKey := map[[2]string]int{}
 	for i, src := range sources {
 		roots := opts.Roots
@@ -87,6 +109,7 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 			roots = src.DefaultRoots()
 		}
 		sc := &Scope{Roots: roots, source: src.Name(), full: opts.Full, cache: cache}
+		scopes = append(scopes, sc)
 		if err := src.Scan(ctx, sc); err != nil {
 			return res, fmt.Errorf("scan %s: %w", src.Name(), err)
 		}
@@ -111,6 +134,13 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 	}
 	if opts.DryRun {
 		return res, nil
+	}
+	for _, k := range res.Deferred {
+		for _, sc := range scopes {
+			for _, p := range sc.files[k] {
+				cache.Forget(sc.source, p)
+			}
+		}
 	}
 	return res, cache.Save()
 }
@@ -154,8 +184,9 @@ func (r *Runner) Report(ctx context.Context, reports []SessionReport) (Result, e
 func (r *Runner) record(ctx context.Context, sessions []session, res *Result) error {
 	build := func(clock *hlc.Clock) ([]event.Event, error) {
 		for i := range res.Sources {
-			res.Sources[i].ThreadsSeen, res.Sources[i].UsageReported = 0, 0
+			res.Sources[i].ThreadsSeen, res.Sources[i].UsageReported, res.Sources[i].SummaryWritten = 0, 0, 0
 		}
+		res.Deferred = nil
 		var events []event.Event
 		for _, s := range sessions {
 			evs, seen, usage, err := r.sessionEvents(ctx, clock, s.SessionReport)
@@ -165,6 +196,17 @@ func (r *Runner) record(ctx context.Context, sessions []session, res *Result) er
 			events = append(events, evs...)
 			res.Sources[s.source].ThreadsSeen += seen
 			res.Sources[s.source].UsageReported += usage
+			sum, deferred, err := r.summaryEvent(ctx, clock, s.SessionReport)
+			if err != nil {
+				return nil, err
+			}
+			if sum != nil {
+				events = append(events, *sum)
+				res.Sources[s.source].SummaryWritten++
+			}
+			if deferred {
+				res.Deferred = append(res.Deferred, [2]string{s.Harness, s.Session})
+			}
 		}
 		return events, nil
 	}
@@ -194,6 +236,36 @@ func (r *Runner) record(ctx context.Context, sessions []session, res *Result) er
 		}
 	}
 	return nil
+}
+
+// summaryEvent is the summary.written rep adds, if any, and whether a
+// summary was deferred, as r.Summarize decides on the index's current
+// summary of the thread.
+func (r *Runner) summaryEvent(ctx context.Context, clock *hlc.Clock, rep SessionReport) (*event.Event, bool, error) {
+	if r.Summarize == nil {
+		return nil, false, nil
+	}
+	var have *index.Summary
+	s, ok, err := r.index.Summary(ctx, rep.Harness, rep.Session)
+	if err != nil {
+		return nil, false, err
+	}
+	if ok {
+		have = &s
+	}
+	d := r.Summarize(rep, have)
+	if d.Write == nil {
+		return nil, d.Defer, nil
+	}
+	w := *d.Write
+	w.Harness, w.Session = rep.Harness, rep.Session
+	// The envelope names no task, so the summary follows the thread to
+	// whatever task it is attached to later.
+	e, err := event.New(clock, w.EventType(), "", w)
+	if err != nil {
+		return nil, false, err
+	}
+	return &e, d.Defer, nil
 }
 
 // checkReport rejects a report that could not become valid events.
@@ -229,6 +301,12 @@ func merge(a, b SessionReport) SessionReport {
 	a.Repo = or(b.Repo, a.Repo)
 	a.Worktree = or(b.Worktree, a.Worktree)
 	a.Usage = append(append([]UsagePoint(nil), a.Usage...), b.Usage...)
+	if b.ModTime.After(a.ModTime) {
+		a.ModTime = b.ModTime
+	}
+	if b.Digest != nil {
+		a.Digest = b.Digest
+	}
 	return a
 }
 

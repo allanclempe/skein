@@ -49,6 +49,85 @@ type SessionReport struct {
 	Repo      string    // optional canonical repo
 	Worktree  string    // optional absolute worktree root
 	Usage     []UsagePoint
+	// ModTime is the latest modification time of the session's files,
+	// zero when unknown; a scan summarizes only sessions idle since.
+	ModTime time.Time
+	// Digest is what the session said, for its handoff summary; nil when
+	// the source reads none. It is never written to the log as is.
+	Digest *Digest
+}
+
+// Limits of what a Digest keeps, so a long session costs bounded memory.
+const (
+	// DigestTexts is how many of the latest assistant texts are kept.
+	DigestTexts = 8
+	// DigestFiles is how many edited files are kept.
+	DigestFiles = 64
+	// digestRunes caps each text and the first prompt.
+	digestRunes = 4000
+)
+
+// Digest is the raw material of a session's handoff summary (ADR 0020),
+// gathered while its transcript is parsed for usage, so it is read once.
+// It holds prompt and model text, which skein writes nowhere until
+// internal/summary has redacted and truncated it.
+type Digest struct {
+	// Title is the session's title when the harness gives it one.
+	Title string
+	// FirstPrompt is the first prompt the user typed.
+	FirstPrompt string
+	// Texts are the latest assistant text blocks of the main thread,
+	// oldest first, at most DigestTexts.
+	Texts []string
+	// Files are the paths of the files the session edited, in the order
+	// first edited, at most DigestFiles.
+	Files []string
+}
+
+// SetPrompt records text as the first prompt unless one is recorded.
+func (d *Digest) SetPrompt(text string) {
+	if text = strings.TrimSpace(text); d.FirstPrompt == "" && text != "" {
+		d.FirstPrompt = capRunes(text, digestRunes)
+	}
+}
+
+// AddText records an assistant text block, dropping the oldest beyond
+// DigestTexts; a block repeating the previous one (a copy after
+// compaction) is recorded once.
+func (d *Digest) AddText(text string) {
+	text = capRunes(strings.TrimSpace(text), digestRunes)
+	if text == "" || (len(d.Texts) > 0 && d.Texts[len(d.Texts)-1] == text) {
+		return
+	}
+	if len(d.Texts) == DigestTexts {
+		d.Texts = append(d.Texts[:0], d.Texts[1:]...)
+	}
+	d.Texts = append(d.Texts, text)
+}
+
+// AddFile records an edited file, once.
+func (d *Digest) AddFile(path string) {
+	path = strings.TrimSpace(path)
+	if path == "" || len(d.Files) == DigestFiles {
+		return
+	}
+	for _, f := range d.Files {
+		if f == path {
+			return
+		}
+	}
+	d.Files = append(d.Files, path)
+}
+
+func capRunes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= n {
+		return s
+	}
+	return string(runes[:n])
 }
 
 // UsagePoint is the usage of one model call: an increment, not a running
@@ -129,6 +208,14 @@ func (c *CursorStore) source(name string) *sourceState {
 	return s
 }
 
+// Forget drops source's file at path from the cache, so the next scan
+// reads it again.
+func (c *CursorStore) Forget(source, path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.source(source).Files, path)
+}
+
 // File returns what the cache holds for source's file at path.
 func (c *CursorStore) File(source, path string) (FileState, bool) {
 	c.mu.Lock()
@@ -198,6 +285,10 @@ type Scope struct {
 	full    bool
 	cache   *CursorStore
 	reports []SessionReport
+	// files are the files each reported session was read from, by
+	// (harness, session), so a session whose summary is deferred can be
+	// read again by the next scan.
+	files   map[[2]string][]string
 	parsed  int
 	skipped int
 }
@@ -350,7 +441,21 @@ func WalkGroups(ctx context.Context, sc *Scope, parserVersion int, group func(pa
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
+		var mod time.Time
+		for _, f := range files {
+			if t := f.info.ModTime(); t.After(mod) {
+				mod = t
+			}
+		}
 		for _, r := range reports {
+			if r.ModTime.IsZero() {
+				r.ModTime = mod
+			}
+			k := [2]string{r.Harness, r.Session}
+			if sc.files == nil {
+				sc.files = map[[2]string][]string{}
+			}
+			sc.files[k] = append(sc.files[k], paths...)
 			sc.Report(r)
 		}
 		for _, f := range files {

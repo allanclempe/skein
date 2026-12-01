@@ -12,6 +12,7 @@ import (
 
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/hooks"
+	"github.com/allanclempe/skein/internal/scanner"
 )
 
 // runStdin is run with stdin.
@@ -259,6 +260,17 @@ func TestHookClaudeLiveCapture(t *testing.T) {
 	if err := json.Unmarshal([]byte(mustRun(t, home, "cost", "--json")), &report); err != nil || len(report.Tasks) != 1 ||
 		report.Tasks[0].Title != "BLA-1: x" || report.Tasks[0].Input != 12 {
 		t.Errorf("cost = %+v, %v", report, err)
+	}
+
+	// It also wrote the handoff summary, which a later scan, once the
+	// session is idle, leaves alone.
+	if out := mustRun(t, home, "list", "-q", "hi"); !strings.Contains(out, "BLA-1: x") {
+		t.Errorf("list -q hi = %q", out)
+	}
+	age(t, filepath.Dir(transcriptPath))
+	res := decodeJSON[scanner.Result](t, mustRun(t, home, "scan", "--source", "claude", "--path", filepath.Dir(transcriptPath), "--full", "--json"))
+	if res.Events != 0 || res.Sources[0].Sessions != 1 {
+		t.Errorf("scan after the hook = %+v", res)
 	}
 }
 

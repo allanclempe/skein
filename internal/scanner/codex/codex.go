@@ -25,7 +25,7 @@ import (
 
 // ParserVersion is bumped whenever parsing changes what a rollout reports,
 // so the next scan re-parses every file.
-const ParserVersion = 1
+const ParserVersion = 2
 
 // unknownModel names the model of usage logged before any turn named one.
 const unknownModel = "unknown"
@@ -380,6 +380,53 @@ type eventMsg struct {
 		Last  *tokenUsage `json:"last_token_usage"`
 	} `json:"info"`
 	DurationMs *int64 `json:"duration_ms"`
+	// Changes are the files of patch_apply_begin and patch_apply_end, by
+	// path.
+	Changes map[string]json.RawMessage `json:"changes"`
+}
+
+// responseItem is a response_item: a message, or a tool call; its content
+// is decoded only for messages.
+type responseItem struct {
+	Type      string          `json:"type"`
+	Role      string          `json:"role"`
+	Name      string          `json:"name"`
+	Input     string          `json:"input"`
+	Arguments string          `json:"arguments"`
+	Content   json.RawMessage `json:"content"`
+}
+
+// texts returns the text of a message's content blocks of type kind.
+func (it *responseItem) texts(kind string) []string {
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(it.Content, &blocks) != nil {
+		return nil
+	}
+	var out []string
+	for _, b := range blocks {
+		if b.Type == kind {
+			out = append(out, b.Text)
+		}
+	}
+	return out
+}
+
+// patchFiles returns the files an apply_patch patch adds, updates, deletes
+// or moves to.
+func patchFiles(patch string) []string {
+	var out []string
+	for _, line := range strings.Split(patch, "\n") {
+		line = strings.TrimSpace(line)
+		for _, marker := range []string{"*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "} {
+			if f, ok := strings.CutPrefix(line, marker); ok {
+				out = append(out, strings.TrimSpace(f))
+			}
+		}
+	}
+	return out
 }
 
 // tokenUsage is OpenAI's: input_tokens includes cached_input_tokens, and
@@ -462,6 +509,9 @@ type thread struct {
 	turnStart   time.Time
 	turnOpen    bool
 	lastAt      time.Time
+	// digest is what the thread said, for the session's digest; only the
+	// main thread's is reported.
+	digest scanner.Digest
 }
 
 func (t *thread) model() string { return or(t.ctxModel, t.worldModel) }
@@ -503,6 +553,8 @@ func parse(ctx context.Context, key string, paths []string, metas map[string]met
 	if !main.sub {
 		rep.Path = main.path
 	}
+	d := main.digest
+	rep.Digest = &d
 	return rep, nil
 }
 
@@ -591,6 +643,21 @@ func (s *session) read(ctx context.Context, path string, m meta) (*thread, error
 			var p eventMsg
 			if json.Unmarshal(r.Payload, &p) == nil {
 				s.event(t, at, &p)
+				if p.Type == "patch_apply_begin" || p.Type == "patch_apply_end" {
+					files := make([]string, 0, len(p.Changes))
+					for f := range p.Changes {
+						files = append(files, f)
+					}
+					sort.Strings(files)
+					for _, f := range files {
+						t.digest.AddFile(f)
+					}
+				}
+			}
+		case "response_item":
+			var p responseItem
+			if json.Unmarshal(r.Payload, &p) == nil {
+				t.item(&p)
 			}
 		}
 		s.conversation = true
@@ -611,6 +678,43 @@ func (s *session) read(ctx context.Context, path string, m meta) (*thread, error
 		s.started = t.started
 	}
 	return t, nil
+}
+
+// item adds a response_item to the thread's digest: the first prompt the
+// user typed, assistant texts, and the files apply_patch edits.
+func (t *thread) item(it *responseItem) {
+	switch {
+	case it.Type == "message" && it.Role == "user":
+		for _, text := range it.texts("input_text") {
+			if typed(text) {
+				t.digest.SetPrompt(text)
+			}
+		}
+	case it.Type == "message" && it.Role == "assistant":
+		for _, text := range it.texts("output_text") {
+			t.digest.AddText(text)
+		}
+	case it.Name == "apply_patch":
+		patch := it.Input
+		if it.Type == "function_call" {
+			var args struct {
+				Input string `json:"input"`
+			}
+			if json.Unmarshal([]byte(it.Arguments), &args) == nil {
+				patch = args.Input
+			}
+		}
+		for _, f := range patchFiles(patch) {
+			t.digest.AddFile(f)
+		}
+	}
+}
+
+// typed reports whether a user message is what the user typed, not the
+// environment context or instructions Codex sends as user messages.
+func typed(text string) bool {
+	text = strings.TrimSpace(text)
+	return text != "" && !strings.HasPrefix(text, "<") && !strings.HasPrefix(text, "# AGENTS.md")
 }
 
 // setModel sets *slot, remembering the thread's first model for usage

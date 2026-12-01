@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"time"
 
 	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/scanner"
@@ -60,9 +61,14 @@ type UsageResult struct {
 	// current state (size and modification time), so nothing was read.
 	Unchanged bool `json:"unchanged"`
 	// Events counts the events written: thread.seen and usage.reported.
-	Events        int `json:"events"`
-	ThreadsSeen   int `json:"thread_seen"`
-	UsageReported int `json:"usage_reported"`
+	Events         int `json:"events"`
+	ThreadsSeen    int `json:"thread_seen"`
+	UsageReported  int `json:"usage_reported"`
+	SummaryWritten int `json:"summary_written"`
+	// SummaryDeferred: a new summary was held back (debounced); the
+	// session's files are left out of the scan cache so a later worker or
+	// scan reads them again.
+	SummaryDeferred bool `json:"summary_deferred"`
 }
 
 // RecordUsage brings the log up to date with the usage of in's session,
@@ -74,7 +80,10 @@ type UsageResult struct {
 // and both share the scan cache: a session whose files all have the size
 // and modification time last parsed is skipped without reading them, and
 // what the hook parsed is not parsed again by the next scan.
-func RecordUsage(ctx context.Context, d *Data, in HookInput) (UsageResult, error) {
+//
+// summarize, when not nil, adds the session's handoff summary to the same
+// batch (ADR 0020); the transcript is parsed once for both.
+func RecordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.SummaryFunc) (UsageResult, error) {
 	t, ok := transcriptsOf[in.Harness]
 	if !ok {
 		return UsageResult{}, fmt.Errorf("no transcript parser for harness %q", in.Harness)
@@ -130,7 +139,14 @@ func RecordUsage(ctx context.Context, d *Data, in HookInput) (UsageResult, error
 	case err != nil:
 		return out, err
 	}
-	res, err := scanner.NewRunner(d.Store, d.Index, d.Home).Report(ctx, []scanner.SessionReport{rep})
+	for _, st := range states {
+		if mod := time.Unix(0, st.MtimeNs); mod.After(rep.ModTime) {
+			rep.ModTime = mod
+		}
+	}
+	runner := scanner.NewRunner(d.Store, d.Index, d.Home)
+	runner.Summarize = summarize
+	res, err := runner.Report(ctx, []scanner.SessionReport{rep})
 	if err != nil {
 		return out, err
 	}
@@ -138,6 +154,10 @@ func RecordUsage(ctx context.Context, d *Data, in HookInput) (UsageResult, error
 	for _, s := range res.Sources {
 		out.ThreadsSeen += s.ThreadsSeen
 		out.UsageReported += s.UsageReported
+		out.SummaryWritten += s.SummaryWritten
+	}
+	if out.SummaryDeferred = len(res.Deferred) > 0; out.SummaryDeferred {
+		return out, nil
 	}
 
 	// Reload the cache so what other workers or a scan saved meanwhile is

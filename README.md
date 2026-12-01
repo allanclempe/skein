@@ -82,7 +82,7 @@ Hooks run `skein resolve --harness claude --session <id>` (`--cwd` and `--branch
 
 `--read-only` resolves without writing anything.
 
-`skein scan` backfills sessions the hooks missed from the transcripts harnesses leave on disk: threads they never saw and usage totals that changed, in one batch. Files unchanged since the last scan are skipped (`~/.skein/scan-state.json`, a local cache); `--full` re-parses everything, `--source` and `--path` narrow what is read, `--dry-run` writes nothing. Running it again records nothing new. Sources: `claude` reads Claude Code sessions from `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), subagents included, with per-model tokens, active runtime and the cost Claude Code itself reports when it is current ([ADR 0012](docs/adr/0012-claude-code-transcripts.md)). `codex` reads Codex sessions from `$CODEX_HOME/sessions` and `$CODEX_HOME/archived_sessions` (default `~/.codex`), subagents included, with per-model tokens (input net of cached input) and active runtime; Codex reports no cost, so it is estimated at read time ([ADR 0013](docs/adr/0013-codex-rollouts.md)).
+`skein scan` backfills sessions the hooks missed from the transcripts harnesses leave on disk: threads they never saw, usage totals that changed and the handoff summaries of idle sessions, in one batch. Files unchanged since the last scan are skipped (`~/.skein/scan-state.json`, a local cache); `--full` re-parses everything, `--source` and `--path` narrow what is read, `--dry-run` writes nothing. Running it again records nothing new. Sources: `claude` reads Claude Code sessions from `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), subagents included, with per-model tokens, active runtime and the cost Claude Code itself reports when it is current ([ADR 0012](docs/adr/0012-claude-code-transcripts.md)). `codex` reads Codex sessions from `$CODEX_HOME/sessions` and `$CODEX_HOME/archived_sessions` (default `~/.codex`), subagents included, with per-model tokens (input net of cached input) and active runtime; Codex reports no cost, so it is estimated at read time ([ADR 0013](docs/adr/0013-codex-rollouts.md)).
 
 Where a harness reports no cost, skein estimates it at read time from a price table in USD per million tokens ([ADR 0014](docs/adr/0014-model-price-table.md)): a snapshot of [LiteLLM](https://github.com/BerriAI/litellm)'s prices built into skein, the newer `~/.skein/prices.json` that `skein prices update` fetched, and overrides in `config.toml` over both. Nothing is fetched in the background. `skein prices show <model>` shows the price used for a model as harnesses name it (`claude-opus-5-5[1m]`, `openai/gpt-6-luna`), `skein prices list --filter <text>` lists the table. Models the table lacks are left unpriced, never guessed.
 
@@ -108,6 +108,14 @@ What the hooks capture, the same for Claude Code and Codex ([ADR 0017](docs/adr/
 - **session start** records the thread and resolves its task in-process, as `skein resolve` does (resume and compact add nothing twice), and gives the agent the task's context line and its session id, `session:<id>`, or `[skein] No task for this session yet (session:<id>)`.
 - **prompt submit** looks for configured ticket keys in the prompt, in memory; with none it returns at once without opening the index. For a key it suggests the key's task when the session is on another one. It only suggests: nothing is recorded, and prompts are never stored or logged.
 - **stop** and **session end** hand the transcript to a detached worker and return at once (for Codex, the worker finds the rollout by session id when the hook is given no transcript path). The worker re-reads the transcript when its size or modification time changed (sharing `scan-state.json` with `skein scan`), splits the usage at the thread's task switches and writes `usage.reported` for the totals that changed.
+- **handoff summaries:** the same worker writes a short summary of the session (`summary.written`), offline and free: its last substantive answers, else its title or first prompt, and the files it edited, at most 320 characters, with API keys, tokens, passwords, URL credentials and private keys replaced by `[REDACTED]`. After stop it is refreshed at most once a minute; session end writes the final one. The next session on the task sees it as `last: "..."`, and `skein list -q` and the MCP tools search it. `skein scan` backfills summaries for sessions idle for 5 minutes, and never replaces a summary an LLM wrote ([ADR 0020](docs/adr/0020-handoff-summaries.md)):
+
+```toml
+[summary]
+mode = "heuristic"   # or "off"
+max_chars = 320
+idle_minutes = 5     # how long a session must be idle before skein scan summarizes it
+```
 
 `skein mcp` is an MCP server for agents: they find tasks, read their threads' handoff summaries, start a task or switch their session to one, link tickets and get the command that resumes a thread. Register it once with `claude mcp add -s user skein -- skein mcp` or `codex mcp add skein -- skein mcp`; see [docs/mcp.md](docs/mcp.md) and [ADR 0019](docs/adr/0019-mcp-server.md).
 
@@ -145,6 +153,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0017: Claude Code live capture](docs/adr/0017-claude-code-live-capture.md)
 - [ADR 0018: Codex hooks and live capture](docs/adr/0018-codex-live-capture.md)
 - [ADR 0019: MCP server](docs/adr/0019-mcp-server.md)
+- [ADR 0020: Offline handoff summaries](docs/adr/0020-handoff-summaries.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 

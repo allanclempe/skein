@@ -77,7 +77,18 @@ v0.1 is the first contract that store, index, CLI, scanners, hooks and sync buil
 | `runtime_ms` | active agent time for this segment and model, in milliseconds (time the agent spent working, not wall time the session was open) |
 | `cost_usd` | cost in USD, only when the harness itself reports it for exactly this usage; absent otherwise. A session-wide harness cost (Claude Code's `cost-state`) is reported only while the thread's usage sits in one segment, and dropped from every key once it spans several ([ADR 0017](../adr/0017-claude-code-live-capture.md)) |
 
-A writer reports a key only when its totals differ from what the log already holds for it, so rereading the same transcript writes nothing. `skein scan` and the hooks' detached workers share one writer for this, so they never disagree on a key. Hooks never write prompt text into any event.
+A writer reports a key only when its totals differ from what the log already holds for it, so rereading the same transcript writes nothing. `skein scan` and the hooks' detached workers share one writer for this, so they never disagree on a key. Hooks never write prompt text into any event, except as part of a `summary.written` text after redaction and truncation (see [Summaries](#summaries)).
+
+### Summaries
+
+`summary.written` is a thread's handoff summary: what the session did and left open, in a few sentences ([ADR 0020](../adr/0020-handoff-summaries.md)).
+
+| Field | Meaning |
+|---|---|
+| `text` | the summary, one line; redacted of credentials before it is written, and at most `[summary] max_chars` characters (default 320) for a heuristic summary |
+| `source` | who wrote it: `heuristic` (skein's offline heuristic) or `llm`; absent when unknown |
+
+The envelope has no `task`: a summary belongs to its thread and follows it to whatever task the thread is attached to. A heuristic summary may quote the session's title or its first prompt, only redacted and truncated. A `heuristic` writer writes only when its text differs from the thread's current summary, and never replaces a summary of another source.
 
 Cost estimates are computed at read time from the current price table ([ADR 0014](../adr/0014-model-price-table.md)) and are never written into events: an estimate frozen into an immutable, synced log would stay wrong after the table is fixed. Readers price each `(task, harness, session, model)` row of usage on its own: the reported `cost_usd`, else an estimate, else unknown ([ADR 0015](../adr/0015-cost-at-read-time.md)).
 

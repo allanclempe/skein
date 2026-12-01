@@ -22,6 +22,7 @@ import (
 	"github.com/allanclempe/skein/internal/index"
 	"github.com/allanclempe/skein/internal/resolve"
 	"github.com/allanclempe/skein/internal/store"
+	"github.com/allanclempe/skein/internal/summary"
 	"github.com/allanclempe/skein/internal/task"
 )
 
@@ -409,6 +410,8 @@ type Capture struct {
 	Spawn func(in HookInput) error
 	// Log receives what handlers recover from without failing.
 	Log *Logger
+	// Now is time.Now, replaced in tests; it times the summary debounce.
+	Now func() time.Time
 
 	once    sync.Once
 	tickets *TicketMatcher
@@ -554,14 +557,25 @@ func (c *Capture) Detach(_ context.Context, in HookInput) (HookOutput, error) {
 }
 
 // Work is the detached worker of Stop and SessionEnd: it records the
-// session's usage from its transcript (RecordUsage).
+// session's usage from its transcript (RecordUsage), with its handoff
+// summary unless [summary] mode is off (ADR 0020). After Stop, a summary
+// is written at most once a minute; SessionEnd writes it whenever it
+// changed. The summary's text is never logged.
 func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
 	d, closeData, err := c.Open(ctx)
 	if err != nil {
 		return UsageResult{}, err
 	}
 	defer closeData()
-	return RecordUsage(ctx, d, in)
+	trigger := summary.Stop
+	if in.Event == EventSessionEnd {
+		trigger = summary.End
+	}
+	var cfg config.Summary
+	if c.Config != nil {
+		cfg = c.Config.Summary
+	}
+	return RecordUsage(ctx, d, in, summary.Policy{Config: cfg, Now: c.Now}.Func(trigger))
 }
 
 // WorkerBudget bounds a detached worker. Nobody waits for it, but a stuck

@@ -615,3 +615,126 @@ func (f *fixture) segments(session string) []string {
 	}
 	return ids
 }
+
+// digestSource reports one session per .jsonl file under its roots, with
+// a digest whose text is the file's content.
+type digestSource struct{ parses *int }
+
+func (digestSource) Name() string           { return "digest" }
+func (digestSource) DefaultRoots() []string { return nil }
+
+func (s digestSource) Scan(ctx context.Context, sc *Scope) error {
+	return WalkFiles(ctx, sc, 1, func(p string) bool { return strings.HasSuffix(p, ".jsonl") },
+		func(p string) ([]SessionReport, error) {
+			*s.parses++
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return nil, err
+			}
+			rep := report(strings.TrimSuffix(filepath.Base(p), ".jsonl"))
+			rep.Digest = &Digest{Texts: []string{string(raw)}}
+			return []SessionReport{rep}, nil
+		})
+}
+
+func TestScanSummaries(t *testing.T) {
+	f := newFixture(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s1.jsonl")
+	if err := os.WriteFile(path, []byte("first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mod := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(path, mod, mod); err != nil {
+		t.Fatal(err)
+	}
+	parses := 0
+	src := digestSource{&parses}
+	var deferNext bool
+	var seen []*index.Summary
+	runner := NewRunner(f.store, f.index, f.home)
+	runner.Summarize = func(rep SessionReport, have *index.Summary) SummaryDecision {
+		seen = append(seen, have)
+		if !rep.ModTime.Equal(mod) {
+			t.Errorf("mod time = %v, want %v", rep.ModTime, mod)
+		}
+		if deferNext {
+			return SummaryDecision{Defer: true}
+		}
+		text := rep.Digest.Texts[0]
+		if have != nil && have.Text == text {
+			return SummaryDecision{}
+		}
+		return SummaryDecision{Write: &event.SummaryWrittenData{Text: text, Source: "heuristic"}}
+	}
+	run := func() Result {
+		t.Helper()
+		res, err := runner.Run(context.Background(), []Source{src}, Options{Roots: []string{dir}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	// A deferred summary writes nothing and leaves the file out of the
+	// cache, so the next scan reads it again.
+	deferNext = true
+	if res := run(); res.Sources[0].SummaryWritten != 0 || len(res.Deferred) != 1 || parses != 1 {
+		t.Fatalf("deferred = %+v, parses %d", res, parses)
+	}
+	deferNext = false
+	res := run()
+	if res.Sources[0].SummaryWritten != 1 || res.Sources[0].ThreadsSeen != 0 || parses != 2 || res.Events != 1 {
+		t.Fatalf("written = %+v, parses %d", res, parses)
+	}
+	s, ok, err := f.index.Summary(context.Background(), event.HarnessClaude, "s1")
+	if err != nil || !ok || s.Text != "first" || s.Source != "heuristic" {
+		t.Errorf("summary = %+v, %v, %v", s, ok, err)
+	}
+	read, err := f.store.ReadAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range read.Events {
+		if e.Type == event.SummaryWritten && e.Task != "" {
+			t.Errorf("summary.written names task %s", e.Task)
+		}
+	}
+	// Now cached: not read again; read in full, the same text writes
+	// nothing.
+	if res := run(); res.Events != 0 || parses != 2 {
+		t.Errorf("rescan = %+v, parses %d", res, parses)
+	}
+	if res, err := runner.Run(context.Background(), []Source{src}, Options{Roots: []string{dir}, Full: true}); err != nil ||
+		res.Events != 0 || seen[len(seen)-1] == nil {
+		t.Errorf("full rescan = %+v, %v", res, err)
+	}
+}
+
+func TestDigestLimits(t *testing.T) {
+	var d Digest
+	d.SetPrompt("  ")
+	d.SetPrompt(" first ")
+	d.SetPrompt("second")
+	if d.FirstPrompt != "first" {
+		t.Errorf("prompt = %q", d.FirstPrompt)
+	}
+	for i := 0; i < DigestTexts+3; i++ {
+		d.AddText(fmt.Sprint("text ", i))
+		d.AddText(fmt.Sprint("text ", i))
+	}
+	if len(d.Texts) != DigestTexts || d.Texts[0] != "text 3" || d.Texts[DigestTexts-1] != fmt.Sprint("text ", DigestTexts+2) {
+		t.Errorf("texts = %q", d.Texts)
+	}
+	d.AddText(strings.Repeat("é", digestRunes+10))
+	if n := len([]rune(d.Texts[DigestTexts-1])); n != digestRunes {
+		t.Errorf("long text kept %d runes", n)
+	}
+	for i := 0; i < DigestFiles+5; i++ {
+		d.AddFile(fmt.Sprint("f", i%(DigestFiles+5)))
+		d.AddFile("f0")
+	}
+	if len(d.Files) != DigestFiles || d.Files[0] != "f0" || d.Files[1] != "f1" {
+		t.Errorf("files = %d %q", len(d.Files), d.Files[:2])
+	}
+}

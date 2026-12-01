@@ -23,7 +23,7 @@ import (
 
 // ParserVersion is bumped whenever parsing changes what a transcript
 // reports, so the next scan re-parses every file.
-const ParserVersion = 1
+const ParserVersion = 2
 
 // ErrNoSession is returned by ParseSession for a transcript without a
 // session in it: no user or assistant record, no working directory or no
@@ -141,8 +141,9 @@ func firstSessionID(path string) (string, error) {
 	return sid, err
 }
 
-// record is what skein reads of a transcript line; everything else, message
-// content included, is skipped by the decoder.
+// record is what skein reads of a transcript line: usage, and the text and
+// edited files of message content for the session's digest; everything
+// else is skipped by the decoder.
 type record struct {
 	Type             string   `json:"type"`
 	Subtype          string   `json:"subtype"`
@@ -160,6 +161,10 @@ type record struct {
 	// cost-state
 	ModelUsage          map[string]modelCost `json:"modelUsage"`
 	HasUnknownModelCost bool                 `json:"hasUnknownModelCost"`
+
+	// custom-title and ai-title
+	CustomTitle string `json:"customTitle"`
+	AITitle     string `json:"aiTitle"`
 }
 
 type message struct {
@@ -183,24 +188,60 @@ type modelCost struct {
 	CostUSD *float64 `json:"costUSD"`
 }
 
-// contentKinds records whether message content holds a tool result,
-// without keeping the content.
-type contentKinds struct{ toolResult bool }
+// contentKinds is what skein reads of message content: whether it holds a
+// tool result, its text, and the files its tool calls edit.
+type contentKinds struct {
+	toolResult bool
+	texts      []string
+	files      []string
+}
+
+// editTools are the tools that edit a file, with the input field naming it.
+var editTools = map[string]string{
+	"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path",
+}
 
 func (c *contentKinds) UnmarshalJSON(b []byte) error {
 	b = bytes.TrimSpace(b)
-	if len(b) == 0 || b[0] != '[' {
+	if len(b) == 0 {
+		return nil
+	}
+	if b[0] == '"' {
+		var text string
+		if err := json.Unmarshal(b, &text); err != nil {
+			return err
+		}
+		c.texts = append(c.texts, text)
+		return nil
+	}
+	if b[0] != '[' {
 		return nil
 	}
 	var blocks []struct {
-		Type string `json:"type"`
+		Type  string          `json:"type"`
+		Text  string          `json:"text"`
+		Name  string          `json:"name"`
+		Input json.RawMessage `json:"input"`
 	}
 	if err := json.Unmarshal(b, &blocks); err != nil {
 		return err
 	}
 	for _, bl := range blocks {
-		if bl.Type == "tool_result" {
+		switch bl.Type {
+		case "tool_result":
 			c.toolResult = true
+		case "text":
+			c.texts = append(c.texts, bl.Text)
+		case "tool_use":
+			field, ok := editTools[bl.Name]
+			if !ok || len(bl.Input) == 0 {
+				continue
+			}
+			var input map[string]json.RawMessage
+			var path string
+			if json.Unmarshal(bl.Input, &input) == nil && json.Unmarshal(input[field], &path) == nil && path != "" {
+				c.files = append(c.files, path)
+			}
 		}
 	}
 	return nil
@@ -297,6 +338,11 @@ type session struct {
 	costAfter  time.Time
 	lastByLine map[string]int       // model -> line of its latest main assistant record
 	lastSubAt  map[string]time.Time // model -> time of its latest subagent assistant record
+
+	// digest is what the main transcript said; customTitle, set by the
+	// user, wins over the generated aiTitle.
+	digest               scanner.Digest
+	customTitle, aiTitle string
 }
 
 // call is one model call: its latest record's usage.
@@ -396,6 +442,7 @@ func (s *session) readMain(ctx context.Context, path string) error {
 		if r.GitBranch != "" && r.GitBranch != "HEAD" {
 			s.branch = r.GitBranch
 		}
+		s.digestOf(r)
 		switch {
 		case r.prompt():
 			closeTurn()
@@ -419,6 +466,47 @@ func (s *session) readMain(ctx context.Context, path string) error {
 	})
 	closeTurn()
 	return err
+}
+
+// digestOf adds what a main transcript record says to the session's
+// digest: the first typed prompt, assistant texts, edited files, titles.
+func (s *session) digestOf(r *record) {
+	switch r.Type {
+	case "custom-title":
+		if t := strings.TrimSpace(r.CustomTitle); t != "" {
+			s.customTitle = t
+		}
+	case "ai-title":
+		if t := strings.TrimSpace(r.AITitle); t != "" {
+			s.aiTitle = t
+		}
+	}
+	if r.Message == nil {
+		return
+	}
+	c := r.Message.Content
+	switch {
+	case r.prompt():
+		for _, t := range c.texts {
+			if typed(t) {
+				s.digest.SetPrompt(t)
+			}
+		}
+	case r.Type == "assistant" && r.Message.Model != "<synthetic>":
+		for _, t := range c.texts {
+			s.digest.AddText(t)
+		}
+		for _, f := range c.files {
+			s.digest.AddFile(f)
+		}
+	}
+}
+
+// typed reports whether a prompt's text is what the user typed, not a
+// command's output, a reminder or an interruption Claude Code wrote.
+func typed(text string) bool {
+	text = strings.TrimSpace(text)
+	return text != "" && !strings.HasPrefix(text, "<") && !strings.HasPrefix(text, "[Request interrupted")
 }
 
 // readAgent reads a subagent's records: its calls roll into the session's
@@ -457,6 +545,9 @@ func (s *session) report(transcript string) (scanner.SessionReport, error) {
 		Harness: event.HarnessClaude, Session: s.id, Cwd: cwd, StartedAt: s.started,
 		Branch: or(s.branch, s.subBranch), Path: transcript,
 	}
+	d := s.digest
+	d.Title = or(s.customTitle, s.aiTitle)
+	rep.Digest = &d
 	lastOf := map[string]int{}
 	for _, k := range s.order {
 		c := s.calls[k]

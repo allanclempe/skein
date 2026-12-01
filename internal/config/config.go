@@ -43,6 +43,7 @@ type Config struct {
 	Device    Device  `toml:"device"`
 	Tickets   Tickets `toml:"tickets,omitempty"`
 	Resolve   Resolve `toml:"resolve,omitempty"`
+	Summary   Summary `toml:"summary,omitempty"`
 	// Prices overrides the price table per model ([prices."<model>"]).
 	Prices map[string]ModelPrice `toml:"prices,omitempty"`
 	// PricesErr is why Load left out the [prices] overrides, which it does
@@ -119,6 +120,50 @@ func (r Resolve) IgnoredBranches() []string {
 	return r.IgnoreBranches
 }
 
+// Summary configures the handoff summaries written when sessions end
+// (ADR 0020).
+type Summary struct {
+	// Mode is SummaryHeuristic (the default when "") or SummaryOff.
+	Mode string `toml:"mode,omitempty"`
+	// MaxChars caps a summary's length in characters; 0 means
+	// DefaultSummaryMaxChars.
+	MaxChars int `toml:"max_chars,omitempty"`
+	// IdleMinutes is how long a session's transcript must be unchanged
+	// before `skein scan` summarizes it; 0 means DefaultSummaryIdleMinutes.
+	IdleMinutes int `toml:"idle_minutes,omitempty"`
+}
+
+// Summary modes.
+const (
+	SummaryHeuristic = "heuristic"
+	SummaryOff       = "off"
+)
+
+// Summary defaults.
+const (
+	DefaultSummaryMaxChars    = 320
+	DefaultSummaryIdleMinutes = 5
+)
+
+// Enabled reports whether summaries are written.
+func (s Summary) Enabled() bool { return s.Mode != SummaryOff }
+
+// Max returns max_chars, or its default.
+func (s Summary) Max() int {
+	if s.MaxChars <= 0 {
+		return DefaultSummaryMaxChars
+	}
+	return s.MaxChars
+}
+
+// Idle returns idle_minutes, or its default.
+func (s Summary) Idle() int {
+	if s.IdleMinutes <= 0 {
+		return DefaultSummaryIdleMinutes
+	}
+	return s.IdleMinutes
+}
+
 // TicketPrefixes returns the configured prefixes in upper case, each with
 // its tracker.
 func (t Tickets) TicketPrefixes() map[string]string {
@@ -167,6 +212,17 @@ func (cfg *Config) validateSettings() error {
 		if strings.TrimSpace(b) == "" {
 			return errors.New("ignore_branches holds an empty branch name")
 		}
+	}
+	switch cfg.Summary.Mode {
+	case "", SummaryHeuristic, SummaryOff:
+	default:
+		return fmt.Errorf("invalid summary mode %q: use %q or %q", cfg.Summary.Mode, SummaryHeuristic, SummaryOff)
+	}
+	if cfg.Summary.MaxChars < 0 || (cfg.Summary.MaxChars > 0 && cfg.Summary.MaxChars < 40) {
+		return fmt.Errorf("invalid summary max_chars %d: use 40 or more", cfg.Summary.MaxChars)
+	}
+	if cfg.Summary.IdleMinutes < 0 {
+		return fmt.Errorf("invalid summary idle_minutes %d: use 1 or more", cfg.Summary.IdleMinutes)
 	}
 	if cfg.PricesURL != "" {
 		if err := ValidatePricesURL(cfg.PricesURL); err != nil {

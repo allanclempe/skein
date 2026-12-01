@@ -225,6 +225,9 @@ func TestValidateSettings(t *testing.T) {
 		"negative price":       {Prices: map[string]ModelPrice{"claude-opus-5-5": {Output: ptr(-1)}}},
 		"NaN price":            {Prices: map[string]ModelPrice{"claude-opus-5-5": {Input: ptr(math.NaN())}}},
 		"empty price model":    {Prices: map[string]ModelPrice{" ": {Input: ptr(1)}}},
+		"unknown summary mode": {Summary: Summary{Mode: "llm"}},
+		"tiny summary":         {Summary: Summary{MaxChars: 10}},
+		"negative idle":        {Summary: Summary{IdleMinutes: -1}},
 	} {
 		cfg.Device.ID = "laptop-7f3a"
 		if err := cfg.Validate(); err == nil {
@@ -234,6 +237,25 @@ func TestValidateSettings(t *testing.T) {
 }
 
 func ptr(v float64) *float64 { return &v }
+
+func TestSummarySettings(t *testing.T) {
+	var s Summary
+	if !s.Enabled() || s.Max() != 320 || s.Idle() != 5 {
+		t.Errorf("defaults = %v %d %d", s.Enabled(), s.Max(), s.Idle())
+	}
+	home := t.TempDir()
+	data := "[device]\nid = \"laptop-7f3a\"\n\n[summary]\nmode = \"off\"\nmax_chars = 200\nidle_minutes = 10\n"
+	if err := os.WriteFile(Path(home), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Summary.Enabled() || cfg.Summary.Max() != 200 || cfg.Summary.Idle() != 10 {
+		t.Errorf("summary = %+v", cfg.Summary)
+	}
+}
 
 func TestPriceSettings(t *testing.T) {
 	home := t.TempDir()

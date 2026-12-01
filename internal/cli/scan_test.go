@@ -2,12 +2,14 @@ package cli
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/scanner"
 )
@@ -95,6 +97,22 @@ func TestScanNeedsInit(t *testing.T) {
 	}
 }
 
+// age makes every file under dir an hour old, so scan sees its sessions as
+// idle and summarizes them.
+func age(t *testing.T, dir string) {
+	t.Helper()
+	old := time.Now().Add(-time.Hour)
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		return os.Chtimes(p, old, old)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestScanClaudeTranscripts(t *testing.T) {
 	home := initHome(t)
 	// Copied, so the scan cache sees files it can change.
@@ -102,11 +120,14 @@ func TestScanClaudeTranscripts(t *testing.T) {
 	if err := os.CopyFS(dir, os.DirFS("../scanner/claude/testdata/projects")); err != nil {
 		t.Fatal(err)
 	}
+	age(t, dir)
 	res := decodeJSON[scanner.Result](t, mustRun(t, home, "scan", "--source", "claude", "--path", dir, "--json"))
 	// multi, forked, parent (with its two agent files) and stale; ghost
-	// has no conversation. One thread.seen per session.
+	// has no conversation. One thread.seen and, as they are idle, one
+	// summary.written per session.
 	if len(res.Sources) != 1 || res.Sources[0].FilesParsed != 7 || res.Sources[0].Sessions != 4 ||
-		res.Sources[0].ThreadsSeen != 4 || res.Sources[0].UsageReported != 8 || res.Events != 12 {
+		res.Sources[0].ThreadsSeen != 4 || res.Sources[0].UsageReported != 8 || res.Sources[0].SummaryWritten != 4 ||
+		res.Events != 16 {
 		t.Fatalf("scan = %+v", res)
 	}
 	if out := mustRun(t, home, "scan", "--source", "claude", "--path", dir, "--full"); !strings.Contains(out, "Nothing new to record.") {
@@ -137,6 +158,7 @@ func TestScanCodexRollouts(t *testing.T) {
 	if err := os.CopyFS(dir, os.DirFS("../scanner/codex/testdata")); err != nil {
 		t.Fatal(err)
 	}
+	age(t, dir)
 	sessions, archived := filepath.Join(dir, "sessions"), filepath.Join(dir, "archived_sessions")
 	scan := func() scanner.SourceResult {
 		t.Helper()
@@ -178,5 +200,55 @@ func TestScanCodexRollouts(t *testing.T) {
 	}
 	if s := scan(); s.FilesParsed != 2 || s.Sessions != 1 || s.ThreadsSeen != 0 || s.UsageReported != 0 {
 		t.Errorf("with a copy = %+v", s)
+	}
+}
+
+func TestScanSummarizesIdleSessions(t *testing.T) {
+	home := initHome(t)
+	dir := filepath.Join(t.TempDir(), "projects")
+	if err := os.CopyFS(dir, os.DirFS("../scanner/claude/testdata/projects")); err != nil {
+		t.Fatal(err)
+	}
+	scan := func(args ...string) scanner.SourceResult {
+		t.Helper()
+		res := decodeJSON[scanner.Result](t, mustRun(t, home, append([]string{"scan", "--source", "claude", "--path", dir, "--json"}, args...)...))
+		return res.Sources[0]
+	}
+	// Just written: active, so not summarized, and read again next time
+	// (all but ghost.jsonl, which holds no session).
+	if s := scan(); s.SummaryWritten != 0 || s.FilesParsed != 7 {
+		t.Fatalf("active = %+v", s)
+	}
+	if s := scan(); s.SummaryWritten != 0 || s.FilesParsed != 6 || s.UsageReported != 0 {
+		t.Fatalf("still active = %+v", s)
+	}
+	// Idle: summarized once.
+	age(t, dir)
+	if s := scan(); s.SummaryWritten != 4 || s.FilesParsed != 7 {
+		t.Fatalf("idle = %+v", s)
+	}
+	if s := scan(); s.SummaryWritten != 0 || s.FilesParsed != 0 {
+		t.Errorf("rescan = %+v", s)
+	}
+	if s := scan("--full"); s.SummaryWritten != 0 || s.FilesParsed != 7 {
+		t.Errorf("full rescan = %+v", s)
+	}
+	if out := mustRun(t, home, "scan", "--source", "claude", "--path", dir); !strings.Contains(out, "0 summary.written") {
+		t.Errorf("scan = %q", out)
+	}
+
+	// summary mode off writes none.
+	home2 := initHome(t)
+	cfg, err := config.Load(home2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Summary.Mode = config.SummaryOff
+	if err := config.Save(home2, cfg); err != nil {
+		t.Fatal(err)
+	}
+	res := decodeJSON[scanner.Result](t, mustRun(t, home2, "scan", "--source", "claude", "--path", dir, "--json"))
+	if res.Sources[0].SummaryWritten != 0 || res.Sources[0].ThreadsSeen != 4 {
+		t.Errorf("mode off = %+v", res)
 	}
 }
