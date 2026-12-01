@@ -1,0 +1,523 @@
+package scanner
+
+import (
+	"context"
+	"encoding/json"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/allanclempe/skein/internal/config"
+	"github.com/allanclempe/skein/internal/event"
+	"github.com/allanclempe/skein/internal/hlc"
+	"github.com/allanclempe/skein/internal/index"
+	"github.com/allanclempe/skein/internal/store"
+	"github.com/allanclempe/skein/internal/taskid"
+)
+
+const device = "laptop-7f3a"
+
+// mockFile is one input of the mock source: its state on "disk" and the
+// sessions parsing it yields.
+type mockFile struct {
+	size    int64
+	mtime   time.Time
+	reports []SessionReport
+}
+
+type fileInfo struct {
+	name  string
+	size  int64
+	mtime time.Time
+}
+
+func (f fileInfo) Name() string       { return f.name }
+func (f fileInfo) Size() int64        { return f.size }
+func (f fileInfo) Mode() fs.FileMode  { return 0o600 }
+func (f fileInfo) ModTime() time.Time { return f.mtime }
+func (f fileInfo) IsDir() bool        { return false }
+func (f fileInfo) Sys() any           { return nil }
+
+// mockSource is an in-memory file source.
+type mockSource struct {
+	name    string
+	version int
+	files   map[string]*mockFile
+	parses  int
+}
+
+func newMock() *mockSource {
+	return &mockSource{name: "mock", version: 1, files: map[string]*mockFile{}}
+}
+
+func (m *mockSource) Name() string           { return m.name }
+func (m *mockSource) DefaultRoots() []string { return []string{"/mock"} }
+
+func (m *mockSource) Scan(_ context.Context, sc *Scope) error {
+	paths := make([]string, 0, len(m.files))
+	for p := range m.files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		f := m.files[p]
+		info := fileInfo{filepath.Base(p), f.size, f.mtime}
+		if sc.Unchanged(p, info, m.version) {
+			continue
+		}
+		m.parses++
+		for _, r := range f.reports {
+			sc.Report(r)
+		}
+		sc.Parsed(p, info, m.version)
+	}
+	return nil
+}
+
+// set replaces the file at path, as if it was written again.
+func (m *mockSource) set(path string, reports ...SessionReport) {
+	f := m.files[path]
+	if f == nil {
+		f = &mockFile{mtime: time.Unix(1764000000, 0)}
+		m.files[path] = f
+	}
+	f.size++
+	f.mtime = f.mtime.Add(time.Second)
+	f.reports = reports
+}
+
+type fixture struct {
+	t     *testing.T
+	home  string
+	store *store.Store
+	index *index.Index
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	empty := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", empty)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	ctx := context.Background()
+	home := t.TempDir()
+	if _, err := store.InitRepo(ctx, home); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Save(home, &config.Config{Device: config.Device{ID: device}}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ix, err := index.Open(ctx, index.Path(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ix.Close() })
+	return &fixture{t: t, home: home, store: s, index: ix}
+}
+
+// add appends one event and folds it; it returns the event's id and the
+// wall time of its HLC.
+func (f *fixture) add(task string, p event.Payload) (string, time.Time) {
+	f.t.Helper()
+	raw, err := json.Marshal(p)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	ctx := context.Background()
+	b, err := f.store.AppendEvents(ctx, []event.Event{{Type: p.EventType(), Task: task, Data: raw}})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := f.index.Sync(ctx, f.store); err != nil {
+		f.t.Fatal(err)
+	}
+	ts, err := hlc.Parse(b.Events[0].HLC)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	// Keep the next event's wall time distinct, so points can fall
+	// between two segments.
+	time.Sleep(3 * time.Millisecond)
+	return b.Events[0].ID, time.UnixMilli(ts.WallMs)
+}
+
+func (f *fixture) scan(src Source, opts Options) Result {
+	f.t.Helper()
+	res, err := NewRunner(f.store, f.index, f.home).Run(context.Background(), []Source{src}, opts)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return res
+}
+
+func (f *fixture) commits() string {
+	f.t.Helper()
+	out, err := exec.Command("git", "--git-dir", store.RepoPath(f.home), "rev-list", "--count", "--all").Output()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (f *fixture) usage(session string) map[string]index.UsageTotals {
+	f.t.Helper()
+	rows, err := f.index.ThreadUsage(context.Background(), event.HarnessClaude, session)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	out := map[string]index.UsageTotals{}
+	for _, u := range rows {
+		out[u.Segment+"/"+u.Model] = u
+	}
+	return out
+}
+
+var start = time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+
+func report(session string, points ...UsagePoint) SessionReport {
+	return SessionReport{
+		Harness: event.HarnessClaude, Session: session, Cwd: "/work/app", StartedAt: start,
+		Branch: "main", Path: "/mock/" + session + ".jsonl", Usage: points,
+	}
+}
+
+func point(at time.Time, model string, input, output int64) UsagePoint {
+	return UsagePoint{At: at, Model: model, Input: input, Output: output, RuntimeMs: 100}
+}
+
+func TestScanIsIncrementalAndIdempotent(t *testing.T) {
+	f := newFixture(t)
+	m := newMock()
+	cost := 0.25
+	p := point(start.Add(time.Minute), "opus", 10, 5)
+	p.CostUSD = &cost
+	m.set("/mock/s1.jsonl", report("s1", p, point(start.Add(2*time.Minute), "opus", 1, 1), point(start, "haiku", 3, 3)))
+	m.set("/mock/s2.jsonl", report("s2"))
+
+	res := f.scan(m, Options{})
+	if res.Events != 4 || res.Commit == "" || res.Sources[0].FilesParsed != 2 || res.Sources[0].Sessions != 2 ||
+		res.Sources[0].ThreadsSeen != 2 || res.Sources[0].UsageReported != 2 {
+		t.Fatalf("first scan = %+v", res)
+	}
+	u := f.usage("s1")
+	if got := u["/opus"]; got.Input != 11 || got.Output != 6 || got.RuntimeMs != 200 || got.CostUSD == nil || *got.CostUSD != 0.25 {
+		t.Errorf("opus usage = %+v", got)
+	}
+	if got := u["/haiku"]; got.Input != 3 || got.CostUSD != nil {
+		t.Errorf("haiku usage = %+v", got)
+	}
+	th, ok, err := f.index.Thread(context.Background(), event.HarnessClaude, "s1")
+	if err != nil || !ok || !th.StartedAt.Equal(start) || th.Path != "/mock/s1.jsonl" || th.Branch != "main" {
+		t.Errorf("thread = %+v, %v, %v", th, ok, err)
+	}
+	if _, err := os.Stat(filepath.Join(f.home, StateFile)); err != nil {
+		t.Errorf("cache not saved: %v", err)
+	}
+	commits := f.commits()
+
+	// Unchanged inputs: nothing parsed, nothing written.
+	res = f.scan(m, Options{})
+	if res.Events != 0 || res.Commit != "" || res.Sources[0].FilesParsed != 0 || res.Sources[0].FilesUnchanged != 2 || m.parses != 2 {
+		t.Errorf("second scan = %+v, %d parses", res, m.parses)
+	}
+	if c := f.commits(); c != commits {
+		t.Errorf("second scan made commits: %s, was %s", c, commits)
+	}
+
+	// Without the cache, everything is parsed again and nothing written.
+	if err := os.Remove(filepath.Join(f.home, StateFile)); err != nil {
+		t.Fatal(err)
+	}
+	res = f.scan(m, Options{})
+	if res.Events != 0 || res.Sources[0].FilesParsed != 2 || m.parses != 4 {
+		t.Errorf("scan without cache = %+v, %d parses", res, m.parses)
+	}
+	if c := f.commits(); c != commits {
+		t.Errorf("scan without cache made commits: %s, was %s", c, commits)
+	}
+
+	// --full re-parses, and still writes nothing.
+	if res = f.scan(m, Options{Full: true}); res.Events != 0 || res.Sources[0].FilesParsed != 2 {
+		t.Errorf("full scan = %+v", res)
+	}
+
+	// A file that grew is parsed again, and only the key that changed is
+	// reported.
+	m.set("/mock/s1.jsonl", report("s1", p, point(start.Add(2*time.Minute), "opus", 1, 1), point(start, "haiku", 3, 3),
+		point(start.Add(3*time.Minute), "opus", 4, 0)))
+	res = f.scan(m, Options{})
+	if res.Events != 1 || res.Sources[0].UsageReported != 1 || res.Sources[0].ThreadsSeen != 0 || res.Sources[0].FilesParsed != 1 {
+		t.Errorf("scan of a changed file = %+v", res)
+	}
+	if got := f.usage("s1")["/opus"]; got.Input != 15 {
+		t.Errorf("opus usage after the change = %+v", got)
+	}
+
+	// A new parser version re-parses everything.
+	m.version = 2
+	if res = f.scan(m, Options{}); res.Sources[0].FilesParsed != 2 || res.Events != 0 {
+		t.Errorf("scan with a new parser = %+v", res)
+	}
+}
+
+func TestScanDryRunWritesNothing(t *testing.T) {
+	f := newFixture(t)
+	m := newMock()
+	m.set("/mock/s1.jsonl", report("s1", point(start, "opus", 1, 1)))
+	commits := f.commits()
+	res := f.scan(m, Options{DryRun: true})
+	if res.Events != 2 || !res.DryRun || res.Commit != "" {
+		t.Errorf("dry run = %+v", res)
+	}
+	if c := f.commits(); c != commits {
+		t.Errorf("dry run made commits")
+	}
+	if _, err := os.Stat(filepath.Join(f.home, StateFile)); !os.IsNotExist(err) {
+		t.Errorf("dry run saved the cache: %v", err)
+	}
+	if res := f.scan(m, Options{}); res.Events != 2 {
+		t.Errorf("scan after a dry run = %+v", res)
+	}
+}
+
+func TestScanPartitionsUsageIntoSegments(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	m := newMock()
+	a, b := taskid.New(), taskid.New()
+	f.add(a, event.TaskCreatedData{Title: "A"})
+	f.add(b, event.TaskCreatedData{Title: "B"})
+	f.add("", event.ThreadSeenData{Harness: event.HarnessClaude, Session: "s1", Cwd: "/work/app", StartedAt: start,
+		Repo: "github.com/acme/app", Worktree: "/work/app"})
+
+	// Before any segment, everything is unattached.
+	before := time.Now().Add(-time.Hour)
+	m.set("/mock/s1.jsonl", report("s1", point(before, "opus", 1, 0)))
+	if res := f.scan(m, Options{}); res.Events != 2 {
+		t.Fatalf("first scan = %+v", res)
+	}
+
+	segA, atA := f.add(a, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "s1"})
+	segB, atB := f.add(b, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "s1"})
+	m.set("/mock/s1.jsonl", report("s1",
+		point(before, "opus", 1, 0),
+		point(atA, "opus", 10, 0), // at a segment's start: in it
+		point(atA.Add(time.Millisecond), "opus", 20, 0),
+		point(atB.Add(time.Minute), "opus", 100, 0),
+		point(atB.Add(2*time.Minute), "haiku", 1000, 0)))
+	res := f.scan(m, Options{})
+	if res.Events != 3 || res.Sources[0].ThreadsSeen != 0 {
+		t.Errorf("scan with segments = %+v", res)
+	}
+	u := f.usage("s1")
+	if len(u) != 4 || u["/opus"].Input != 1 || u[segA+"/opus"].Input != 30 || u[segB+"/opus"].Input != 100 ||
+		u[segB+"/haiku"].Input != 1000 {
+		t.Errorf("usage = %+v", u)
+	}
+	for task, want := range map[string]int64{a: 30, b: 1100} {
+		rows, err := f.index.TaskUsage(ctx, task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sum int64
+		for _, r := range rows {
+			sum += r.Input
+		}
+		if sum != want {
+			t.Errorf("task usage = %d, want %d", sum, want)
+		}
+	}
+	// The hook's facts are kept: the scan saw nothing new about the thread.
+	th, _, _ := f.index.Thread(ctx, event.HarnessClaude, "s1")
+	if th.Repo != "github.com/acme/app" || th.Worktree != "/work/app" || th.Path != "/mock/s1.jsonl" {
+		t.Errorf("thread = %+v", th)
+	}
+	if res := f.scan(m, Options{Full: true}); res.Events != 0 {
+		t.Errorf("rescan = %+v", res)
+	}
+
+	// Without usage before the first segment, the earlier unattached total
+	// is reported as zero instead of conflicting with the segments'.
+	m.set("/mock/s1.jsonl", report("s1", point(atA, "opus", 31, 0), point(atB.Add(time.Minute), "opus", 100, 0),
+		point(atB.Add(2*time.Minute), "haiku", 1000, 0)))
+	if res := f.scan(m, Options{}); res.Events != 2 {
+		t.Errorf("scan without unattached usage = %+v", res)
+	}
+	u = f.usage("s1")
+	if z := u["/opus"]; z.Input != 0 || z.Output != 0 || z.RuntimeMs != 0 || u[segA+"/opus"].Input != 31 {
+		t.Errorf("usage = %+v", u)
+	}
+	if res := f.scan(m, Options{Full: true}); res.Events != 0 {
+		t.Errorf("rescan = %+v", res)
+	}
+}
+
+func TestScanLeavesUnattachedUsageToRetroactiveSegments(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	m := newMock()
+	a := taskid.New()
+	f.add(a, event.TaskCreatedData{Title: "A"})
+	m.set("/mock/s1.jsonl", report("s1", point(time.Now().Add(-time.Hour), "opus", 7, 0)))
+	f.scan(m, Options{})
+
+	// A retroactive segment adopts the unattached total at fold time; the
+	// usage itself stays on segment "" and a rescan writes nothing.
+	f.add(a, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "s1", Retroactive: true})
+	if res := f.scan(m, Options{Full: true}); res.Events != 0 {
+		t.Errorf("rescan = %+v", res)
+	}
+	rows, err := f.index.TaskUsage(ctx, a)
+	if err != nil || len(rows) != 1 || rows[0].Input != 7 {
+		t.Errorf("task usage = %+v, %v", rows, err)
+	}
+}
+
+func TestScanMergesASessionAcrossInputs(t *testing.T) {
+	f := newFixture(t)
+	m := newMock()
+	later := report("s1", point(start.Add(time.Hour), "opus", 2, 0))
+	later.StartedAt, later.Branch = start.Add(time.Hour), "feat"
+	m.set("/mock/a.jsonl", report("s1", point(start, "opus", 1, 0)))
+	m.set("/mock/b.jsonl", later)
+	res := f.scan(m, Options{})
+	if res.Events != 2 || res.Sources[0].Sessions != 1 {
+		t.Errorf("scan = %+v", res)
+	}
+	th, _, _ := f.index.Thread(context.Background(), event.HarnessClaude, "s1")
+	if !th.StartedAt.Equal(start) || th.Branch != "feat" || f.usage("s1")["/opus"].Input != 3 {
+		t.Errorf("thread = %+v, usage %+v", th, f.usage("s1"))
+	}
+}
+
+func TestScanRejectsBadReports(t *testing.T) {
+	f := newFixture(t)
+	for name, r := range map[string]SessionReport{
+		"harness": {Harness: "vim", Session: "s", Cwd: "/w", StartedAt: start},
+		"cwd":     {Harness: event.HarnessClaude, Session: "s", Cwd: "w", StartedAt: start},
+		"start":   {Harness: event.HarnessClaude, Session: "s", Cwd: "/w"},
+		"model":   {Harness: event.HarnessClaude, Session: "s", Cwd: "/w", StartedAt: start, Usage: []UsagePoint{{At: start}}},
+	} {
+		m := newMock()
+		m.set("/mock/x", r)
+		if _, err := NewRunner(f.store, f.index, f.home).Run(context.Background(), []Source{m}, Options{}); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+func TestCursorStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), StateFile)
+	c, err := LoadCursorStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetFile("codex", "/a", FileState{Size: 1, MtimeNs: 2, ParserVersion: 3})
+	c.SetCursor("other", "db", "row-42")
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("cache file = %v, %v", info, err)
+	}
+	c, err = LoadCursorStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, ok := c.File("codex", "/a"); !ok || f != (FileState{1, 2, 3}) {
+		t.Errorf("file = %+v, %v", f, ok)
+	}
+	if _, ok := c.File("other", "/a"); ok {
+		t.Error("files are not per source")
+	}
+	if got := c.Cursor("other", "db"); got != "row-42" {
+		t.Errorf("cursor = %q", got)
+	}
+
+	// A cache that cannot be read is an empty one.
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err = LoadCursorStore(path); err != nil || c.Cursor("other", "db") != "" {
+		t.Errorf("corrupt cache = %v", err)
+	}
+}
+
+func TestWalkFiles(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.jsonl", "sub/b.jsonl", "c.txt"} {
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache, err := LoadCursorStore(filepath.Join(t.TempDir(), StateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	walk := func() (*Scope, []string) {
+		sc := &Scope{Roots: []string{root, filepath.Join(root, "missing")}, source: "x", cache: cache}
+		var parsed []string
+		err := WalkFiles(context.Background(), sc, 1, func(p string) bool { return strings.HasSuffix(p, ".jsonl") },
+			func(p string) ([]SessionReport, error) {
+				parsed = append(parsed, filepath.Base(p))
+				return []SessionReport{{Session: p}}, nil
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sc, parsed
+	}
+	sc, parsed := walk()
+	if strings.Join(parsed, ",") != "a.jsonl,b.jsonl" || len(sc.reports) != 2 || sc.parsed != 2 {
+		t.Errorf("first walk parsed %v, %d reports", parsed, len(sc.reports))
+	}
+	if sc, parsed = walk(); len(parsed) != 0 || sc.skipped != 2 {
+		t.Errorf("second walk parsed %v, skipped %d", parsed, sc.skipped)
+	}
+}
+
+func TestRegistry(t *testing.T) {
+	r := &Registry{}
+	if got, err := r.Select(nil); err != nil || len(got) != 0 {
+		t.Errorf("empty registry = %v, %v", got, err)
+	}
+	b, a := newMock(), newMock()
+	b.name, a.name = "b", "a"
+	r.Register(b)
+	r.Register(a)
+	if got := r.All(); len(got) != 2 || got[0].Name() != "a" {
+		t.Errorf("All = %v", got)
+	}
+	if got, err := r.Select([]string{"b", "b"}); err != nil || len(got) != 1 || got[0].Name() != "b" {
+		t.Errorf("Select = %v, %v", got, err)
+	}
+	if _, err := r.Select([]string{"nope"}); err == nil || !strings.Contains(err.Error(), "a, b") {
+		t.Errorf("Select unknown = %v", err)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("a duplicate registered")
+		}
+	}()
+	r.Register(newMock())
+	r.Register(newMock())
+}

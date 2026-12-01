@@ -1,0 +1,342 @@
+package scanner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sort"
+
+	"github.com/allanclempe/skein/internal/event"
+	"github.com/allanclempe/skein/internal/hlc"
+	"github.com/allanclempe/skein/internal/index"
+	"github.com/allanclempe/skein/internal/store"
+)
+
+// Options tune one run.
+type Options struct {
+	// Roots replace every source's default roots when set.
+	Roots []string
+	// Full ignores the cache and re-parses every input.
+	Full bool
+	// DryRun computes what would be written and writes nothing: no event,
+	// no cache.
+	DryRun bool
+}
+
+// SourceResult is what a run did for one source.
+type SourceResult struct {
+	Source         string   `json:"source"`
+	Roots          []string `json:"roots"`
+	FilesParsed    int      `json:"files_parsed"`
+	FilesUnchanged int      `json:"files_unchanged"`
+	Sessions       int      `json:"sessions"`
+	ThreadsSeen    int      `json:"thread_seen"`
+	UsageReported  int      `json:"usage_reported"`
+}
+
+// Result is what a run did.
+type Result struct {
+	Sources []SourceResult `json:"sources"`
+	// Events counts the events written, or that would be on a dry run.
+	Events int  `json:"events"`
+	DryRun bool `json:"dry_run"`
+	// Commit is the commit that holds them; empty when nothing was written.
+	Commit string `json:"commit,omitempty"`
+}
+
+// Runner runs sources and records what they find.
+type Runner struct {
+	store *store.Store
+	index *index.Index
+	cache string
+}
+
+// NewRunner returns a runner writing to s, deciding on ix, which it keeps
+// synced, and caching parsed inputs in home's scan-state.json.
+func NewRunner(s *store.Store, ix *index.Index, home string) *Runner {
+	return &Runner{store: s, index: ix, cache: filepath.Join(home, StateFile)}
+}
+
+// session is the merged report of one thread and the source that read it.
+type session struct {
+	source int
+	SessionReport
+}
+
+// Run scans sources and records what the log is missing, in one batch:
+// thread.seen for a thread that is new or whose facts changed, and
+// usage.reported for every (segment, model) whose cumulative totals differ
+// from the index's. Usage points are partitioned into the thread's
+// segments by time: a point belongs to the latest segment.started at or
+// before it, and to segment "" (unattached) before the first. The decision
+// is taken under the store lock on the latest log, so a rerun over the same
+// inputs writes nothing. The cache is saved once the batch is written.
+func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Result, error) {
+	res := Result{DryRun: opts.DryRun, Sources: make([]SourceResult, len(sources))}
+	cache, err := LoadCursorStore(r.cache)
+	if err != nil {
+		return res, err
+	}
+
+	var sessions []session
+	byKey := map[[2]string]int{}
+	for i, src := range sources {
+		roots := opts.Roots
+		if len(roots) == 0 {
+			roots = src.DefaultRoots()
+		}
+		sc := &Scope{Roots: roots, source: src.Name(), full: opts.Full, cache: cache}
+		if err := src.Scan(ctx, sc); err != nil {
+			return res, fmt.Errorf("scan %s: %w", src.Name(), err)
+		}
+		res.Sources[i] = SourceResult{Source: src.Name(), Roots: roots, FilesParsed: sc.parsed, FilesUnchanged: sc.skipped}
+		for _, rep := range sc.reports {
+			if err := checkReport(rep); err != nil {
+				return res, fmt.Errorf("scan %s: %w", src.Name(), err)
+			}
+			k := [2]string{rep.Harness, rep.Session}
+			if j, ok := byKey[k]; ok {
+				sessions[j].SessionReport = merge(sessions[j].SessionReport, rep)
+				continue
+			}
+			byKey[k] = len(sessions)
+			sessions = append(sessions, session{source: i, SessionReport: rep})
+			res.Sources[i].Sessions++
+		}
+	}
+
+	build := func(clock *hlc.Clock) ([]event.Event, error) {
+		for i := range res.Sources {
+			res.Sources[i].ThreadsSeen, res.Sources[i].UsageReported = 0, 0
+		}
+		var events []event.Event
+		for _, s := range sessions {
+			evs, seen, usage, err := r.sessionEvents(ctx, clock, s.SessionReport)
+			if err != nil {
+				return nil, err
+			}
+			events = append(events, evs...)
+			res.Sources[s.source].ThreadsSeen += seen
+			res.Sources[s.source].UsageReported += usage
+		}
+		return events, nil
+	}
+
+	if opts.DryRun {
+		if _, err := r.index.Sync(ctx, r.store); err != nil {
+			return res, err
+		}
+		events, err := build(hlc.New(r.store.Device()))
+		res.Events = len(events)
+		return res, err
+	}
+
+	batch, err := r.store.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+		if _, err := r.index.SyncLocked(ctx, r.store, clock); err != nil {
+			return nil, err
+		}
+		return build(clock)
+	})
+	if err != nil {
+		return res, err
+	}
+	res.Events, res.Commit = len(batch.Events), batch.Commit
+	if res.Events > 0 {
+		if _, err := r.index.Sync(ctx, r.store); err != nil {
+			return res, fmt.Errorf("events written, but the index was not updated (run skein reindex): %w", err)
+		}
+	}
+	return res, cache.Save()
+}
+
+// checkReport rejects a report that could not become valid events.
+func checkReport(rep SessionReport) error {
+	switch {
+	case !event.KnownHarness(rep.Harness):
+		return fmt.Errorf("session %q: unknown harness %q", rep.Session, rep.Harness)
+	case rep.Session == "":
+		return errors.New("a session without an id")
+	case rep.Cwd == "" || !filepath.IsAbs(rep.Cwd):
+		return fmt.Errorf("session %s: cwd %q is not absolute", rep.Session, rep.Cwd)
+	case rep.StartedAt.IsZero():
+		return fmt.Errorf("session %s: no start time", rep.Session)
+	}
+	for _, p := range rep.Usage {
+		if p.Model == "" {
+			return fmt.Errorf("session %s: usage without a model", rep.Session)
+		}
+	}
+	return nil
+}
+
+// merge folds b, read later, into a: one session spread over several
+// inputs. Usage adds up; the start is the earliest; other facts are b's
+// where it has them.
+func merge(a, b SessionReport) SessionReport {
+	if b.StartedAt.Before(a.StartedAt) {
+		a.StartedAt = b.StartedAt
+	}
+	a.Cwd = b.Cwd
+	a.Branch = or(b.Branch, a.Branch)
+	a.Path = or(b.Path, a.Path)
+	a.Repo = or(b.Repo, a.Repo)
+	a.Worktree = or(b.Worktree, a.Worktree)
+	a.Usage = append(append([]UsagePoint(nil), a.Usage...), b.Usage...)
+	return a
+}
+
+func or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// sessionEvents builds the events rep adds to the index's state of its
+// thread, and how many of them are thread.seen and usage.reported.
+func (r *Runner) sessionEvents(ctx context.Context, clock *hlc.Clock, rep SessionReport) (events []event.Event, seen, usage int, err error) {
+	add := func(p event.Payload) error {
+		e, err := event.New(clock, p.EventType(), "", p)
+		if err == nil {
+			events = append(events, e)
+		}
+		return err
+	}
+
+	if next, changed, err := r.threadSeen(ctx, rep); err != nil {
+		return nil, 0, 0, err
+	} else if changed {
+		if err := add(next); err != nil {
+			return nil, 0, 0, err
+		}
+		seen++
+	}
+
+	segments, err := r.index.ThreadSegments(ctx, rep.Harness, rep.Session)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	have, err := r.index.ThreadUsage(ctx, rep.Harness, rep.Session)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	want, err := partition(rep.Usage, segments)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	folded := map[usageKey]index.UsageTotals{}
+	for _, u := range have {
+		k := usageKey{u.Segment, u.Model}
+		folded[k] = u
+		// A key the transcript no longer puts usage in (a segment that
+		// arrived since moved it elsewhere) is reported as zero, so the
+		// thread's totals stay what the transcript says.
+		if _, ok := want[k]; !ok {
+			want[k] = index.UsageTotals{Segment: u.Segment, Model: u.Model}
+		}
+	}
+	keys := make([]usageKey, 0, len(want))
+	for k := range want {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].segment != keys[j].segment {
+			return keys[i].segment < keys[j].segment
+		}
+		return keys[i].model < keys[j].model
+	})
+	for _, k := range keys {
+		w := want[k]
+		if f, ok := folded[k]; ok && sameTotals(f, w) {
+			continue
+		}
+		if err := add(event.UsageReportedData{
+			Harness: rep.Harness, Session: rep.Session, Segment: w.Segment, Model: w.Model,
+			Input: w.Input, Output: w.Output, CacheRead: w.CacheRead, CacheWrite: w.CacheWrite,
+			CacheWrite1h: w.CacheWrite1h, RuntimeMs: w.RuntimeMs, CostUSD: w.CostUSD,
+		}); err != nil {
+			return nil, 0, 0, err
+		}
+		usage++
+	}
+	return events, seen, usage, nil
+}
+
+// threadSeen merges rep into the index's facts about its thread: the
+// earliest start, and rep's other facts where it has them, so what a hook
+// recorded (repo, worktree) is kept. changed is false when that is what
+// the index holds.
+func (r *Runner) threadSeen(ctx context.Context, rep SessionReport) (next event.ThreadSeenData, changed bool, err error) {
+	th, ok, err := r.index.Thread(ctx, rep.Harness, rep.Session)
+	if err != nil {
+		return next, false, err
+	}
+	start := rep.StartedAt.UTC()
+	if ok && !th.StartedAt.IsZero() && th.StartedAt.Before(start) {
+		start = th.StartedAt.UTC()
+	}
+	next = event.ThreadSeenData{
+		Harness: rep.Harness, Session: rep.Session, StartedAt: start,
+		Cwd: or(rep.Cwd, th.Cwd), Branch: or(rep.Branch, th.Branch), Path: or(rep.Path, th.Path),
+		Repo: or(rep.Repo, th.Repo), Worktree: or(rep.Worktree, th.Worktree),
+	}
+	changed = !ok || !th.StartedAt.Equal(start) || th.Cwd != next.Cwd || th.Branch != next.Branch ||
+		th.Path != next.Path || th.Repo != next.Repo || th.Worktree != next.Worktree
+	return next, changed, nil
+}
+
+type usageKey struct{ segment, model string }
+
+// partition sums points into cumulative totals per (segment, model): a
+// point belongs to the latest segment that started at or before it, by the
+// wall time of its HLC, and to "" before the first. Points are summed in
+// time order so the totals, costs included, are the same on every run.
+func partition(points []UsagePoint, segments []index.Segment) (map[usageKey]index.UsageTotals, error) {
+	starts := make([]int64, len(segments))
+	for i, s := range segments {
+		ts, err := hlc.Parse(s.HLC)
+		if err != nil {
+			return nil, fmt.Errorf("segment %s: %w", s.ID, err)
+		}
+		starts[i] = ts.WallMs
+	}
+	sorted := append([]UsagePoint(nil), points...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].At.Before(sorted[j].At) })
+
+	out := map[usageKey]index.UsageTotals{}
+	for _, p := range sorted {
+		seg := ""
+		at := p.At.UnixMilli()
+		// segments are sorted by HLC, so their wall times ascend.
+		if i := sort.Search(len(starts), func(i int) bool { return starts[i] > at }); i > 0 {
+			seg = segments[i-1].ID
+		}
+		k := usageKey{seg, p.Model}
+		t := out[k]
+		t.Segment, t.Model = seg, p.Model
+		t.Input += p.Input
+		t.Output += p.Output
+		t.CacheRead += p.CacheRead
+		t.CacheWrite += p.CacheWrite
+		t.CacheWrite1h += p.CacheWrite1h
+		t.RuntimeMs += p.RuntimeMs
+		if p.CostUSD != nil {
+			c := *p.CostUSD
+			if t.CostUSD != nil {
+				c += *t.CostUSD
+			}
+			t.CostUSD = &c
+		}
+		out[k] = t
+	}
+	return out, nil
+}
+
+func sameTotals(a, b index.UsageTotals) bool {
+	if (a.CostUSD == nil) != (b.CostUSD == nil) || (a.CostUSD != nil && *a.CostUSD != *b.CostUSD) {
+		return false
+	}
+	a.CostUSD, b.CostUSD = nil, nil
+	return a == b
+}

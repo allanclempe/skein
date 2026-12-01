@@ -360,3 +360,56 @@ func query[T any](ctx context.Context, q queryer, what, sqlText string, args []a
 	}
 	return out, nil
 }
+
+// Segment is one segment.started of a thread.
+type Segment struct {
+	ID          string // id of the segment.started event
+	Task        string
+	Retroactive bool
+	HLC         string
+}
+
+// ThreadSegments returns every segment of the thread (harness, session),
+// oldest first by HLC.
+func (ix *Index) ThreadSegments(ctx context.Context, harness, session string) ([]Segment, error) {
+	return query(ctx, ix.db, "thread segments",
+		`SELECT id, task, retroactive, hlc FROM segments WHERE harness = ? AND session = ? ORDER BY hlc`,
+		[]any{harness, session}, func(r *sql.Rows) (Segment, error) {
+			var s Segment
+			err := r.Scan(&s.ID, &s.Task, &s.Retroactive, &s.HLC)
+			return s, err
+		})
+}
+
+// UsageTotals is the latest cumulative usage.reported of one
+// (harness, session, segment, model), as folded.
+type UsageTotals struct {
+	Segment      string // "" for unattached usage
+	Model        string
+	Input        int64
+	Output       int64
+	CacheRead    int64
+	CacheWrite   int64
+	CacheWrite1h int64
+	RuntimeMs    int64
+	CostUSD      *float64 // nil when the harness reported none
+}
+
+// ThreadUsage returns the thread's folded usage rows, one per segment and
+// model, as reported: unattached usage keeps segment "" whatever adopts it.
+func (ix *Index) ThreadUsage(ctx context.Context, harness, session string) ([]UsageTotals, error) {
+	return query(ctx, ix.db, "thread usage",
+		`SELECT segment_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+			cache_write_1h_tokens, runtime_ms, cost_usd
+		FROM usage WHERE harness = ? AND session = ? ORDER BY segment_id, model`,
+		[]any{harness, session}, func(r *sql.Rows) (UsageTotals, error) {
+			var u UsageTotals
+			var cost sql.NullFloat64
+			err := r.Scan(&u.Segment, &u.Model, &u.Input, &u.Output, &u.CacheRead, &u.CacheWrite,
+				&u.CacheWrite1h, &u.RuntimeMs, &cost)
+			if cost.Valid {
+				u.CostUSD = &cost.Float64
+			}
+			return u, err
+		})
+}

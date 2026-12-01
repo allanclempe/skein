@@ -81,6 +81,8 @@ Hooks run `skein resolve --harness claude --session <id>` (`--cwd` and `--branch
 
 `--read-only` resolves without writing anything.
 
+`skein scan` backfills sessions the hooks missed from the transcripts harnesses leave on disk: threads they never saw and usage totals that changed, in one batch. Files unchanged since the last scan are skipped (`~/.skein/scan-state.json`, a local cache); `--full` re-parses everything, `--source` and `--path` narrow what is read, `--dry-run` writes nothing. Running it again records nothing new. Harness parsers are added separately; until one is, `skein scan` says there is nothing to scan.
+
 `skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
 
 ## The model in one picture

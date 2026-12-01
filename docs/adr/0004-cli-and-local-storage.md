@@ -22,6 +22,7 @@ skein is one binary used by people (CLI), by harness hooks that fire on every se
 | `store.lock` | lock file serialising writers |
 | `hlc` | persisted HLC watermark |
 | `index.db` | derived SQLite index; deletable, rebuilt from the log |
+| `scan-state.json` | `skein scan`'s cache of parsed inputs; local, never synced, deletable ([ADR 0011](0011-transcript-scanner.md)) |
 
 The same single root is used on every OS; skein does not split config, data and state across XDG or platform-specific directories.
 

@@ -77,6 +77,8 @@ v0.1 is the first contract that store, index, CLI, scanners, hooks and sync buil
 | `runtime_ms` | active agent time for this segment and model, in milliseconds (time the agent spent working, not wall time the session was open) |
 | `cost_usd` | cost in USD, only when the harness itself reports it; absent otherwise |
 
+A writer reports a key only when its totals differ from what the log already holds for it, so rereading the same transcript writes nothing.
+
 Cost estimates are computed at read time from the current price table and are never written into events: an estimate frozen into an immutable, synced log would stay wrong after the table is fixed.
 
 ## Fold rules
