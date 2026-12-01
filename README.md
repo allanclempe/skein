@@ -11,6 +11,32 @@
 
 > Status: early design. Nothing usable yet. See [docs/concept.md](docs/concept.md).
 
+## Install
+
+Releases publish binaries for macOS, Linux and Windows on `amd64` and `arm64`.
+
+On macOS or Linux, the install script downloads the latest release, checks its SHA-256 checksum and installs `skein` into `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/allanclempe/skein/main/scripts/install.sh | sh
+```
+
+Set `SKEIN_VERSION` (e.g. `v0.1.0`) to pin a release and `SKEIN_INSTALL_DIR` to install elsewhere:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/allanclempe/skein/main/scripts/install.sh | SKEIN_VERSION=v0.1.0 SKEIN_INSTALL_DIR=/usr/local/bin sh
+```
+
+With Go 1.27+ (any OS):
+
+```bash
+go install github.com/allanclempe/skein/cmd/skein@latest
+```
+
+On Windows without Go, download `skein_windows_<arch>.zip` from the [releases page](https://github.com/allanclempe/skein/releases) and put `skein.exe` on your `PATH`.
+
+Check the install with `skein version`.
+
 ## The model in one picture
 
 ```
@@ -26,6 +52,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [Concept and developer workflow](docs/concept.md)
 - [ADR 0001: Go as the implementation language](docs/adr/0001-language-go.md)
 - [ADR 0002: Sync over git refs](docs/adr/0002-git-sync.md)
+- [ADR 0003: Releases and install paths](docs/adr/0003-releases.md)
 - [Event log spec (draft)](docs/spec/events.md)
 
 ## Development
@@ -37,3 +64,9 @@ make build   # builds ./bin/skein
 make test
 make lint    # go vet
 ```
+
+Releases are cut by pushing a `v*` tag; see [ADR 0003](docs/adr/0003-releases.md). Check the GoReleaser config locally with `goreleaser check` and `goreleaser release --snapshot --clean`.
+
+## License
+
+[MIT](LICENSE)
