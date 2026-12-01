@@ -56,7 +56,7 @@ and the estimated and unknown flags, whatever --by says.`,
 				}
 				co.Since = time.Now().Add(-d)
 			}
-			return withTasks(cmd, opts, func(ctx context.Context, s *task.Service) error {
+			return withPricedTasks(cmd, opts, func(ctx context.Context, s *task.Service) error {
 				rep, err := s.Cost(ctx, co)
 				if err != nil {
 					return err

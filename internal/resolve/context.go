@@ -31,6 +31,10 @@ type Report struct {
 	// Context is the one or two lines a hook shows the agent; empty when
 	// no task is resolved.
 	Context string `json:"context"`
+	// PricingError says why the price table could not be loaded in full;
+	// costs were then estimated from the built-in snapshot, or not at all.
+	// Resolve never fails over it (ADR 0015).
+	PricingError string `json:"pricing_error,omitempty"`
 }
 
 // TaskSummary is a task at a glance.

@@ -5,12 +5,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/event"
+	"github.com/allanclempe/skein/internal/pricing"
 	"github.com/allanclempe/skein/internal/store"
 )
 
@@ -194,5 +196,84 @@ func TestParseSince(t *testing.T) {
 		if _, err := parseSince(in); err == nil {
 			t.Errorf("parseSince(%q) succeeded", in)
 		}
+	}
+}
+
+// A broken price table never fails a command that shows cost, or the
+// hooks: it falls back to the embedded snapshot (ADR 0015).
+func TestBrokenPricesDegrade(t *testing.T) {
+	for name, breakIt := range map[string]func(t *testing.T, home string){
+		"corrupt prices.json": func(t *testing.T, home string) {
+			if err := os.WriteFile(filepath.Join(home, pricing.FileName), []byte(`{"models": {"gpt-5": {"input": -1`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"invalid override": func(t *testing.T, home string) {
+			appendConfig(t, home, "\n[prices.gpt-5]\ninput = -1\n")
+		},
+		"override of the wrong type": func(t *testing.T, home string) {
+			appendConfig(t, home, "\n[prices.gpt-5]\ninput = \"cheap\"\n")
+		},
+		"override lacking a price": func(t *testing.T, home string) {
+			appendConfig(t, home, "\n[prices.brand-new-model]\noutput = 2\n")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := initHome(t)
+			const task = "01JDW8H2C5E9QK7M3T1V6R4XNA"
+			appendEvents(t, home,
+				newEvent(t, task, event.TaskCreatedData{Title: "Invoice export"}),
+				newEvent(t, task, event.SegmentStartedData{Harness: "codex", Session: "s1", Retroactive: true}),
+				newEvent(t, "", event.UsageReportedData{Harness: "codex", Session: "s1", Model: "gpt-5", Input: 1_000_000, Output: 100_000}),
+				newEvent(t, "", event.UsageReportedData{Harness: "codex", Session: "s1", Model: "gpt-7-nova", Input: 10}),
+			)
+			breakIt(t, home)
+
+			// Estimates come from the embedded snapshot: gpt-5 1.25 + 1.00.
+			for _, args := range [][]string{{"show", task}, {"list"}, {"cost"}} {
+				r := run(t, home, args...)
+				if r.code != 0 || !strings.Contains(r.stdout, "~$2.25 + ?") {
+					t.Errorf("%v = %d, stdout %q, stderr %q", args, r.code, r.stdout, r.stderr)
+				}
+				if strings.Count(r.stderr, "skein: warning:") != 1 || !strings.Contains(r.stderr, "built-in price table") {
+					t.Errorf("%v warning = %q, want one", args, r.stderr)
+				}
+			}
+
+			// Hooks stay silent; the JSON says what went wrong.
+			r := run(t, home, "resolve", "--cwd", t.TempDir(), "--harness", "codex", "--session", "s1", "--read-only")
+			if r.code != 0 || r.stderr != "" {
+				t.Fatalf("resolve = %d, stderr %q", r.code, r.stderr)
+			}
+			rep := decodeJSON[struct {
+				Context      string `json:"context"`
+				PricingError string `json:"pricing_error"`
+			}](t, r.stdout)
+			if !strings.Contains(rep.Context, "~$2.25 + ? so far") || rep.PricingError == "" {
+				t.Errorf("resolve = %+v", rep)
+			}
+			r = run(t, home, "resolve", "--cwd", t.TempDir(), "--harness", "codex", "--session", "s1", "--read-only", "--format", "context")
+			if r.code != 0 || r.stderr != "" || !strings.Contains(r.stdout, "~$2.25 + ? so far") {
+				t.Errorf("resolve --format context = %d, %q, stderr %q", r.code, r.stdout, r.stderr)
+			}
+
+			// The prices commands stay strict.
+			for _, args := range [][]string{{"prices", "list"}, {"prices", "show", "gpt-5"}} {
+				if r := run(t, home, args...); r.code == 0 {
+					t.Errorf("%v succeeded with a broken price table", args)
+				}
+			}
+		})
+	}
+}
+
+func appendConfig(t *testing.T, home, extra string) {
+	t.Helper()
+	raw, err := os.ReadFile(config.Path(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config.Path(home), append(raw, []byte(extra)...), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

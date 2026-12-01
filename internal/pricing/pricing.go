@@ -180,6 +180,21 @@ func Load(home string, overrides map[string]config.ModelPrice) (*Table, error) {
 	return t, nil
 }
 
+// LoadEmbedded builds the table from the embedded snapshot alone: the
+// fallback when prices.json or an override cannot be loaded, so reads that
+// show cost keep working (ADR 0015).
+func LoadEmbedded() (*Table, error) {
+	emb, err := Embedded()
+	if err != nil {
+		return nil, err
+	}
+	t := &Table{entries: make(map[string]Entry, len(emb.Models)), Embedded: emb}
+	for model, p := range emb.Models {
+		t.entries[model] = Entry{Model: model, Price: p, Origin: OriginEmbedded}
+	}
+	return t, nil
+}
+
 func set(dst *float64, v *float64) {
 	if v != nil {
 		*dst = *v

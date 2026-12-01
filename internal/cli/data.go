@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/index"
@@ -37,20 +38,44 @@ func openData(ctx context.Context, opts *options) (*data, error) {
 
 func (d *data) Close() error { return d.index.Close() }
 
-// tasks returns the task service over d, estimating the cost of usage
-// harnesses reported none for from the price table (ADR 0014), loaded on
-// every call so a price added to config.toml or fetched by
+// tasks returns the task service over d, without cost estimates.
+func (d *data) tasks() *task.Service { return task.New(d.store, d.index) }
+
+// pricedTasks returns the task service over d, estimating the cost of
+// usage harnesses reported none for from the price table (ADR 0014), loaded
+// on every call so a price added to config.toml or fetched by
 // `skein prices update` applies straight away.
-func (d *data) tasks() (*task.Service, error) {
+//
+// A broken prices.json or [prices] override never fails it (ADR 0015):
+// warning then says what was ignored, and estimates come from the embedded
+// snapshot alone, or are left unknown when even that cannot be loaded.
+func (d *data) pricedTasks() (s *task.Service, warning error, err error) {
 	cfg, err := config.Load(d.home)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	prices, err := pricing.Load(d.home, cfg.Prices)
+	s = d.tasks()
+	prices, warning := loadPricesLeniently(d.home, cfg)
+	if prices != nil {
+		s.Estimate = task.TableEstimator(prices)
+	}
+	return s, warning, nil
+}
+
+// loadPricesLeniently loads the full price table, else the embedded
+// snapshot, else none; warning says why it fell back.
+func loadPricesLeniently(home string, cfg *config.Config) (*pricing.Table, error) {
+	warning := cfg.PricesErr
+	if warning == nil {
+		prices, err := pricing.Load(home, cfg.Prices)
+		if err == nil {
+			return prices, nil
+		}
+		warning = err
+	}
+	prices, err := pricing.LoadEmbedded()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w; the built-in price table cannot be read either (%v), so costs without a reported price show as ?", warning, err)
 	}
-	s := task.New(d.store, d.index)
-	s.Estimate = task.TableEstimator(prices)
-	return s, nil
+	return prices, fmt.Errorf("%w; estimating from the built-in price table only", warning)
 }

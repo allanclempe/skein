@@ -37,9 +37,25 @@ func withTasks(cmd *cobra.Command, opts *options, fn func(context.Context, *task
 		return err
 	}
 	defer d.Close()
-	s, err := d.tasks()
+	return explain(fn(ctx, d.tasks()))
+}
+
+// withPricedTasks is withTasks for commands that show cost: the service
+// estimates cost from the price table. A price table that cannot be loaded
+// is a warning on stderr, not an error (ADR 0015).
+func withPricedTasks(cmd *cobra.Command, opts *options, fn func(context.Context, *task.Service) error) error {
+	ctx := cmd.Context()
+	d, err := openData(ctx, opts)
 	if err != nil {
 		return err
+	}
+	defer d.Close()
+	s, warning, err := d.pricedTasks()
+	if err != nil {
+		return err
+	}
+	if warning != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "skein: warning: %v\n", warning)
 	}
 	return explain(fn(ctx, s))
 }
@@ -123,7 +139,7 @@ lists the matches best first.`,
 			if lo.Limit < 0 {
 				return fmt.Errorf("--limit must be 0 or more")
 			}
-			return withTasks(cmd, opts, func(ctx context.Context, s *task.Service) error {
+			return withPricedTasks(cmd, opts, func(ctx context.Context, s *task.Service) error {
 				tasks, err := s.List(ctx, lo)
 				if err != nil {
 					return err
@@ -177,7 +193,7 @@ short id, in either case. When a suffix matches several tasks, show lists
 them.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withTasks(cmd, opts, func(ctx context.Context, s *task.Service) error {
+			return withPricedTasks(cmd, opts, func(ctx context.Context, s *task.Service) error {
 				d, err := s.Show(ctx, args[0])
 				if err != nil {
 					return err

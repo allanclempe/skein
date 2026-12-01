@@ -45,6 +45,10 @@ type Config struct {
 	Resolve   Resolve `toml:"resolve,omitempty"`
 	// Prices overrides the price table per model ([prices."<model>"]).
 	Prices map[string]ModelPrice `toml:"prices,omitempty"`
+	// PricesErr is why Load left out the [prices] overrides, which it does
+	// rather than fail, so a bad price never stops the commands that only
+	// read costs, or the hooks (ADR 0015); nil when they are valid.
+	PricesErr error `toml:"-"`
 }
 
 // DefaultPricesURL is LiteLLM's price list, the default source of
@@ -130,8 +134,18 @@ var (
 	providerPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 )
 
-// Validate reports the first invalid setting in cfg.
+// Validate reports the first invalid setting in cfg, price overrides
+// included.
 func (cfg *Config) Validate() error {
+	if err := cfg.validateSettings(); err != nil {
+		return err
+	}
+	return cfg.ValidatePrices()
+}
+
+// validateSettings reports the first invalid setting in cfg but the price
+// overrides.
+func (cfg *Config) validateSettings() error {
 	if err := ValidateDeviceID(cfg.Device.ID); err != nil {
 		return err
 	}
@@ -159,6 +173,11 @@ func (cfg *Config) Validate() error {
 			return err
 		}
 	}
+	return nil
+}
+
+// ValidatePrices reports the first invalid price override in cfg.
+func (cfg *Config) ValidatePrices() error {
 	for model, p := range cfg.Prices {
 		if strings.TrimSpace(model) == "" {
 			return errors.New("prices holds an empty model name")
@@ -218,23 +237,67 @@ func EnsureHome(home string) error {
 // Load reads config.toml from home. It returns an error wrapping
 // ErrNotInitialized when the file does not exist, and an error when the
 // device id or another setting is invalid. Unknown keys are ignored.
+//
+// Invalid [prices] overrides, values of the wrong type included, do not fail
+// it: they are left out and PricesErr says why.
 func Load(home string) (*Config, error) {
-	var cfg Config
-	if _, err := toml.DecodeFile(Path(home), &cfg); err != nil {
+	raw, err := os.ReadFile(Path(home))
+	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("%w in %s", ErrNotInitialized, home)
 		}
 		return nil, fmt.Errorf("read %s: %w", Path(home), err)
 	}
-	if err := cfg.Validate(); err != nil {
+	var cfg Config
+	if _, err := toml.Decode(string(raw), &cfg); err != nil {
+		cfg, err = decodeWithoutPrices(raw, err)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", Path(home), err)
+		}
+	}
+	if err := cfg.validateSettings(); err != nil {
 		return nil, fmt.Errorf("%s: %w", Path(home), err)
 	}
+	if cfg.PricesErr == nil {
+		cfg.PricesErr = cfg.ValidatePrices()
+	}
+	if cfg.PricesErr != nil {
+		cfg.PricesErr = fmt.Errorf("%s: [prices]: %w", Path(home), cfg.PricesErr)
+		cfg.Prices = nil
+	}
 	return &cfg, nil
+}
+
+// decodeWithoutPrices decodes raw, which failed to decode with decodeErr,
+// again without its prices table. It succeeds only when the table was the
+// problem, recording decodeErr as PricesErr.
+func decodeWithoutPrices(raw []byte, decodeErr error) (Config, error) {
+	var doc map[string]any
+	if _, err := toml.Decode(string(raw), &doc); err != nil {
+		return Config{}, decodeErr
+	}
+	if _, ok := doc["prices"]; !ok {
+		return Config{}, decodeErr
+	}
+	delete(doc, "prices")
+	rest, err := toml.Marshal(doc)
+	if err != nil {
+		return Config{}, decodeErr
+	}
+	var cfg Config
+	if _, err := toml.Decode(string(rest), &cfg); err != nil {
+		return Config{}, decodeErr
+	}
+	cfg.PricesErr = decodeErr
+	return cfg, nil
 }
 
 // Save writes cfg to config.toml in home atomically (temporary file, then
 // rename) with mode 0600, creating home when needed.
 func Save(home string, cfg *Config) error {
+	if cfg.PricesErr != nil {
+		return fmt.Errorf("not saving a config whose price overrides were left out: %w", cfg.PricesErr)
+	}
 	if err := cfg.Validate(); err != nil {
 		return err
 	}

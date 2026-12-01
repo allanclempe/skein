@@ -73,13 +73,17 @@ line, nothing when the session is unattached. --read-only records nothing.`,
 			if err != nil {
 				return err
 			}
-			tasks, err := d.tasks()
+			// Hooks fail open: a broken price table only shows in the JSON.
+			tasks, pricingErr, err := d.pricedTasks()
 			if err != nil {
 				return err
 			}
 			report, err := resolve.NewReport(ctx, tasks, d.index, in, res, recorded)
 			if err != nil {
 				return err
+			}
+			if pricingErr != nil {
+				report.PricingError = pricingErr.Error()
 			}
 			if format == "json" {
 				return writeJSON(cmd.OutOrStdout(), report)

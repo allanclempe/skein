@@ -207,3 +207,14 @@ func TestLoadRejectsBadFetchedTable(t *testing.T) {
 		t.Error("Load accepted a corrupt prices.json")
 	}
 }
+
+func TestLoadEmbedded(t *testing.T) {
+	tbl, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, ok := tbl.Lookup("gpt-5")
+	if !ok || e.Origin != OriginEmbedded || tbl.Fetched != nil || len(tbl.Entries()) == 0 {
+		t.Errorf("embedded table: gpt-5 = %+v, %v", e, ok)
+	}
+}

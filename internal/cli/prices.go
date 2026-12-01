@@ -35,6 +35,9 @@ func loadPrices(opts *options) (*pricing.Table, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.PricesErr != nil {
+		return nil, cfg.PricesErr
+	}
 	return pricing.Load(home, cfg.Prices)
 }
 
@@ -78,6 +81,9 @@ as it is. A list with a negative price is rejected.`,
 			res, err := pricing.Update(cmd.Context(), nil, home, url, time.Now())
 			if err != nil {
 				return err
+			}
+			if cfg.PricesErr != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "skein: warning: %v\n", cfg.PricesErr)
 			}
 			out := cmd.OutOrStdout()
 			if jsonOut {

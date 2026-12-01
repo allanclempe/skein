@@ -293,3 +293,41 @@ cache_write_1h = 0
 		t.Errorf("round trip = %+v, %v", again, err)
 	}
 }
+
+func TestLoadLeavesOutBadPrices(t *testing.T) {
+	for name, prices := range map[string]string{
+		"negative price": "[prices.my-model]\ninput = -1\noutput = 2\n",
+		"wrong type":     "[prices.my-model]\ninput = \"cheap\"\noutput = 2\n",
+		"not a table":    "[prices]\nmy-model = 3\n",
+	} {
+		home := t.TempDir()
+		if err := Save(home, &Config{Device: Device{ID: "laptop-7f3a"}, PricesURL: "https://mirror.example.com/p.json"}); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(Path(home))
+		if err := os.WriteFile(Path(home), append(raw, []byte("\n"+prices)...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(home)
+		if err != nil {
+			t.Errorf("%s: Load = %v, want the prices left out", name, err)
+			continue
+		}
+		if cfg.PricesErr == nil || !strings.Contains(cfg.PricesErr.Error(), "[prices]") || cfg.Prices != nil ||
+			cfg.Device.ID != "laptop-7f3a" || cfg.PricesURL != "https://mirror.example.com/p.json" {
+			t.Errorf("%s: Load = %+v", name, cfg)
+		}
+		if err := Save(home, cfg); err == nil {
+			t.Errorf("%s: Save of a config with its prices left out succeeded", name)
+		}
+	}
+
+	// A file that is broken outside [prices] still fails.
+	home := t.TempDir()
+	if err := os.WriteFile(Path(home), []byte("[device]\nid = 3\n[prices.x]\ninput = 1\noutput = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(home); err == nil {
+		t.Error("Load of a config with a bad device id succeeded")
+	}
+}
