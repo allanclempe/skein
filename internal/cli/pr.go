@@ -43,8 +43,9 @@ func newPRRefreshCmd(opts *options) *cobra.Command {
 requests opened from the branches their threads ran on, which are linked to
 the task, and the state, draft flag and title of the pull requests linked to
 them, which are recorded when they changed. Branches main, master and the
-repository's default branch are skipped, a pull request already merged when
-found is not linked, and a pull request unlinked from a task is never linked
+repository's default branch are skipped, a pull request already merged or
+closed when found is linked only if it was opened after the task's work on
+that branch started, and a pull request unlinked from a task is never linked
 to it again. The events sync to every device, so each derives the same task
 status offline.
 

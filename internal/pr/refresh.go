@@ -88,13 +88,13 @@ func (r *Refresher) logf(format string, args ...any) {
 	}
 }
 
-// repoBranch is a branch of a repository.
-type repoBranch struct{ repo, branch string }
-
 // target is what one repository is asked about.
 type target struct {
-	branches map[string][]string // branch -> tasks whose threads ran on it
-	numbers  map[int]bool        // linked pull requests to refresh
+	// branches holds, per branch, the tasks whose threads ran on it and,
+	// for each, since when: the earliest started_at of those threads, else
+	// the task's creation time, zero when neither is known.
+	branches map[string]map[string]time.Time
+	numbers  map[int]bool // linked pull requests to refresh
 }
 
 // Refresh discovers the pull requests of the branches the covered tasks'
@@ -102,7 +102,8 @@ type target struct {
 // them, then appends, in one batch, a pr.linked for every pull request
 // newly found for a task and a pr.refreshed for every one whose state,
 // draft flag or title differs from the folded one. It never links a pull
-// request to a task it was unlinked from, never links a merged one, skips
+// request to a task it was unlinked from, links a merged or closed one only
+// when it was opened once the task's work on the branch had started, skips
 // main, master and the default branch, and does not ask about pull
 // requests already merged. Missing credentials, network failures and rate
 // limits end it early with Result.Skipped set and no error; the error is
@@ -170,16 +171,20 @@ func (r *Refresher) targets(ctx context.Context, opts Options) (map[string]*targ
 		return nil, err
 	}
 	covered := map[string]bool{}
+	created := map[string]time.Time{}
 	for _, t := range tasks {
 		if (opts.Task == "" || t.ID == opts.Task) && (!t.Closed || opts.All || opts.Task != "") {
 			covered[t.ID] = true
+			if ts, err := hlc.Parse(t.CreatedHLC); err == nil {
+				created[t.ID] = time.UnixMilli(ts.WallMs)
+			}
 		}
 	}
 	out := map[string]*target{}
 	get := func(repo string) *target {
 		t := out[repo]
 		if t == nil {
-			t = &target{branches: map[string][]string{}, numbers: map[int]bool{}}
+			t = &target{branches: map[string]map[string]time.Time{}, numbers: map[int]bool{}}
 			out[repo] = t
 		}
 		return t
@@ -190,7 +195,6 @@ func (r *Refresher) targets(ctx context.Context, opts Options) (map[string]*targ
 		return nil, err
 	}
 	origins := map[string]string{} // cwd -> repo from its origin remote
-	seen := map[repoBranch]map[string]bool{}
 	for _, th := range threads {
 		if !covered[th.Task] || th.Branch == "" {
 			continue
@@ -206,14 +210,23 @@ func (r *Refresher) targets(ctx context.Context, opts Options) (map[string]*targ
 			r.logf("%s: skipped branch %s", repo, th.Branch)
 			continue
 		}
-		k := repoBranch{repo, th.Branch}
-		if seen[k] == nil {
-			seen[k] = map[string]bool{}
+		t := get(repo)
+		if t.branches[th.Branch] == nil {
+			t.branches[th.Branch] = map[string]time.Time{}
 		}
-		if !seen[k][th.Task] {
-			seen[k][th.Task] = true
-			t := get(repo)
-			t.branches[th.Branch] = append(t.branches[th.Branch], th.Task)
+		since, ok := t.branches[th.Branch][th.Task]
+		if !ok || (!th.StartedAt.IsZero() && (since.IsZero() || th.StartedAt.Before(since))) {
+			since = th.StartedAt
+		}
+		t.branches[th.Branch][th.Task] = since
+	}
+	for _, t := range out {
+		for _, tasks := range t.branches {
+			for id, since := range tasks {
+				if since.IsZero() {
+					tasks[id] = created[id]
+				}
+			}
 		}
 	}
 
@@ -227,11 +240,6 @@ func (r *Refresher) targets(ctx context.Context, opts Options) (map[string]*targ
 				continue
 			}
 			get(l.Repo).numbers[l.Number] = true
-		}
-	}
-	for _, t := range out {
-		for b := range t.branches {
-			slices.Sort(t.branches[b])
 		}
 	}
 	return out, nil
@@ -282,16 +290,17 @@ func (r *Refresher) write(ctx context.Context, targets map[string]*target, answe
 				}
 				for _, p := range ans.ByBranch[b] {
 					observed[p.Number] = p
-					if p.State == event.PRMerged {
-						r.logf("%s#%d: not linked, already merged", repo, p.Number)
-						continue
-					}
-					for _, task := range t.branches[b] {
+					for _, task := range slices.Sorted(maps.Keys(t.branches[b])) {
+						since := t.branches[b][task]
 						key := index.PRLinkKey{Task: task, Provider: provider, Repo: repo, Number: p.Number}
 						if active, ok := history[key]; ok {
 							if !active {
 								r.logf("%s#%d: not linked to %s again, it was unlinked", repo, p.Number, task)
 							}
+							continue
+						}
+						if p.State != event.PROpen && (since.IsZero() || p.CreatedAt.IsZero() || p.CreatedAt.Before(since)) {
+							r.logf("%s#%d: not linked to %s, %s and opened before its work on %s started", repo, p.Number, task, p.State, b)
 							continue
 						}
 						history[key] = true

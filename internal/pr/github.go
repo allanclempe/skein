@@ -64,6 +64,10 @@ type PullRequest struct {
 	Draft bool
 	// Branch is the head branch.
 	Branch string
+	// CreatedAt is when the pull request was opened; MergedAt when it was
+	// merged, zero unless merged.
+	CreatedAt time.Time
+	MergedAt  time.Time
 }
 
 // Query asks about one repository: the pull requests whose head is one of
@@ -200,22 +204,28 @@ func DefaultToken(ctx context.Context, host string) (string, error) {
 }
 
 // prFields are the fields read for every pull request.
-const prFields = `fragment pr on PullRequest { number url title state isDraft headRefName isCrossRepository }`
+const prFields = `fragment pr on PullRequest { number url title state isDraft headRefName isCrossRepository createdAt mergedAt }`
 
 type ghPR struct {
-	Number            int    `json:"number"`
-	URL               string `json:"url"`
-	Title             string `json:"title"`
-	State             string `json:"state"`
-	IsDraft           bool   `json:"isDraft"`
-	HeadRefName       string `json:"headRefName"`
-	IsCrossRepository bool   `json:"isCrossRepository"`
+	Number            int        `json:"number"`
+	URL               string     `json:"url"`
+	Title             string     `json:"title"`
+	State             string     `json:"state"`
+	IsDraft           bool       `json:"isDraft"`
+	HeadRefName       string     `json:"headRefName"`
+	IsCrossRepository bool       `json:"isCrossRepository"`
+	CreatedAt         time.Time  `json:"createdAt"`
+	MergedAt          *time.Time `json:"mergedAt"`
 }
 
 func (p ghPR) pullRequest() PullRequest {
 	state := strings.ToLower(p.State)
-	return PullRequest{Number: p.Number, URL: p.URL, Title: p.Title, State: state,
-		Draft: p.IsDraft && state == "open", Branch: p.HeadRefName}
+	out := PullRequest{Number: p.Number, URL: p.URL, Title: p.Title, State: state,
+		Draft: p.IsDraft && state == "open", Branch: p.HeadRefName, CreatedAt: p.CreatedAt}
+	if p.MergedAt != nil {
+		out.MergedAt = *p.MergedAt
+	}
+	return out
 }
 
 // Fetch implements Provider, asking about at most MaxAliases branches and

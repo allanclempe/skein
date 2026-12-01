@@ -281,7 +281,8 @@ func TestRefreshDiscoversLinksAndRefreshes(t *testing.T) {
 	d.thread(feat, "s2", repo, "main", "")
 	dev := d.task("On the default branch", "s3", repo, "develop", "")
 	other := d.task("Other forge", "s4", "gitlab.com/acme/app", "feat-y", "")
-	m.add(2, "feat-x", "merged", false) // an earlier pull request of a reused branch
+	old := m.add(2, "feat-x", "merged", false) // an earlier pull request of a reused branch
+	old.CreatedAt = time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	p1 := m.add(1, "feat-x", "open", true)
 	m.add(3, "main", "open", false)
 	m.add(4, "develop", "open", false)
@@ -549,5 +550,47 @@ func TestStateDue(t *testing.T) {
 	}
 	if fi, err := os.Stat(StatePath(home)); err != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600) {
 		t.Errorf("pr.state: %v, %v", fi, err)
+	}
+}
+
+func TestRefreshLinksPullRequestsMergedBeforeDiscovery(t *testing.T) {
+	fakeGH(t, "fake-gh-token")
+	d, m := newData(t), newMock(t)
+	// The threads start at 2026-11-30 09:00 UTC.
+	merged := d.task("Merged while offline", "s1", repo, "feat-offline", "")
+	reused := d.task("Reused branch name", "s2", repo, "fix-typo", "")
+	closed := d.task("Closed while offline", "s3", repo, "feat-abandoned", "")
+
+	mergedAt := time.Date(2026, 11, 30, 11, 0, 0, 0, time.UTC)
+	p := m.add(1, "feat-offline", "merged", false)
+	p.CreatedAt, p.MergedAt = time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC), &mergedAt
+	old := m.add(2, "fix-typo", "merged", false)
+	old.CreatedAt, old.MergedAt = time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC), &mergedAt
+	c := m.add(3, "feat-abandoned", "closed", false)
+	c.CreatedAt = time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC) // at the start counts
+
+	res := d.refresh(m.provider(), Options{})
+	if len(res.Linked) != 2 || len(res.Refreshed) != 2 {
+		t.Fatalf("refresh = %+v", res)
+	}
+	if got := d.links(merged); len(got) != 1 || got[0] != repo+"#1 merged PR 1" {
+		t.Errorf("links of the task merged offline = %q", got)
+	}
+	if got := d.status(merged); got != "done" {
+		t.Errorf("status of the task merged offline = %q", got)
+	}
+	if got := d.links(reused); len(got) != 0 {
+		t.Errorf("an old merged pull request of a reused branch was linked: %q", got)
+	}
+	if got := d.status(reused); got != "active" {
+		t.Errorf("status of the reused branch's task = %q", got)
+	}
+	if got := d.links(closed); len(got) != 1 || got[0] != repo+"#3 closed PR 3" {
+		t.Errorf("links of the closed pull request's task = %q", got)
+	}
+	n := d.events()
+	d.refresh(m.provider(), Options{})
+	if d.events() != n {
+		t.Errorf("rerun wrote %d events", d.events()-n)
 	}
 }
