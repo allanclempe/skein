@@ -148,15 +148,15 @@ func TestInitInvalidDevice(t *testing.T) {
 }
 
 func TestInitGuard(t *testing.T) {
-	ran, mcpRan := false, false
+	ran, treeRan := false, false
 	// Fresh commands per run: cobra keeps parsed flags such as --help on them.
 	extra := func() []*cobra.Command {
 		status := &cobra.Command{Use: "status", RunE: func(*cobra.Command, []string) error { ran = true; return nil }}
-		// The real hook command is tested in hooks_test.go; mcp stands in for
-		// any exempt command tree.
-		mcp := &cobra.Command{Use: "mcp", Annotations: skipInit()}
-		mcp.AddCommand(&cobra.Command{Use: "serve", RunE: func(*cobra.Command, []string) error { mcpRan = true; return nil }})
-		return []*cobra.Command{status, mcp}
+		// The real hook and mcp commands are tested in hooks_test.go and
+		// mcp_test.go; tree stands in for any exempt command tree.
+		tree := &cobra.Command{Use: "tree", Annotations: skipInit()}
+		tree.AddCommand(&cobra.Command{Use: "serve", RunE: func(*cobra.Command, []string) error { treeRan = true; return nil }})
+		return []*cobra.Command{status, tree}
 	}
 
 	home := filepath.Join(t.TempDir(), "skein")
@@ -173,8 +173,11 @@ func TestInitGuard(t *testing.T) {
 			t.Errorf("%v before init = %d, stderr %q", args, r.code, r.stderr)
 		}
 	}
-	if r := runWith(t, home, "v0.1.0", extra(), "mcp", "serve"); r.code != 0 || !mcpRan {
-		t.Errorf("exempt subcommand before init = %d (ran %v), stderr %q", r.code, mcpRan, r.stderr)
+	if r := runWith(t, home, "v0.1.0", extra(), "tree", "serve"); r.code != 0 || !treeRan {
+		t.Errorf("exempt subcommand before init = %d (ran %v), stderr %q", r.code, treeRan, r.stderr)
+	}
+	if r := runWith(t, home, "v0.1.0", nil, "mcp", "--help"); r.code != 0 {
+		t.Errorf("mcp --help before init = %+v", r)
 	}
 	if r := runWith(t, home, "v0.1.0", nil, "hook", "claude", "SessionStart"); r.code != 0 || r.stdout != "" {
 		t.Errorf("hook before init = %+v", r)

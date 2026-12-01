@@ -105,28 +105,8 @@ func (s *Service) Show(ctx context.Context, ref string) (Detail, error) {
 		d.Commits = append(d.Commits, Commit{Repo: l.Repo, SHA: l.SHA})
 	}
 
-	threads, err := s.index.TaskThreads(ctx, t.ID)
-	if err != nil {
+	if d.Threads, err = s.threads(ctx, t.ID, 0); err != nil {
 		return Detail{}, err
-	}
-	for _, th := range threads {
-		out := Thread{
-			Harness: th.Harness, Session: th.Session, Cwd: th.Cwd, Branch: th.Branch,
-			Repo: th.Repo, Worktree: th.Worktree, Path: th.Path, Device: th.Device,
-			Dismissed: th.Dismissed, Current: th.Task == t.ID,
-		}
-		if !th.StartedAt.IsZero() {
-			at := th.StartedAt
-			out.StartedAt = &at
-		}
-		sum, ok, err := s.index.Summary(ctx, th.Harness, th.Session)
-		if err != nil {
-			return Detail{}, err
-		}
-		if ok {
-			out.Summary = sum.Text
-		}
-		d.Threads = append(d.Threads, out)
 	}
 
 	rows, err := s.usage(ctx, index.UsageFilter{Task: t.ID})
@@ -141,4 +121,47 @@ func (s *Service) Show(ctx context.Context, ref string) (Detail, error) {
 	slices.SortFunc(d.Usage, func(a, b ModelUsage) int { return strings.Compare(a.Model, b.Model) })
 	d.Cost = total(rows)
 	return d, nil
+}
+
+// RecentThreads returns at most n (every one when n <= 0) of the task id's
+// threads, newest first, with their summaries but without cost.
+func (s *Service) RecentThreads(ctx context.Context, id string, n int) ([]Thread, error) {
+	return s.threads(ctx, id, n)
+}
+
+func (s *Service) threads(ctx context.Context, id string, n int) ([]Thread, error) {
+	threads, err := s.index.TaskThreads(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	out := []Thread{}
+	for _, th := range threads {
+		if n > 0 && len(out) == n {
+			break
+		}
+		t := toThread(th, id)
+		sum, ok, err := s.index.Summary(ctx, th.Harness, th.Session)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			t.Summary = sum.Text
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// toThread converts th, Current when its latest segment is on task.
+func toThread(th index.Thread, task string) Thread {
+	t := Thread{
+		Harness: th.Harness, Session: th.Session, Cwd: th.Cwd, Branch: th.Branch,
+		Repo: th.Repo, Worktree: th.Worktree, Path: th.Path, Device: th.Device,
+		Dismissed: th.Dismissed, Current: task != "" && th.Task == task,
+	}
+	if !th.StartedAt.IsZero() {
+		at := th.StartedAt
+		t.StartedAt = &at
+	}
+	return t
 }

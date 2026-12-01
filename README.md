@@ -109,6 +109,8 @@ What the hooks capture, the same for Claude Code and Codex ([ADR 0017](docs/adr/
 - **prompt submit** looks for configured ticket keys in the prompt, in memory; with none it returns at once without opening the index. For a key it suggests the key's task when the session is on another one. It only suggests: nothing is recorded, and prompts are never stored or logged.
 - **stop** and **session end** hand the transcript to a detached worker and return at once (for Codex, the worker finds the rollout by session id when the hook is given no transcript path). The worker re-reads the transcript when its size or modification time changed (sharing `scan-state.json` with `skein scan`), splits the usage at the thread's task switches and writes `usage.reported` for the totals that changed.
 
+`skein mcp` is an MCP server for agents: they find tasks, read their threads' handoff summaries, start a task or switch their session to one, link tickets and get the command that resumes a thread. Register it once with `claude mcp add -s user skein -- skein mcp` or `codex mcp add skein -- skein mcp`; see [docs/mcp.md](docs/mcp.md) and [ADR 0019](docs/adr/0019-mcp-server.md).
+
 `skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
 
 ## The model in one picture
@@ -141,6 +143,9 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0015: Cost, tokens and runtime at read time](docs/adr/0015-cost-at-read-time.md)
 - [ADR 0016: Hook framework and the Claude Code installer](docs/adr/0016-hook-framework.md)
 - [ADR 0017: Claude Code live capture](docs/adr/0017-claude-code-live-capture.md)
+- [ADR 0018: Codex hooks and live capture](docs/adr/0018-codex-live-capture.md)
+- [ADR 0019: MCP server](docs/adr/0019-mcp-server.md)
+- [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 
 ## Development
