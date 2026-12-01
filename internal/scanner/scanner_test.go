@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -520,4 +521,50 @@ func TestRegistry(t *testing.T) {
 	}()
 	r.Register(newMock())
 	r.Register(newMock())
+}
+
+func TestWalkGroups(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"s1.jsonl", "s1/sub.jsonl", "s2.jsonl", "skip.txt"} {
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache, err := LoadCursorStore(filepath.Join(t.TempDir(), StateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := func(p string) (string, error) {
+		rel, _ := filepath.Rel(root, p)
+		if !strings.HasSuffix(rel, ".jsonl") {
+			return "", nil
+		}
+		return strings.SplitN(strings.TrimSuffix(rel, ".jsonl"), string(filepath.Separator), 2)[0], nil
+	}
+	walk := func() (*Scope, []string) {
+		sc := &Scope{Roots: []string{root}, source: "x", cache: cache}
+		var parsed []string
+		err := WalkGroups(context.Background(), sc, 1, group, func(name string, paths []string) ([]SessionReport, error) {
+			parsed = append(parsed, fmt.Sprintf("%s:%d", name, len(paths)))
+			return []SessionReport{{Session: name}}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sc, parsed
+	}
+	if sc, parsed := walk(); strings.Join(parsed, ",") != "s1:2,s2:1" || len(sc.reports) != 2 || sc.parsed != 3 {
+		t.Errorf("first walk parsed %v, %d files", parsed, sc.parsed)
+	}
+	// One changed file re-parses its whole group.
+	if err := os.WriteFile(filepath.Join(root, "s1", "sub.jsonl"), []byte("xy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if sc, parsed := walk(); strings.Join(parsed, ",") != "s1:2" || sc.parsed != 2 || sc.skipped != 1 {
+		t.Errorf("second walk parsed %v, %d files, skipped %d", parsed, sc.parsed, sc.skipped)
+	}
 }

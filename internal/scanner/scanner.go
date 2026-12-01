@@ -206,15 +206,19 @@ type Scope struct {
 // this parser version already and has not changed since (same size and
 // modification time). It is false for every file on a --full scan.
 func (s *Scope) Unchanged(path string, info fs.FileInfo, parserVersion int) bool {
-	if s.full {
-		return false
-	}
-	f, ok := s.cache.File(s.source, path)
-	if ok && f == fileState(info, parserVersion) {
+	if s.cached(path, info, parserVersion) {
 		s.skipped++
 		return true
 	}
 	return false
+}
+
+func (s *Scope) cached(path string, info fs.FileInfo, parserVersion int) bool {
+	if s.full {
+		return false
+	}
+	f, ok := s.cache.File(s.source, path)
+	return ok && f == fileState(info, parserVersion)
 }
 
 // Parsed records that the file at path, in state info, has been parsed and
@@ -249,6 +253,29 @@ func fileState(info fs.FileInfo, parserVersion int) FileState {
 // v1 re-parses a changed file from its start.
 func WalkFiles(ctx context.Context, sc *Scope, parserVersion int, match func(path string) bool,
 	parse func(path string) ([]SessionReport, error)) error {
+	group := func(path string) (string, error) {
+		if match(path) {
+			return path, nil
+		}
+		return "", nil
+	}
+	return WalkGroups(ctx, sc, parserVersion, group, func(_ string, paths []string) ([]SessionReport, error) {
+		return parse(paths[0])
+	})
+}
+
+// WalkGroups is WalkFiles for sources whose sessions span several files: group
+// names the group a file belongs to ("" leaves the file out). A group is
+// parsed whole, with its files in lexical order, when any of them is not
+// unchanged; all of them are then marked parsed. Groups are parsed in order
+// of their names.
+func WalkGroups(ctx context.Context, sc *Scope, parserVersion int, group func(path string) (string, error),
+	parse func(name string, paths []string) ([]SessionReport, error)) error {
+	type file struct {
+		path string
+		info fs.FileInfo
+	}
+	groups := map[string][]file{}
 	for _, root := range sc.Roots {
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -260,28 +287,63 @@ func WalkFiles(ctx context.Context, sc *Scope, parserVersion int, match func(pat
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if !d.Type().IsRegular() || !match(path) {
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			name, err := group(path)
+			if err != nil {
+				return fmt.Errorf("%s: %w", path, err)
+			}
+			if name == "" {
 				return nil
 			}
 			info, err := d.Info()
 			if err != nil {
 				return err
 			}
-			if sc.Unchanged(path, info, parserVersion) {
-				return nil
-			}
-			reports, err := parse(path)
-			if err != nil {
-				return fmt.Errorf("%s: %w", path, err)
-			}
-			for _, r := range reports {
-				sc.Report(r)
-			}
-			sc.Parsed(path, info, parserVersion)
+			groups[name] = append(groups[name], file{path, info})
 			return nil
 		})
 		if err != nil {
 			return err
+		}
+	}
+
+	names := make([]string, 0, len(groups))
+	for n := range groups {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		files := groups[name]
+		sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+		changed := false
+		for _, f := range files {
+			if !sc.cached(f.path, f.info, parserVersion) {
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			sc.skipped += len(files)
+			continue
+		}
+		paths := make([]string, len(files))
+		for i, f := range files {
+			paths[i] = f.path
+		}
+		reports, err := parse(name, paths)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		for _, r := range reports {
+			sc.Report(r)
+		}
+		for _, f := range files {
+			sc.Parsed(f.path, f.info, parserVersion)
 		}
 	}
 	return nil

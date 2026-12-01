@@ -81,7 +81,7 @@ Hooks run `skein resolve --harness claude --session <id>` (`--cwd` and `--branch
 
 `--read-only` resolves without writing anything.
 
-`skein scan` backfills sessions the hooks missed from the transcripts harnesses leave on disk: threads they never saw and usage totals that changed, in one batch. Files unchanged since the last scan are skipped (`~/.skein/scan-state.json`, a local cache); `--full` re-parses everything, `--source` and `--path` narrow what is read, `--dry-run` writes nothing. Running it again records nothing new. Harness parsers are added separately; until one is, `skein scan` says there is nothing to scan.
+`skein scan` backfills sessions the hooks missed from the transcripts harnesses leave on disk: threads they never saw and usage totals that changed, in one batch. Files unchanged since the last scan are skipped (`~/.skein/scan-state.json`, a local cache); `--full` re-parses everything, `--source` and `--path` narrow what is read, `--dry-run` writes nothing. Running it again records nothing new. Sources: `claude` reads Claude Code sessions from `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), subagents included, with per-model tokens, active runtime and the cost Claude Code itself reports when it is current ([ADR 0012](docs/adr/0012-claude-code-transcripts.md)).
 
 `skein reindex` rebuilds the local index (`~/.skein/index.db`) from the event log, for instance after deleting it.
 

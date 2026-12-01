@@ -94,3 +94,39 @@ func TestScanNeedsInit(t *testing.T) {
 		t.Errorf("scan before init = %+v", r)
 	}
 }
+
+func TestScanClaudeTranscripts(t *testing.T) {
+	home := initHome(t)
+	// Copied, so the scan cache sees files it can change.
+	dir := filepath.Join(t.TempDir(), "projects")
+	if err := os.CopyFS(dir, os.DirFS("../scanner/claude/testdata/projects")); err != nil {
+		t.Fatal(err)
+	}
+	res := decodeJSON[scanner.Result](t, mustRun(t, home, "scan", "--source", "claude", "--path", dir, "--json"))
+	// multi, forked, parent (with its two agent files) and stale; ghost
+	// has no conversation. One thread.seen per session.
+	if len(res.Sources) != 1 || res.Sources[0].FilesParsed != 7 || res.Sources[0].Sessions != 4 ||
+		res.Sources[0].ThreadsSeen != 4 || res.Sources[0].UsageReported != 8 || res.Events != 12 {
+		t.Fatalf("scan = %+v", res)
+	}
+	if out := mustRun(t, home, "scan", "--source", "claude", "--path", dir, "--full"); !strings.Contains(out, "Nothing new to record.") {
+		t.Errorf("full rescan = %q", out)
+	}
+
+	// A subagent that grows re-parses its whole session, and only it.
+	agent := filepath.Join(dir, "-work-app", "parent", "subagents", "agent-a1.jsonl")
+	f, err := os.OpenFile(agent, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(`{"type":"assistant","message":{"model":"claude-sonnet-4-5","id":"msg_x3","usage":{"input_tokens":1,"output_tokens":1}},"timestamp":"2026-11-22T12:00:40.000Z","cwd":"/work/app-wt","sessionId":"parent"}` + "\n")
+	if cerr := f.Close(); err != nil || cerr != nil {
+		t.Fatal(err, cerr)
+	}
+	res = decodeJSON[scanner.Result](t, mustRun(t, home, "scan", "--source", "claude", "--path", dir, "--json"))
+	// Sonnet's totals change and its cost-state is now stale.
+	if s := res.Sources[0]; s.FilesParsed != 3 || s.FilesUnchanged != 4 || s.Sessions != 1 || s.ThreadsSeen != 0 ||
+		s.UsageReported != 1 {
+		t.Errorf("rescan = %+v", res)
+	}
+}

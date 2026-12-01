@@ -7,6 +7,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/allanclempe/skein/internal/scanner"
+	// Built-in scan sources register themselves.
+	_ "github.com/allanclempe/skein/internal/scanner/claude"
 )
 
 // scanSources is the registry `skein scan` runs; tests replace it.
