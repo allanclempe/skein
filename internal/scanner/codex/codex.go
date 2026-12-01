@@ -109,16 +109,34 @@ func (Source) Scan(ctx context.Context, sc *scanner.Scope) error {
 // of its directory and, in the dated sessions/YYYY/MM/DD layout, of the
 // days after it.
 func ParseSession(ctx context.Context, rolloutPath string) (scanner.SessionReport, error) {
-	abs, err := filepath.Abs(rolloutPath)
+	key, paths, metas, err := sessionGroup(ctx, rolloutPath)
 	if err != nil {
 		return scanner.SessionReport{}, err
+	}
+	return parse(ctx, key, paths, metas)
+}
+
+// SessionFiles returns the rollouts ParseSession reads for the session of
+// the rollout at rolloutPath, in lexical order: its own and its
+// subagents'.
+func SessionFiles(ctx context.Context, rolloutPath string) ([]string, error) {
+	_, paths, _, err := sessionGroup(ctx, rolloutPath)
+	return paths, err
+}
+
+// sessionGroup finds the session of the rollout at rolloutPath: its key,
+// its rollouts in lexical order and their identities.
+func sessionGroup(ctx context.Context, rolloutPath string) (string, []string, map[string]meta, error) {
+	abs, err := filepath.Abs(rolloutPath)
+	if err != nil {
+		return "", nil, nil, err
 	}
 	target, err := readMeta(ctx, abs)
 	if err != nil {
-		return scanner.SessionReport{}, err
+		return "", nil, nil, err
 	}
 	if target.ID == "" {
-		return scanner.SessionReport{}, fmt.Errorf("%s: %w", abs, ErrNoSession)
+		return "", nil, nil, fmt.Errorf("%s: %w", abs, ErrNoSession)
 	}
 	metas := map[string]meta{abs: target}
 	for _, p := range candidates(abs) {
@@ -127,7 +145,7 @@ func ParseSession(ctx context.Context, rolloutPath string) (scanner.SessionRepor
 		}
 		m, err := readMeta(ctx, p)
 		if err != nil {
-			return scanner.SessionReport{}, fmt.Errorf("%s: %w", p, err)
+			return "", nil, nil, fmt.Errorf("%s: %w", p, err)
 		}
 		if m.ID != "" {
 			metas[p] = m
@@ -142,7 +160,38 @@ func ParseSession(ctx context.Context, rolloutPath string) (scanner.SessionRepor
 		}
 	}
 	sort.Strings(paths)
-	return parse(ctx, key, paths, metas)
+	return key, paths, metas, nil
+}
+
+// ErrNoRollout is returned by FindRollout when no rollout is named after
+// the session.
+var ErrNoRollout = errors.New("no Codex rollout for the session")
+
+// FindRollout returns the rollout of the thread with id session, for hooks
+// whose input names no transcript: the newest rollout-*-<session>.jsonl in
+// the dated layout of roots (DefaultRoots when nil), or directly in them,
+// as archived rollouts are.
+func FindRollout(session string, roots []string) (string, error) {
+	if session == "" || strings.ContainsAny(session, `*?[]\/`) {
+		return "", fmt.Errorf("%w %q", ErrNoRollout, session)
+	}
+	if roots == nil {
+		roots = Source{}.DefaultRoots()
+	}
+	name := "rollout-*-" + session + ".jsonl"
+	for _, root := range roots {
+		for _, pattern := range []string{filepath.Join(root, "*", "*", "*", name), filepath.Join(root, name)} {
+			found, err := filepath.Glob(pattern)
+			if err != nil {
+				return "", err
+			}
+			if len(found) > 0 {
+				sort.Strings(found)
+				return found[len(found)-1], nil
+			}
+		}
+	}
+	return "", fmt.Errorf("%w %q", ErrNoRollout, session)
 }
 
 // candidates are the rollouts that may belong to the session of the

@@ -201,3 +201,49 @@ func TestRegistered(t *testing.T) {
 		t.Errorf("codex source = %v, %v", got, err)
 	}
 }
+
+func TestSessionFiles(t *testing.T) {
+	paths, err := SessionFiles(context.Background(), filepath.Join(day, "rollout-2026-11-20T23-00-00-parent.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, p := range paths {
+		if !filepath.IsAbs(p) {
+			t.Errorf("%s is not absolute", p)
+		}
+		names = append(names, filepath.Base(p))
+	}
+	if got := strings.Join(names, " "); got != "rollout-2026-11-20T23-00-00-parent.jsonl rollout-2026-11-21T00-00-10-child.jsonl rollout-2026-11-21T00-00-20-grandchild.jsonl" {
+		t.Errorf("files = %s", got)
+	}
+	bare := filepath.Join(t.TempDir(), "rollout-x.jsonl")
+	if err := os.WriteFile(bare, []byte(`{"type":"event_msg","payload":{}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SessionFiles(context.Background(), bare); !errors.Is(err, ErrNoSession) {
+		t.Errorf("without session_meta = %v", err)
+	}
+}
+
+func TestFindRollout(t *testing.T) {
+	roots := []string{"testdata/sessions", "testdata/archived_sessions"}
+	for session, want := range map[string]string{
+		"parent": "testdata/sessions/2026/11/20/rollout-2026-11-20T23-00-00-parent.jsonl",
+		"child":  "testdata/sessions/2026/11/21/rollout-2026-11-21T00-00-10-child.jsonl",
+		"arch":   "testdata/archived_sessions/rollout-2026-11-19T08-00-00-arch.jsonl",
+	} {
+		if got, err := FindRollout(session, roots); err != nil || got != want {
+			t.Errorf("FindRollout(%s) = %s, %v", session, got, err)
+		}
+	}
+	for _, session := range []string{"nope", "", "*", "../parent", "par[e]nt"} {
+		if got, err := FindRollout(session, roots); !errors.Is(err, ErrNoRollout) {
+			t.Errorf("FindRollout(%q) = %s, %v", session, got, err)
+		}
+	}
+	t.Setenv("CODEX_HOME", "testdata")
+	if got, err := FindRollout("arch", nil); err != nil || got != filepath.Join("testdata", "archived_sessions", "rollout-2026-11-19T08-00-00-arch.jsonl") {
+		t.Errorf("FindRollout with default roots = %s, %v", got, err)
+	}
+}

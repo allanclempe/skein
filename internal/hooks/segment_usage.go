@@ -9,7 +9,50 @@ import (
 	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/scanner"
 	"github.com/allanclempe/skein/internal/scanner/claude"
+	"github.com/allanclempe/skein/internal/scanner/codex"
 )
+
+// transcripts is how one harness's sessions are read from disk: the scan
+// source sharing the cache, the files of a session, its parse, and how to
+// find its transcript when the hook input names none.
+type transcripts struct {
+	source  string
+	version int
+	files   func(ctx context.Context, path string) ([]string, error)
+	parse   func(ctx context.Context, path string) (scanner.SessionReport, error)
+	// noSession is the parse error of a transcript with nothing to record
+	// yet.
+	noSession error
+	// find returns the transcript of a session; nil when the harness always
+	// names it.
+	find func(session string) (string, error)
+}
+
+var transcriptsOf = map[string]transcripts{
+	event.HarnessClaude: {
+		source: claude.Source{}.Name(), version: claude.ParserVersion,
+		files:     func(_ context.Context, path string) ([]string, error) { return claude.SessionFiles(path) },
+		parse:     claude.ParseSession,
+		noSession: claude.ErrNoSession,
+	},
+	event.HarnessCodex: {
+		source: codex.Source{}.Name(), version: codex.ParserVersion,
+		files:     codex.SessionFiles,
+		parse:     codex.ParseSession,
+		noSession: codex.ErrNoSession,
+		find:      func(session string) (string, error) { return codex.FindRollout(session, nil) },
+	},
+}
+
+// canFindTranscript reports whether a worker can record in's usage: its
+// input names the transcript, or the harness can find it by session id.
+func canFindTranscript(in HookInput) bool {
+	if in.TranscriptPath != "" {
+		return true
+	}
+	t, ok := transcriptsOf[in.Harness]
+	return ok && t.find != nil && in.SessionID != ""
+}
 
 // UsageResult is what RecordUsage did.
 type UsageResult struct {
@@ -23,7 +66,8 @@ type UsageResult struct {
 }
 
 // RecordUsage brings the log up to date with the usage of in's session,
-// read from its transcript: per model, split at the thread's
+// read from its transcript (found by session id when the input names
+// none and the harness allows it, as Codex does): per model, split at the thread's
 // segment.started boundaries (wall time of their HLC), written as
 // usage.reported only for the (segment, model) totals that changed. The
 // diff is the scanner runner's, so a hook and `skein scan` never disagree,
@@ -31,16 +75,28 @@ type UsageResult struct {
 // and modification time last parsed is skipped without reading them, and
 // what the hook parsed is not parsed again by the next scan.
 func RecordUsage(ctx context.Context, d *Data, in HookInput) (UsageResult, error) {
-	if in.TranscriptPath == "" {
-		return UsageResult{}, errors.New("no transcript path in the hook input")
-	}
-	if in.Harness != event.HarnessClaude {
+	t, ok := transcriptsOf[in.Harness]
+	if !ok {
 		return UsageResult{}, fmt.Errorf("no transcript parser for harness %q", in.Harness)
 	}
-	source, version := claude.Source{}.Name(), claude.ParserVersion
+	transcript := in.TranscriptPath
+	if transcript == "" {
+		if t.find == nil || in.SessionID == "" {
+			return UsageResult{}, errors.New("no transcript path in the hook input")
+		}
+		var err error
+		if transcript, err = t.find(in.SessionID); err != nil {
+			return UsageResult{}, err
+		}
+	}
+	source, version := t.source, t.version
 
-	paths, err := claude.SessionFiles(in.TranscriptPath)
-	if err != nil {
+	paths, err := t.files(ctx, transcript)
+	switch {
+	case errors.Is(err, t.noSession):
+		// Nothing to record yet; a later run sees the transcript grow.
+		return UsageResult{}, nil
+	case err != nil:
 		return UsageResult{}, err
 	}
 	cachePath := filepath.Join(d.Home, scanner.StateFile)
@@ -66,9 +122,9 @@ func RecordUsage(ctx context.Context, d *Data, in HookInput) (UsageResult, error
 	}
 
 	var out UsageResult
-	rep, err := claude.ParseSession(ctx, in.TranscriptPath)
+	rep, err := t.parse(ctx, transcript)
 	switch {
-	case errors.Is(err, claude.ErrNoSession):
+	case errors.Is(err, t.noSession):
 		// Nothing to record yet; a later run sees the transcript grow.
 		return out, nil
 	case err != nil:

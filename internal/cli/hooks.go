@@ -33,12 +33,14 @@ func newHookCmd(opts *options) *cobra.Command {
 what the harness should pass on to the agent, if anything. The event defaults
 to the one the input names. ` + "`skein hooks install`" + ` sets harnesses up to run it.
 
-Claude Code's events are session-start, user-prompt, stop and session-end
-(its own names, such as SessionStart, work too). session-start records the
-thread and its task and tells the agent both; user-prompt suggests the tasks
-of ticket keys the prompt names, without storing the prompt; stop and
-session-end start a detached worker (--worker) that records the session's
-usage from its transcript (ADR 0017).
+The harnesses are claude (Claude Code) and codex (Codex CLI); the events of
+both are session-start, user-prompt, stop and session-end (their own names,
+such as SessionStart, work too). session-start records the thread and its
+task and tells the agent both; user-prompt suggests the tasks of ticket keys
+the prompt names, without storing the prompt; stop and session-end start a
+detached worker (--worker) that records the session's usage from its
+transcript, which for Codex is looked up by session id when the input names
+none (ADR 0017, ADR 0018).
 
 It always exits 0 and prints nothing when anything goes wrong: errors, panics
 and timeouts go to hook.log in the data directory. Before ` + "`skein init`" + ` it
@@ -169,15 +171,23 @@ func newHooksCmd() *cobra.Command {
 		Long: `Install, remove or check the hooks through which a harness runs
 ` + "`skein hook`" + ` on session start, prompt submit, stop and session end (ADR 0016).
 
+Without --harness, every harness installed for this user is set up: Claude
+Code when ~/.claude ($CLAUDE_CONFIG_DIR) exists, Codex when ~/.codex
+($CODEX_HOME) does.
+
 Claude Code's hooks go in ~/.claude/settings.json ($CLAUDE_CONFIG_DIR when
 set) with --scope user (the default), .claude/settings.json of the project
-with --scope project, or .claude/settings.local.json with --scope local. The
-project is the git worktree the command runs in, else the current directory.
-Every other setting and hook in the file is kept as it is.`,
+with --scope project, or .claude/settings.local.json with --scope local.
+Codex's go in ~/.codex/hooks.json ($CODEX_HOME when set) or .codex/hooks.json
+of the project; Codex runs them only once trusted with /hooks in Codex, and
+skein never edits its config.toml, only reads it to warn when hooks are off
+or wait for review (ADR 0018). The project is the git worktree the command
+runs in, else the current directory. Every other setting and hook in the
+file is kept as it is.`,
 		Args: cobra.NoArgs,
 	}
 	pf := cmd.PersistentFlags()
-	pf.StringVar(&f.harness, "harness", "claude", "the harness: "+fmt.Sprint(hooks.Names()))
+	pf.StringVar(&f.harness, "harness", "", "the harness: "+fmt.Sprint(hooks.Names())+" (default: every one installed)")
 	pf.StringVar(&f.scope, "scope", "", "the settings file: user, project or local")
 	pf.BoolVar(&f.jsonOut, "json", false, "print the result as JSON")
 
@@ -205,9 +215,10 @@ the shell as needed.`,
 	status := &cobra.Command{
 		Use:   "status",
 		Short: "Show which of skein's hooks are installed",
-		Long:  "Show which of skein's hooks are installed, in every scope unless --scope names one.",
-		Args:  cobra.NoArgs,
-		RunE:  func(cmd *cobra.Command, _ []string) error { return runHooksStatus(cmd, f) },
+		Long: `Show which of skein's hooks are installed, in every scope unless --scope names
+one, and for Codex whether each is trusted, disabled or waiting for review.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error { return runHooksStatus(cmd, f) },
 	}
 	cmd.AddCommand(install, uninstall, status)
 	return cmd
@@ -238,8 +249,32 @@ func installOptions(ctx context.Context, f *hooksFlags, scope hooks.Scope) (hook
 	return o, nil
 }
 
+// selectHarnesses returns the harness --harness names, else the ones
+// installed for this user; all of them when none is and all is set.
+func selectHarnesses(name string, all bool) ([]hooks.Harness, error) {
+	if name != "" {
+		h, err := hooks.Lookup(name)
+		if err != nil {
+			return nil, err
+		}
+		return []hooks.Harness{h}, nil
+	}
+	if found := hooks.Detect(); len(found) > 0 {
+		return found, nil
+	}
+	if !all {
+		return nil, errors.New("found no harness to set up (no ~/.claude or ~/.codex); name one with --harness")
+	}
+	var out []hooks.Harness
+	for _, n := range hooks.Names() {
+		h, _ := hooks.Lookup(n)
+		out = append(out, h)
+	}
+	return out, nil
+}
+
 func runHooksChange(cmd *cobra.Command, f *hooksFlags, install bool) error {
-	h, err := hooks.Lookup(f.harness)
+	hs, err := selectHarnesses(f.harness, false)
 	if err != nil {
 		return err
 	}
@@ -251,7 +286,6 @@ func runHooksChange(cmd *cobra.Command, f *hooksFlags, install bool) error {
 	if err != nil {
 		return err
 	}
-	var ch hooks.Change
 	if install {
 		o.Binary = hooks.ShellQuote(f.binary)
 		if f.binary == "" {
@@ -259,17 +293,33 @@ func runHooksChange(cmd *cobra.Command, f *hooksFlags, install bool) error {
 				return err
 			}
 		}
-		ch, err = h.Install(o)
-	} else {
-		ch, err = h.Uninstall(o)
 	}
-	if err != nil {
-		return err
+	var changes []hooks.Change
+	for _, h := range hs {
+		var ch hooks.Change
+		if install {
+			ch, err = h.Install(o)
+		} else {
+			ch, err = h.Uninstall(o)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", h.Name(), err)
+		}
+		changes = append(changes, ch)
 	}
 	out := cmd.OutOrStdout()
 	if f.jsonOut {
-		return writeJSON(out, ch)
+		return writeJSON(out, changes)
 	}
+	for _, ch := range changes {
+		if err := printChange(out, ch, install); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func printChange(out io.Writer, ch hooks.Change, install bool) error {
 	verb := map[bool]string{true: "Installed skein's %s hooks in", false: "Removed skein's %s hooks from"}[install]
 	switch {
 	case !ch.Changed && install:
@@ -286,40 +336,56 @@ func runHooksChange(cmd *cobra.Command, f *hooksFlags, install bool) error {
 	for _, e := range ch.Events {
 		fmt.Fprintf(tw, "  %s\t%s\t%s\n", e.Event, e.Action, e.Command)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	printWarnings(out, ch.Warnings)
+	return nil
+}
+
+func printWarnings(out io.Writer, warnings []string) {
+	for _, w := range warnings {
+		fmt.Fprintf(out, "  warning: %s\n", w)
+	}
 }
 
 func runHooksStatus(cmd *cobra.Command, f *hooksFlags) error {
-	h, err := hooks.Lookup(f.harness)
+	hs, err := selectHarnesses(f.harness, true)
 	if err != nil {
 		return err
 	}
-	scopes := []hooks.Scope{hooks.ScopeUser, hooks.ScopeProject, hooks.ScopeLocal}
+	var only hooks.Scope
 	if f.scope != "" {
-		s, err := hooks.ParseScope(f.scope)
-		if err != nil {
+		if only, err = hooks.ParseScope(f.scope); err != nil {
 			return err
 		}
-		scopes = []hooks.Scope{s}
 	}
 	var all []hooks.Status
-	for _, s := range scopes {
-		o, err := installOptions(cmd.Context(), f, s)
-		if err != nil {
-			return err
+	for _, h := range hs {
+		for _, s := range h.Scopes() {
+			if only != "" && s != only {
+				continue
+			}
+			o, err := installOptions(cmd.Context(), f, s)
+			if err != nil {
+				return err
+			}
+			st, err := h.Status(o)
+			if err != nil {
+				return fmt.Errorf("%s: %w", h.Name(), err)
+			}
+			all = append(all, st)
 		}
-		st, err := h.Status(o)
-		if err != nil {
-			return err
-		}
-		all = append(all, st)
 	}
 	out := cmd.OutOrStdout()
 	if f.jsonOut {
+		if all == nil {
+			all = []hooks.Status{}
+		}
 		return writeJSON(out, all)
 	}
-	tw := newTable(out)
 	for _, st := range all {
+		tw := newTable(out)
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", st.Harness, st.Scope, st.Path)
 		for _, e := range st.Events {
 			state, cmdline := "missing", ""
@@ -329,8 +395,15 @@ func runHooksStatus(cmd *cobra.Command, f *hooksFlags) error {
 			if len(e.Commands) > 1 {
 				state = fmt.Sprintf("installed %d times", len(e.Commands))
 			}
+			if e.State != "" {
+				state += ", " + e.State
+			}
 			fmt.Fprintf(tw, "  %s\t%s\t%s\n", e.Event, state, cmdline)
 		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+		printWarnings(out, st.Warnings)
 	}
-	return tw.Flush()
+	return nil
 }

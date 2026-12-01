@@ -1,0 +1,11 @@
+{
+  "session_id": "01a23119-d585-7e00-8531-66ebc83e69f4",
+  "turn_id": "01a23119-d592-74b3-96fd-a2a4803ecd33",
+  "transcript_path": "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T10-15-06-01a23119-d585-7e00-8531-66ebc83e69f4.jsonl",
+  "cwd": "/work/app",
+  "hook_event_name": "Stop",
+  "model": "gpt-5.5",
+  "permission_mode": "bypassPermissions",
+  "stop_hook_active": false,
+  "last_assistant_message": "hello from mock"
+}

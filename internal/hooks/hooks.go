@@ -118,6 +118,8 @@ type Change struct {
 	DryRun  bool          `json:"dry_run"`
 	Changed bool          `json:"changed"`
 	Events  []EventChange `json:"events"`
+	// Warnings say why the harness may not run the hooks yet.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // EventStatus is whether skein's hook is installed for one event.
@@ -127,6 +129,10 @@ type EventStatus struct {
 	// Commands are skein's hook commands found for the event; more than
 	// one means a duplicate, which install removes.
 	Commands []string `json:"commands"`
+	// State is whether the harness will run the installed hook, for
+	// harnesses that gate hooks (Codex: trusted, review pending,
+	// disabled); "" otherwise.
+	State string `json:"state,omitempty"`
 }
 
 // Status is which of skein's hooks a settings file holds.
@@ -136,6 +142,8 @@ type Status struct {
 	Path    string        `json:"path"`
 	Exists  bool          `json:"exists"`
 	Events  []EventStatus `json:"events"`
+	// Warnings say why the harness may not run the hooks.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // Harness is one harness's hooks: its installer and its input and output
@@ -143,6 +151,11 @@ type Status struct {
 type Harness interface {
 	// Name is the harness's name in commands (claude).
 	Name() string
+	// Detected reports whether the harness is installed for this user:
+	// its configuration directory exists.
+	Detected() bool
+	// Scopes are the scopes the harness has settings files for.
+	Scopes() []Scope
 	// Install adds or updates skein's hooks in the settings file of the
 	// scope, leaving everything else as it is.
 	Install(InstallOptions) (Change, error)
@@ -180,6 +193,17 @@ func Names() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// Detect returns the harnesses installed for this user, in order.
+func Detect() []Harness {
+	var out []Harness
+	for _, n := range Names() {
+		if h := harnesses[n]; h.Detected() {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // Handler handles one normalized event.
@@ -429,6 +453,10 @@ func (c *Capture) resolve(ctx context.Context, in HookInput) (resolve.Report, er
 		Harness: in.Harness, Session: in.SessionID, Device: d.Store.Device(),
 		Cwd: in.Cwd, Path: in.TranscriptPath,
 	}
+	if t, ok := transcriptsOf[in.Harness]; ok && ri.Path == "" && t.find != nil {
+		// The transcript may not exist yet; thread.seen then goes without.
+		ri.Path, _ = t.find(in.SessionID)
+	}
 	res, rec, err := resolve.NewRecorder(d.Store, d.Index, c.Config).Record(ctx, ri)
 	if err != nil {
 		return resolve.Report{}, err
@@ -515,9 +543,11 @@ func (c *Capture) Prompt(ctx context.Context, in HookInput) (HookOutput, error) 
 }
 
 // Detach hands in to a detached worker, so Stop and SessionEnd return at
-// once and the transcript is parsed after the hook has exited.
+// once and the transcript is parsed after the hook has exited. Without a
+// transcript path, the worker looks the transcript up by session id where
+// the harness allows it (Codex).
 func (c *Capture) Detach(_ context.Context, in HookInput) (HookOutput, error) {
-	if in.TranscriptPath == "" {
+	if !canFindTranscript(in) {
 		return HookOutput{}, nil
 	}
 	return HookOutput{}, c.Spawn(in)

@@ -14,6 +14,7 @@ func userSettings(t *testing.T, content string) string {
 	dir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "no-codex"))
 	path := filepath.Join(dir, "settings.json")
 	if content != "" {
 		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
@@ -82,14 +83,14 @@ func TestClaudeInstall(t *testing.T) {
 		t.Errorf("user's Stop hook = %v", cmd)
 	}
 	for _, e := range claudeEvents {
-		hs := c.handlers(hooks, e.native)
+		hs := claudeFile.handlers(hooks, e.native)
 		if len(hs) != 1 {
 			t.Fatalf("%s: %d skein hooks", e.native, len(hs))
 		}
-		if got := hs[0].vals["command"]; got != "skein hook claude "+e.arg {
+		if got := hs[0].hook.vals["command"]; got != "skein hook claude "+e.arg {
 			t.Errorf("%s command = %v", e.native, got)
 		}
-		if got := hs[0].vals["type"]; got != "command" {
+		if got := hs[0].hook.vals["type"]; got != "command" {
 			t.Errorf("%s type = %v", e.native, got)
 		}
 	}
