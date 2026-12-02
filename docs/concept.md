@@ -34,7 +34,7 @@ skein makes the **task** the first-class, local unit, linking many threads, tick
 | Surface | Role |
 |---|---|
 | Harness hooks (SessionStart, UserPromptSubmit, Stop) | silent capture and task resolution |
-| Git hook (`prepare-commit-msg`) | adds a `Skein-Task:` trailer |
+| Git hooks (`commit-msg`, `post-commit`), opt-in per repository | add a `Skein-Task:` trailer and link the commit |
 | MCP server | agents find, start, link and resume tasks |
 | `/skein` slash command or skill | explicit control |
 | `skein` CLI | triage, reports, sync, harnesses without hooks |
@@ -42,19 +42,23 @@ skein makes the **task** the first-class, local unit, linking many threads, tick
 
 ### Session start: resolving the task
 
-`skein resolve --cwd --branch --session <id>` tries, in order:
+`skein resolve --cwd --branch --harness --session <id>` tries, in order:
 
 1. the session is already linked → that task;
 2. the branch or worktree is mapped to a task → that task;
 3. the branch name contains a ticket key from a configured prefix → the task linked to that ticket, created if missing;
 4. otherwise the thread stays unattached.
 
+Only open tasks match, the most recently active one wins, shared branches (`main`, `master`, …) and the primary checkout never map by themselves, and ticket keys are recognised only for configured prefixes. See [ADR 0009](adr/0009-task-resolution.md).
+
 The hook injects one line of context, for example:
 
 ```
-[skein] Task "Export invoices as CSV" · BLA-733 · PR #88 (open)
+[skein] Task "Export invoices as CSV" (1v6r4xna) · BLA-733 · PR #88 (open)
         4 earlier threads · last: "pagination done, timezone bug left" · $3.10 so far
 ```
+
+It records what it finds in one locked batch, only what is missing, so calling it again writes nothing ([ADR 0010](adr/0010-recording-resolution.md)).
 
 ### Linking tickets
 

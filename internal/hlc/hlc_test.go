@@ -97,3 +97,19 @@ func TestParseRejectsMalformed(t *testing.T) {
 		}
 	}
 }
+
+func TestLastIsTheWatermark(t *testing.T) {
+	wall := int64(1_000)
+	c := fixedClock("a", &wall)
+	if got := c.Last(); got.WallMs != 0 || got.Counter != 0 || got.Device != "a" {
+		t.Fatalf("Last of a new clock = %v", got)
+	}
+	issued := c.Now()
+	if got := c.Last(); got != issued {
+		t.Fatalf("Last = %v, want %v", got, issued)
+	}
+	c.Observe(Timestamp{WallMs: 9_000, Counter: 3, Device: "b"})
+	if got := c.Last(); got != (Timestamp{WallMs: 9_000, Counter: 3, Device: "a"}) {
+		t.Fatalf("Last after Observe = %v", got)
+	}
+}

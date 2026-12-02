@@ -1,0 +1,634 @@
+// Package hooks is the runtime harness hooks share (ADR 0016): a fail-open
+// runner, a dispatcher from normalized events to handlers, detached
+// workers, and installers that patch each harness's settings file.
+package hooks
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/allanclempe/skein/internal/config"
+	"github.com/allanclempe/skein/internal/index"
+	"github.com/allanclempe/skein/internal/resolve"
+	"github.com/allanclempe/skein/internal/store"
+	"github.com/allanclempe/skein/internal/summary"
+	"github.com/allanclempe/skein/internal/task"
+)
+
+// Normalized events, the same for every harness.
+const (
+	EventSessionStart = "session_start"
+	EventPrompt       = "prompt"
+	EventStop         = "stop"
+	EventSessionEnd   = "session_end"
+)
+
+// HookInput is what a harness passes a hook, normalized across harnesses.
+type HookInput struct {
+	Harness string `json:"harness"`
+	// Event is the normalized event, "" when skein does not know the
+	// harness's event.
+	Event string `json:"event"`
+	// NativeEvent is the event as the harness names it (SessionStart).
+	NativeEvent    string `json:"native_event"`
+	SessionID      string `json:"session_id,omitempty"`
+	TranscriptPath string `json:"transcript_path,omitempty"`
+	Cwd            string `json:"cwd,omitempty"`
+	// Source is why a session started (startup, resume, clear, compact).
+	Source string `json:"source,omitempty"`
+	// Prompt is the submitted prompt, on EventPrompt.
+	Prompt string `json:"prompt,omitempty"`
+	// Reason is why a session ended, on EventSessionEnd.
+	Reason string `json:"reason,omitempty"`
+	// Raw is the harness's input as received.
+	Raw json.RawMessage `json:"-"`
+}
+
+// HookOutput is what a handler returns to the harness.
+type HookOutput struct {
+	// Context is text for the agent to see, on the events whose harness
+	// passes hook output on as context; "" adds nothing.
+	Context string `json:"context,omitempty"`
+	// SystemMessage is a line for the user to see, not the agent, on the
+	// events whose harness shows one (Claude Code's Stop); "" adds
+	// nothing.
+	SystemMessage string `json:"system_message,omitempty"`
+}
+
+// Scope is which settings file of a harness an installer patches.
+type Scope string
+
+// Scopes, from the most to the least shared.
+const (
+	ScopeUser    Scope = "user"
+	ScopeProject Scope = "project"
+	ScopeLocal   Scope = "local"
+)
+
+// ParseScope validates s; "" is ScopeUser.
+func ParseScope(s string) (Scope, error) {
+	switch Scope(s) {
+	case "", ScopeUser:
+		return ScopeUser, nil
+	case ScopeProject, ScopeLocal:
+		return Scope(s), nil
+	}
+	return "", fmt.Errorf("--scope %q: want user, project or local", s)
+}
+
+// InstallOptions say where and how an installer works.
+type InstallOptions struct {
+	Scope Scope
+	// ProjectDir is the project root, for ScopeProject and ScopeLocal.
+	ProjectDir string
+	// Binary is how hooks invoke skein, ready for a shell command line
+	// (see ResolveBinary); Install needs it.
+	Binary string
+	// DryRun reports the change without writing it.
+	DryRun bool
+}
+
+// Actions an installer reports per event.
+const (
+	ActionAdded     = "added"
+	ActionUpdated   = "updated"
+	ActionUnchanged = "unchanged"
+	ActionRemoved   = "removed"
+	ActionAbsent    = "absent"
+)
+
+// EventChange is what an install or uninstall did to one event's hooks.
+type EventChange struct {
+	Event   string `json:"event"`
+	Action  string `json:"action"`
+	Command string `json:"command,omitempty"`
+}
+
+// Change is what an install or uninstall did to a settings file.
+type Change struct {
+	Harness string        `json:"harness"`
+	Scope   Scope         `json:"scope"`
+	Path    string        `json:"path"`
+	DryRun  bool          `json:"dry_run"`
+	Changed bool          `json:"changed"`
+	Events  []EventChange `json:"events"`
+	// Warnings say why the harness may not run the hooks yet.
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// EventStatus is whether skein's hook is installed for one event.
+type EventStatus struct {
+	Event     string `json:"event"`
+	Installed bool   `json:"installed"`
+	// Commands are skein's hook commands found for the event; more than
+	// one means a duplicate, which install removes.
+	Commands []string `json:"commands"`
+	// State is whether the harness will run the installed hook, for
+	// harnesses that gate hooks (Codex: trusted, review pending,
+	// disabled); "" otherwise.
+	State string `json:"state,omitempty"`
+}
+
+// Status is which of skein's hooks a settings file holds.
+type Status struct {
+	Harness string        `json:"harness"`
+	Scope   Scope         `json:"scope"`
+	Path    string        `json:"path"`
+	Exists  bool          `json:"exists"`
+	Events  []EventStatus `json:"events"`
+	// Warnings say why the harness may not run the hooks.
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// Harness is one harness's hooks: its installer and its input and output
+// formats.
+type Harness interface {
+	// Name is the harness's name in commands (claude).
+	Name() string
+	// Detected reports whether the harness is installed for this user:
+	// its configuration directory exists.
+	Detected() bool
+	// Scopes are the scopes the harness has settings files for.
+	Scopes() []Scope
+	// Install adds or updates skein's hooks in the settings file of the
+	// scope, leaving everything else as it is.
+	Install(InstallOptions) (Change, error)
+	// Uninstall removes skein's hooks, and only them.
+	Uninstall(InstallOptions) (Change, error)
+	// Status reports which of skein's hooks are installed.
+	Status(InstallOptions) (Status, error)
+	// Normalize returns the normalized event of nativeEvent, "" for an
+	// event skein does not handle.
+	Normalize(nativeEvent string) string
+	// Decode normalizes the input of nativeEvent, the event named in the
+	// hook command (taken from the input when "").
+	Decode(nativeEvent string, raw []byte) (HookInput, error)
+	// Encode renders out for the harness; nil writes nothing.
+	Encode(in HookInput, out HookOutput) []byte
+}
+
+var harnesses = map[string]Harness{}
+
+func register(h Harness) { harnesses[h.Name()] = h }
+
+// Lookup returns the harness named name.
+func Lookup(name string) (Harness, error) {
+	if h, ok := harnesses[name]; ok {
+		return h, nil
+	}
+	return nil, fmt.Errorf("unknown harness %q: want one of %s", name, strings.Join(Names(), ", "))
+}
+
+// Names lists the harnesses with hooks, in order.
+func Names() []string {
+	names := make([]string, 0, len(harnesses))
+	for n := range harnesses {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// Detect returns the harnesses installed for this user, in order.
+func Detect() []Harness {
+	var out []Harness
+	for _, n := range Names() {
+		if h := harnesses[n]; h.Detected() {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// Handler handles one normalized event.
+type Handler func(context.Context, HookInput) (HookOutput, error)
+
+// Dispatcher routes normalized events to their handlers. An event without
+// a handler does nothing.
+type Dispatcher struct {
+	handlers map[string]Handler
+}
+
+// NewDispatcher returns a dispatcher without handlers.
+func NewDispatcher() *Dispatcher { return &Dispatcher{handlers: map[string]Handler{}} }
+
+// Handle sets the handler of event.
+func (d *Dispatcher) Handle(event string, h Handler) { d.handlers[event] = h }
+
+// Dispatch runs the handler of in.Event.
+func (d *Dispatcher) Dispatch(ctx context.Context, in HookInput) (HookOutput, error) {
+	h, ok := d.handlers[in.Event]
+	if !ok {
+		return HookOutput{}, nil
+	}
+	return h(ctx, in)
+}
+
+// Budget is how long a hook may take on event before RunSafe gives up on
+// it. It stays well inside the timeout installers write into the
+// harness's settings, so the harness never has to kill a hook.
+func Budget(event string) time.Duration {
+	switch event {
+	case EventPrompt:
+		return 2 * time.Second
+	case EventSessionEnd:
+		return time.Second
+	default:
+		return 5 * time.Second
+	}
+}
+
+// maxInput caps what a hook reads from stdin.
+const maxInput = 16 << 20
+
+// Run reads the harness's input from stdin, dispatches it and writes the
+// output to stdout, all inside RunSafe with the event's Budget: whatever
+// goes wrong is logged and the hook writes nothing.
+func Run(ctx context.Context, h Harness, d *Dispatcher, nativeEvent string, stdin io.Reader, stdout io.Writer, log *Logger) {
+	budget := Budget(h.Normalize(nativeEvent))
+	label := h.Name() + " " + nativeEvent
+	RunSafe(ctx, stdout, budget, log, label, func(ctx context.Context) ([]byte, error) {
+		raw, err := io.ReadAll(io.LimitReader(stdin, maxInput))
+		if err != nil {
+			return nil, fmt.Errorf("read input: %w", err)
+		}
+		in, err := h.Decode(nativeEvent, raw)
+		if err != nil {
+			return nil, err
+		}
+		out, err := d.Dispatch(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		return h.Encode(in, out), nil
+	})
+}
+
+// ErrTimeout is logged when a hook runs past its budget.
+var ErrTimeout = errors.New("hook timed out")
+
+// RunSafe runs fn with a deadline of timeout and writes what it returns to
+// stdout. It never fails and never panics: a panic, an error or running
+// past the deadline is logged to log and leaves stdout empty, so a broken
+// hook can never block or confuse the harness. A timed-out fn is left
+// running; hooks exit right after RunSafe, which ends it.
+func RunSafe(ctx context.Context, stdout io.Writer, timeout time.Duration, log *Logger, label string, fn func(context.Context) ([]byte, error)) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	type result struct {
+		out []byte
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- result{err: fmt.Errorf("panic: %v\n%s", r, debug.Stack())}
+			}
+		}()
+		out, err := fn(ctx)
+		done <- result{out, err}
+	}()
+	var res result
+	select {
+	case res = <-done:
+	case <-ctx.Done():
+		res.err = fmt.Errorf("%w after %s", ErrTimeout, timeout)
+	}
+	if res.err != nil {
+		log.Printf("%s: %v", label, res.err)
+		return
+	}
+	if len(res.out) == 0 {
+		return
+	}
+	if _, err := stdout.Write(res.out); err != nil {
+		log.Printf("%s: write output: %v", label, err)
+	}
+}
+
+// LogFile is the hook log's name in the data directory.
+const LogFile = "hook.log"
+
+// maxLog is the size past which the hook log is moved to hook.log.1.
+const maxLog = 1 << 20
+
+// Logger appends lines to the hook log. A nil Logger, or one whose
+// directory does not exist (skein is not initialized), logs nothing, and
+// failing to log is ignored: logging must never break a hook.
+type Logger struct {
+	Path string
+	// Now is time.Now, replaced in tests.
+	Now func() time.Time
+	mu  sync.Mutex
+}
+
+// NewLogger returns a logger writing to hook.log in home.
+func NewLogger(home string) *Logger {
+	return &Logger{Path: filepath.Join(home, LogFile), Now: time.Now}
+}
+
+// Printf logs one line, prefixed with the time and process id.
+func (l *Logger) Printf(format string, args ...any) {
+	if l == nil || l.Path == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, err := os.Stat(filepath.Dir(l.Path)); err != nil {
+		return
+	}
+	if info, err := os.Stat(l.Path); err == nil && info.Size() > maxLog {
+		_ = os.Rename(l.Path, l.Path+".1")
+	}
+	f, err := os.OpenFile(l.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	now := time.Now
+	if l.Now != nil {
+		now = l.Now
+	}
+	msg := strings.TrimRight(fmt.Sprintf(format, args...), "\n")
+	_, _ = fmt.Fprintf(f, "%s [%d] %s\n", now().UTC().Format(time.RFC3339), os.Getpid(), msg)
+}
+
+// ResolveBinary returns how hooks should invoke skein: bare "skein" when
+// lookPath finds it on PATH, else the path of the running executable as
+// executable returns it (symbolic links are kept, so a Homebrew or
+// go-install link keeps pointing at upgrades), quoted for a shell.
+func ResolveBinary(lookPath func(string) (string, error), executable func() (string, error)) (string, error) {
+	if _, err := lookPath("skein"); err == nil {
+		return "skein", nil
+	}
+	exe, err := executable()
+	if err != nil {
+		return "", fmt.Errorf("cannot find the skein executable (%v); pass --binary", err)
+	}
+	return ShellQuote(filepath.ToSlash(exe)), nil
+}
+
+// ShellQuote quotes s for a POSIX shell when it holds anything but
+// letters, digits and -_./:@+~=,.
+func ShellQuote(s string) string {
+	if s != "" && !strings.ContainsFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_./:@+~=,", r))
+	}) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// Data is the opened data directory live capture works on.
+type Data struct {
+	Home  string
+	Store *store.Store
+	Index *index.Index
+	// Tasks reads tasks with costs priced leniently: a broken price table
+	// never fails a hook (ADR 0015).
+	Tasks *task.Service
+}
+
+// Capture is live capture (ADR 0017): the handlers of the four normalized
+// events. Only what a handler needs is opened: a prompt without a ticket
+// key never touches the index.
+type Capture struct {
+	// Config is the loaded config.toml; its [tickets] prefixes are
+	// compiled once into a TicketMatcher.
+	Config *config.Config
+	// Open opens the data directory and returns it with its closer.
+	Open func(context.Context) (*Data, func() error, error)
+	// Spawn starts the detached worker that runs Work for in.
+	Spawn func(in HookInput) error
+	// Log receives what handlers recover from without failing.
+	Log *Logger
+	// Now is time.Now, replaced in tests; it times the summary debounce
+	// and stamps the nudge.
+	Now func() time.Time
+	// NudgeBudget bounds the nudge on Stop; 0 means NudgeBudget.
+	NudgeBudget time.Duration
+
+	once    sync.Once
+	tickets *TicketMatcher
+}
+
+// Dispatcher routes the normalized events to c's handlers: SessionStart
+// resolves and records the session, a prompt suggests the tasks of the
+// ticket keys it names, Stop nudges once to attach a substantial
+// unattached session, and Stop and SessionEnd hand the transcript to a
+// detached worker.
+func (c *Capture) Dispatcher() *Dispatcher {
+	d := NewDispatcher()
+	d.Handle(EventSessionStart, c.SessionStart)
+	d.Handle(EventPrompt, c.Prompt)
+	d.Handle(EventStop, c.Stop)
+	d.Handle(EventSessionEnd, c.Detach)
+	return d
+}
+
+// SessionStart records the thread and resolves its task in-process, as
+// `skein resolve` does (thread.seen, and task.created and segment.started
+// as needed; nothing twice, so resume, clear and compact add nothing), and
+// tells the agent its task and session id. The session id is given even
+// when recording fails, so the agent can always name its session.
+func (c *Capture) SessionStart(ctx context.Context, in HookInput) (HookOutput, error) {
+	if in.SessionID == "" {
+		return HookOutput{}, errors.New("no session id in the hook input")
+	}
+	report, err := c.resolve(ctx, in)
+	if err != nil {
+		c.Log.Printf("%s %s: %v", in.Harness, in.NativeEvent, err)
+	}
+	return HookOutput{Context: SessionContext(in.SessionID, report)}, nil
+}
+
+func (c *Capture) resolve(ctx context.Context, in HookInput) (resolve.Report, error) {
+	d, closeData, err := c.Open(ctx)
+	if err != nil {
+		return resolve.Report{}, err
+	}
+	defer closeData()
+	ri := resolve.Input{
+		Harness: in.Harness, Session: in.SessionID, Device: d.Store.Device(),
+		Cwd: in.Cwd, Path: in.TranscriptPath,
+	}
+	if t, ok := transcriptsOf[in.Harness]; ok && ri.Path == "" && t.find != nil {
+		// The transcript may not exist yet; thread.seen then goes without.
+		ri.Path, _ = t.find(in.SessionID)
+	}
+	res, rec, err := resolve.NewRecorder(d.Store, d.Index, c.Config).Record(ctx, ri)
+	if err != nil {
+		return resolve.Report{}, err
+	}
+	return resolve.NewReport(ctx, d.Tasks, d.Index, ri, res, rec)
+}
+
+// SessionContext is what SessionStart shows the agent: the task's context
+// lines and the session id, or a line saying the session is on no task.
+func SessionContext(session string, r resolve.Report) string {
+	if r.Context == "" {
+		return "[skein] No task for this session yet (session:" + session + ")"
+	}
+	return r.Context + "\n        session:" + session
+}
+
+// matcher returns the compiled ticket key matcher.
+func (c *Capture) matcher() *TicketMatcher {
+	c.once.Do(func() {
+		var prefixes map[string]string
+		if c.Config != nil {
+			prefixes = c.Config.Tickets.Prefixes
+		}
+		c.tickets = NewTicketMatcher(prefixes)
+	})
+	return c.tickets
+}
+
+// Prompt suggests, for each configured ticket key the prompt names, the
+// task linked to it, unless the session is on that task already. It only
+// suggests: nothing is recorded, and the prompt is never stored or
+// logged. A prompt without a key returns before opening anything.
+func (c *Capture) Prompt(ctx context.Context, in HookInput) (HookOutput, error) {
+	keys := c.matcher().ExtractTicketKeys(in.Prompt)
+	if len(keys) == 0 || in.SessionID == "" {
+		return HookOutput{}, nil
+	}
+	d, closeData, err := c.Open(ctx)
+	if err != nil {
+		return HookOutput{}, err
+	}
+	defer closeData()
+	if _, err := d.Index.Sync(ctx, d.Store); err != nil {
+		return HookOutput{}, err
+	}
+	cur, on, err := d.Index.SessionCurrentTask(ctx, in.Harness, in.SessionID)
+	if err != nil {
+		return HookOutput{}, err
+	}
+	var lines []string
+	for _, k := range keys {
+		found, err := d.Index.TasksByTicketKey(ctx, k.Provider, k.Key)
+		if err != nil {
+			return HookOutput{}, err
+		}
+		var open *index.Candidate
+		for i := range found {
+			if !found[i].Closed {
+				open = &found[i]
+				break
+			}
+		}
+		switch {
+		case open == nil:
+			lines = append(lines, "[skein] "+k.Key+" has no open task yet")
+		case on && open.ID == cur.ID:
+		default:
+			t, err := d.Tasks.Resolve(ctx, open.ID)
+			if err != nil {
+				return HookOutput{}, err
+			}
+			lines = append(lines, `[skein] `+k.Key+` is task "`+t.Title+`" (`+t.ShortID+`)`)
+		}
+	}
+	if len(lines) == 0 {
+		return HookOutput{}, nil
+	}
+	where := "this session is on no task"
+	if on {
+		where = `this session is on "` + cur.Title + `"`
+	}
+	lines = append(lines, "        "+where+"; if the work moves there, switch this session (session:"+in.SessionID+")")
+	return HookOutput{Context: strings.Join(lines, "\n")}, nil
+}
+
+// Detach hands in to a detached worker, so Stop and SessionEnd return at
+// once and the transcript is parsed after the hook has exited. Without a
+// transcript path, the worker looks the transcript up by session id where
+// the harness allows it (Codex).
+func (c *Capture) Detach(_ context.Context, in HookInput) (HookOutput, error) {
+	if !canFindTranscript(in) {
+		return HookOutput{}, nil
+	}
+	return HookOutput{}, c.Spawn(in)
+}
+
+// Work is the detached worker of Stop and SessionEnd: it records the
+// session's usage from its transcript (RecordUsage), with its handoff
+// summary unless [summary] mode is off (ADR 0020). After Stop, a
+// heuristic summary is written at most once a minute; SessionEnd writes
+// it whenever it changed, and with mode "llm" asks the LLM for it first,
+// falling back to the heuristic (ADR 0029); Stop never calls the LLM.
+// The summary's text and the digest are never logged.
+func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
+	d, closeData, err := c.Open(ctx)
+	if err != nil {
+		return UsageResult{}, err
+	}
+	defer closeData()
+	trigger := summary.Stop
+	if in.Event == EventSessionEnd {
+		trigger = summary.End
+	}
+	var cfg config.Summary
+	if c.Config != nil {
+		cfg = c.Config.Summary
+	}
+	p := summary.New(cfg, c.Log.Printf)
+	p.Now = c.Now
+	decide, prepare := p.Funcs(trigger)
+	return RecordUsage(ctx, d, in, decide, prepare)
+}
+
+// WorkerBudget bounds a detached worker. Nobody waits for it, but a stuck
+// worker must not hold the store lock forever.
+const WorkerBudget = 2 * time.Minute
+
+// workerPayload is the part of a HookInput a worker gets: never the
+// prompt or the raw input.
+type workerPayload struct {
+	Harness        string `json:"harness"`
+	Event          string `json:"event"`
+	NativeEvent    string `json:"native_event"`
+	SessionID      string `json:"session_id"`
+	TranscriptPath string `json:"transcript_path"`
+	Cwd            string `json:"cwd"`
+	Reason         string `json:"reason,omitempty"`
+}
+
+// EncodePayload renders in for a worker's --payload-b64, leaving out the
+// prompt and the raw input.
+func EncodePayload(in HookInput) string {
+	b, _ := json.Marshal(workerPayload{
+		Harness: in.Harness, Event: in.Event, NativeEvent: in.NativeEvent, SessionID: in.SessionID,
+		TranscriptPath: in.TranscriptPath, Cwd: in.Cwd, Reason: in.Reason,
+	})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// DecodePayload reads a worker's --payload-b64.
+func DecodePayload(s string) (HookInput, error) {
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return HookInput{}, fmt.Errorf("worker payload: %w", err)
+	}
+	var p workerPayload
+	if err := json.Unmarshal(b, &p); err != nil {
+		return HookInput{}, fmt.Errorf("worker payload: %w", err)
+	}
+	return HookInput{
+		Harness: p.Harness, Event: p.Event, NativeEvent: p.NativeEvent, SessionID: p.SessionID,
+		TranscriptPath: p.TranscriptPath, Cwd: p.Cwd, Reason: p.Reason,
+	}, nil
+}

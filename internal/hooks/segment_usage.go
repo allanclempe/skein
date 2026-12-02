@@ -1,0 +1,232 @@
+package hooks
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/allanclempe/skein/internal/event"
+	"github.com/allanclempe/skein/internal/index"
+	"github.com/allanclempe/skein/internal/scanner"
+	"github.com/allanclempe/skein/internal/scanner/claude"
+	"github.com/allanclempe/skein/internal/scanner/codex"
+)
+
+// transcripts is how one harness's sessions are read from disk: the scan
+// source sharing the cache, the files of a session, its parse, and how to
+// find its transcript when the hook input names none.
+type transcripts struct {
+	source  string
+	version int
+	files   func(ctx context.Context, path string) ([]string, error)
+	parse   func(ctx context.Context, path string) (scanner.SessionReport, error)
+	// noSession is the parse error of a transcript with nothing to record
+	// yet.
+	noSession error
+	// find returns the transcript of a session; nil when the harness always
+	// names it.
+	find func(session string) (string, error)
+}
+
+var transcriptsOf = map[string]transcripts{
+	event.HarnessClaude: {
+		source: claude.Source{}.Name(), version: claude.ParserVersion,
+		files:     func(_ context.Context, path string) ([]string, error) { return claude.SessionFiles(path) },
+		parse:     claude.ParseSession,
+		noSession: claude.ErrNoSession,
+	},
+	event.HarnessCodex: {
+		source: codex.Source{}.Name(), version: codex.ParserVersion,
+		files:     codex.SessionFiles,
+		parse:     codex.ParseSession,
+		noSession: codex.ErrNoSession,
+		find:      func(session string) (string, error) { return codex.FindRollout(session, nil) },
+	},
+}
+
+// canFindTranscript reports whether a worker can record in's usage: its
+// input names the transcript, or the harness can find it by session id.
+func canFindTranscript(in HookInput) bool {
+	if in.TranscriptPath != "" {
+		return true
+	}
+	t, ok := transcriptsOf[in.Harness]
+	return ok && t.find != nil && in.SessionID != ""
+}
+
+// UsageResult is what RecordUsage did.
+type UsageResult struct {
+	// Unchanged: every file of the session was parsed before in its
+	// current state (size and modification time), so nothing was read.
+	Unchanged bool `json:"unchanged"`
+	// Events counts the events written: thread.seen and usage.reported.
+	Events         int `json:"events"`
+	ThreadsSeen    int `json:"thread_seen"`
+	UsageReported  int `json:"usage_reported"`
+	SummaryWritten int `json:"summary_written"`
+	// SummaryDeferred: a new summary was held back (debounced); the
+	// session's files are left out of the scan cache so a later worker or
+	// scan reads them again.
+	SummaryDeferred bool `json:"summary_deferred"`
+}
+
+// RecordUsage brings the log up to date with the usage of in's session,
+// read from its transcript (found by session id when the input names
+// none and the harness allows it, as Codex does): per model, split at the thread's
+// segment.started boundaries (wall time of their HLC), written as
+// usage.reported only for the (segment, model) totals that changed. The
+// diff is the scanner runner's, so a hook and `skein scan` never disagree,
+// and both share the scan cache: a session whose files all have the size
+// and modification time last parsed is skipped without reading them, and
+// what the hook parsed is not parsed again by the next scan.
+//
+// summarize, when not nil, adds the session's handoff summary to the same
+// batch (ADR 0020); the transcript is parsed once for both. prepare, when
+// not nil, asks the LLM for it before the store lock (ADR 0029).
+func RecordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.SummaryFunc, prepare scanner.SummaryPrepareFunc) (UsageResult, error) {
+	t, ok := transcriptsOf[in.Harness]
+	if !ok {
+		return UsageResult{}, fmt.Errorf("no transcript parser for harness %q", in.Harness)
+	}
+	transcript := in.TranscriptPath
+	if transcript == "" {
+		if t.find == nil || in.SessionID == "" {
+			return UsageResult{}, errors.New("no transcript path in the hook input")
+		}
+		var err error
+		if transcript, err = t.find(in.SessionID); err != nil {
+			return UsageResult{}, err
+		}
+	}
+	source, version := t.source, t.version
+
+	paths, err := t.files(ctx, transcript)
+	switch {
+	case errors.Is(err, t.noSession):
+		// Nothing to record yet; a later run sees the transcript grow.
+		return UsageResult{}, nil
+	case err != nil:
+		return UsageResult{}, err
+	}
+	cachePath := filepath.Join(d.Home, scanner.StateFile)
+	cache, err := scanner.LoadCursorStore(cachePath)
+	if err != nil {
+		return UsageResult{}, err
+	}
+	// Stat before parsing: a file growing in between is parsed further
+	// than its recorded state, so the next run parses it again rather than
+	// skipping what it missed.
+	states := make([]scanner.FileState, len(paths))
+	unchanged := true
+	for i, p := range paths {
+		if states[i], err = scanner.StatFile(p, version); err != nil {
+			return UsageResult{}, err
+		}
+		if f, ok := cache.File(source, p); !ok || f != states[i] {
+			unchanged = false
+		}
+	}
+	if unchanged {
+		return UsageResult{Unchanged: true}, nil
+	}
+
+	var out UsageResult
+	rep, err := t.parse(ctx, transcript)
+	switch {
+	case errors.Is(err, t.noSession):
+		// Nothing to record yet; a later run sees the transcript grow.
+		return out, nil
+	case err != nil:
+		return out, err
+	}
+	for _, st := range states {
+		if mod := time.Unix(0, st.MtimeNs); mod.After(rep.ModTime) {
+			rep.ModTime = mod
+		}
+	}
+	// What the triage nudge of the next Stop reads (ADR 0024): the turns
+	// and edited files, as `skein inbox` would read them.
+	local := index.ThreadLocal{Harness: in.Harness, Session: rep.Session}
+	if info, err := os.Stat(transcript); err == nil && rep.Digest != nil {
+		turns := rep.Digest.Turns
+		local.Files, local.Turns, local.SourceMtime = slices.Clone(rep.Digest.Files), &turns, info.ModTime()
+	}
+	runner := scanner.NewRunner(d.Store, d.Index, d.Home)
+	runner.Summarize, runner.Prepare = summarize, prepare
+	res, err := runner.Report(ctx, []scanner.SessionReport{rep})
+	if err != nil {
+		return out, err
+	}
+	if local.Turns != nil && local.Session != "" {
+		if err := d.Index.PutThreadLocal(ctx, local); err != nil {
+			return out, err
+		}
+	}
+	out.Events = res.Events
+	for _, s := range res.Sources {
+		out.ThreadsSeen += s.ThreadsSeen
+		out.UsageReported += s.UsageReported
+		out.SummaryWritten += s.SummaryWritten
+	}
+	if out.SummaryDeferred = len(res.Deferred) > 0; out.SummaryDeferred {
+		return out, nil
+	}
+
+	// Reload the cache so what other workers or a scan saved meanwhile is
+	// kept; losing a race only costs a re-parse.
+	if cache, err = scanner.LoadCursorStore(cachePath); err != nil {
+		return out, err
+	}
+	for i, p := range paths {
+		cache.SetFile(source, p, states[i])
+	}
+	return out, cache.Save()
+}
+
+// ReadSession parses the transcript of harness's session for its digest
+// and usage, as a worker does: path, else the transcript found by session
+// id where the harness allows it. ModTime is the latest modification time
+// of the session's files.
+func ReadSession(ctx context.Context, harness, session, path string) (scanner.SessionReport, error) {
+	t, ok := transcriptsOf[harness]
+	if !ok {
+		return scanner.SessionReport{}, fmt.Errorf("no transcript parser for harness %q", harness)
+	}
+	if path == "" {
+		if t.find == nil || session == "" {
+			return scanner.SessionReport{}, errors.New("no transcript path known")
+		}
+		var err error
+		if path, err = t.find(session); err != nil {
+			return scanner.SessionReport{}, err
+		}
+	}
+	paths, err := t.files(ctx, path)
+	if err != nil {
+		return scanner.SessionReport{}, err
+	}
+	rep, err := t.parse(ctx, path)
+	if err != nil {
+		return rep, err
+	}
+	for _, p := range paths {
+		if info, err := os.Stat(p); err == nil && info.ModTime().After(rep.ModTime) {
+			rep.ModTime = info.ModTime()
+		}
+	}
+	return rep, nil
+}
+
+// IsNoSession reports whether err says a transcript holds no session yet.
+func IsNoSession(err error) bool {
+	for _, t := range transcriptsOf {
+		if errors.Is(err, t.noSession) {
+			return true
+		}
+	}
+	return false
+}
