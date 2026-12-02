@@ -15,7 +15,7 @@ import (
 // ResumeThreadInput is resume_thread's input.
 type ResumeThreadInput struct {
 	Session string `json:"session,omitempty" jsonschema:"the thread's session id; leave empty to resume the task's most recent thread"`
-	Harness string `json:"harness,omitempty" jsonschema:"claude or codex; needed only when both have a session with this id"`
+	Harness string `json:"harness,omitempty" jsonschema:"claude, codex or agy; needed only when several have a session with this id"`
 	Task    string `json:"task,omitempty" jsonschema:"without session: the task (id, short id or ticket key) whose most recent thread to resume, one on this device first"`
 }
 
@@ -112,12 +112,15 @@ func resumeThread(ctx context.Context, b *Backend, in ResumeThreadInput) (Resume
 //
 //	claude: cd '<cwd>' && claude -r <session>
 //	codex:  codex resume -C '<cwd>' <session>
+//	agy:    cd '<cwd>' && agy --conversation <session>
 func ResumeCommand(harness, session, cwd string) (string, error) {
 	switch harness {
 	case event.HarnessClaude:
 		return "cd " + ShellQuote(cwd) + " && claude -r " + quoteWord(session), nil
 	case event.HarnessCodex:
 		return "codex resume -C " + ShellQuote(cwd) + " " + quoteWord(session), nil
+	case event.HarnessAgy:
+		return "cd " + ShellQuote(cwd) + " && agy --conversation " + quoteWord(session), nil
 	}
 	return "", fmt.Errorf("skein does not know how to resume a %q thread", harness)
 }

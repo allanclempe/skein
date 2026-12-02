@@ -17,6 +17,7 @@ import (
 	"github.com/allanclempe/skein/internal/index"
 	"github.com/allanclempe/skein/internal/resolve"
 	"github.com/allanclempe/skein/internal/scanner"
+	"github.com/allanclempe/skein/internal/scanner/agy"
 	"github.com/allanclempe/skein/internal/scanner/claude"
 	"github.com/allanclempe/skein/internal/scanner/codex"
 	"github.com/allanclempe/skein/internal/store"
@@ -55,6 +56,7 @@ func New(s *store.Store, ix *index.Index, tasks *task.Service, cfg *config.Confi
 		Parsers: map[string]Parser{
 			event.HarnessClaude: claude.ParseSession,
 			event.HarnessCodex:  codex.ParseSession,
+			event.HarnessAgy:    agy.ParseSession,
 		},
 	}
 }

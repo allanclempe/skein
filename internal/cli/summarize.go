@@ -177,7 +177,7 @@ date is skipped, so running it again writes nothing.`,
 	fl := cmd.Flags()
 	fl.BoolVar(&missing, "missing", false, "summarize every session whose summary is missing or out of date")
 	fl.StringVar(&mode, "mode", "", "heuristic or llm (default: [summary] mode)")
-	fl.StringVar(&harness, "harness", "", "only sessions of this harness (claude, codex)")
+	fl.StringVar(&harness, "harness", "", "only sessions of this harness (claude, codex, agy)")
 	fl.BoolVar(&jsonOut, "json", false, "print the result as JSON")
 	return cmd
 }

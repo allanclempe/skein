@@ -572,6 +572,9 @@ func (c *Capture) Detach(_ context.Context, in HookInput) (HookOutput, error) {
 // falling back to the heuristic (ADR 0029); Stop never calls the LLM.
 // The summary's text and the digest are never logged.
 func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
+	if err := settle(ctx, in.Harness); err != nil {
+		return UsageResult{}, err
+	}
 	d, closeData, err := c.Open(ctx)
 	if err != nil {
 		return UsageResult{}, err

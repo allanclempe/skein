@@ -18,13 +18,21 @@ import (
 const (
 	HarnessClaude = "claude"
 	HarnessCodex  = "codex"
+	// HarnessAgy is the Antigravity CLI, named after its binary.
+	HarnessAgy = "agy"
 )
 
-var harnesses = map[string]bool{HarnessClaude: true, HarnessCodex: true}
+// harnessNames are the registered harnesses, in the order they are listed.
+var harnessNames = []string{HarnessClaude, HarnessCodex, HarnessAgy}
+
+var harnesses = map[string]bool{HarnessClaude: true, HarnessCodex: true, HarnessAgy: true}
 
 // KnownHarness reports whether name is a registered harness, one writers
 // may emit.
 func KnownHarness(name string) bool { return harnesses[name] }
+
+// Harnesses returns the registered harnesses, in a fixed order.
+func Harnesses() []string { return append([]string(nil), harnessNames...) }
 
 // Payload is the typed data of one event type.
 type Payload interface {

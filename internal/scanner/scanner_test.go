@@ -569,6 +569,45 @@ func TestWalkGroups(t *testing.T) {
 	}
 }
 
+func TestParseGroups(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a.jsonl"), filepath.Join(dir, "b.jsonl")
+	for _, p := range []string{a, b} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache, err := LoadCursorStore(filepath.Join(t.TempDir(), StateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups := map[string][]string{
+		"s1":   {b, a},
+		"gone": {filepath.Join(dir, "missing.jsonl")},
+	}
+	run := func() (*Scope, []string) {
+		sc := &Scope{source: "x", cache: cache}
+		var parsed []string
+		err := ParseGroups(context.Background(), sc, 1, groups, func(name string, paths []string) ([]SessionReport, error) {
+			parsed = append(parsed, name+":"+strings.Join([]string{filepath.Base(paths[0]), filepath.Base(paths[len(paths)-1])}, ","))
+			return []SessionReport{{Session: name}}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sc, parsed
+	}
+	// A group's files are parsed in lexical order; one whose files are all
+	// gone is skipped.
+	if sc, parsed := run(); strings.Join(parsed, ";") != "s1:a.jsonl,b.jsonl" || sc.parsed != 2 ||
+		len(sc.files[[2]string{"", "s1"}]) != 2 {
+		t.Errorf("first run parsed %v, %d files", parsed, sc.parsed)
+	}
+	if sc, parsed := run(); len(parsed) != 0 || sc.skipped != 2 {
+		t.Errorf("second run parsed %v, skipped %d", parsed, sc.skipped)
+	}
+}
+
 func TestScanDropsHarnessCostAcrossSegments(t *testing.T) {
 	f := newFixture(t)
 	m := newMock()

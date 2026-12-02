@@ -205,7 +205,7 @@ deleted; skein inbox restore <session> brings a thread back.`,
 }
 
 func harnessFlag(cmd *cobra.Command, v *string) {
-	cmd.Flags().StringVar(v, "harness", "", "the session's harness ("+event.HarnessClaude+" or "+event.HarnessCodex+"), when both have the id")
+	cmd.Flags().StringVar(v, "harness", "", "the session's harness ("+strings.Join(event.Harnesses(), ", ")+"), when several have the id")
 }
 
 func newInboxAttachCmd(opts *options) *cobra.Command {
