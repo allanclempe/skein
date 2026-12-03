@@ -406,10 +406,11 @@ func WalkGroups(ctx context.Context, sc *Scope, parserVersion int, group func(pa
 	return ParseGroups(ctx, sc, parserVersion, groups, parse)
 }
 
-// ErrNotYet is returned by a group's parse when the group holds nothing to
-// report yet for a reason outside its files (agy's conversation not yet in
-// its summaries): its files are not marked parsed, so the next scan reads
-// them again even unchanged.
+// ErrNotYet is returned by a group's parse, with or without reports, when
+// what it reports may still change for a reason outside its files (agy's
+// conversation not yet in its summaries, or the summaries unreadable): the
+// reports are kept, but the files are not marked parsed, so the next scan
+// reads them again even unchanged.
 var ErrNotYet = errors.New("nothing to report yet")
 
 // ParseGroups is WalkGroups for sources that find their files themselves:
@@ -464,11 +465,10 @@ func ParseGroups(ctx context.Context, sc *Scope, parserVersion int, groups map[s
 			paths[i] = f.path
 		}
 		reports, err := parse(name, paths)
-		if errors.Is(err, ErrNotYet) {
-			// Left out of the cache, so the next scan reads it again.
-			continue
-		}
-		if err != nil {
+		// ErrNotYet keeps what the group reported but leaves its files out
+		// of the cache, so the next scan reads them again.
+		notYet := errors.Is(err, ErrNotYet)
+		if err != nil && !notYet {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 		var mod time.Time
@@ -487,6 +487,9 @@ func ParseGroups(ctx context.Context, sc *Scope, parserVersion int, groups map[s
 			}
 			sc.files[k] = append(sc.files[k], paths...)
 			sc.Report(r)
+		}
+		if notYet {
+			continue
 		}
 		for _, f := range files {
 			sc.Parsed(f.path, f.info, parserVersion)

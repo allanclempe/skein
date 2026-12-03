@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -325,11 +326,46 @@ func TestUnreadableSummaries(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(app, SummariesFile), []byte("garbage, not sqlite"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		rep, err := ParseSession(ctx, transcriptPath(app, "c-main", FullTranscript))
+		// The worker leaves the session to a later run rather than cache a
+		// read without its branch and subagents; a scan reports what
+		// history gives and reads it again (TestGroupResult).
+		if _, err := ParseSession(ctx, transcriptPath(app, "c-main", FullTranscript)); !errors.Is(err, ErrNoSession) {
+			t.Errorf("err = %v, want ErrNoSession", err)
+		}
+		convos, read, err := readConvos(ctx, app)
+		if err != nil || read || convos["c-main"].Cwd != "/w/app" || convos["c-main"].Known {
+			t.Errorf("readConvos = %+v, %v, %v", convos, read, err)
+		}
+		rep, err := parse(ctx, "c-main", []string{transcriptPath(app, "c-main", FullTranscript)}, convos)
 		if err != nil || rep.Cwd != "/w/app" || rep.Branch != "" {
-			t.Errorf("report = %+v, %v", rep, err)
+			t.Errorf("parse = %+v, %v", rep, err)
 		}
 	})
+}
+
+func TestGroupResult(t *testing.T) {
+	rep := scanner.SessionReport{Session: "s"}
+	none := fmt.Errorf("x: %w", ErrNoSession)
+	boom := errors.New("boom")
+	for _, c := range []struct {
+		name        string
+		err         error
+		read, known bool
+		reports     int
+		wantErr     error
+	}{
+		{"reported", nil, true, true, 1, nil},
+		{"reported from history, database unreadable: read again", nil, false, false, 1, scanner.ErrNotYet},
+		{"not placed yet: read again", none, true, false, 0, scanner.ErrNotYet},
+		{"database unreadable: read again", none, false, true, 0, scanner.ErrNotYet},
+		{"placed without a workspace: cached", none, true, true, 0, nil},
+		{"other errors fail", boom, true, true, 0, boom},
+	} {
+		got, err := groupResult(rep, c.err, c.read, c.known)
+		if len(got) != c.reports || !errors.Is(err, c.wantErr) || (c.wantErr == nil && err != nil) {
+			t.Errorf("%s: %d reports, err %v", c.name, len(got), err)
+		}
+	}
 }
 
 func openDB(t *testing.T, path string) *sql.DB {

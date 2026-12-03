@@ -85,7 +85,7 @@ func (Source) Scan(ctx context.Context, sc *scanner.Scope) error {
 		if len(found) == 0 {
 			continue
 		}
-		convos, err := readConvos(ctx, filepath.Dir(root))
+		convos, read, err := readConvos(ctx, filepath.Dir(root))
 		if err != nil {
 			return err
 		}
@@ -96,21 +96,32 @@ func (Source) Scan(ctx context.Context, sc *scanner.Scope) error {
 		}
 		err = scanner.ParseGroups(ctx, sc, ParserVersion, groups, func(key string, paths []string) ([]scanner.SessionReport, error) {
 			rep, err := parse(ctx, key, paths, convos)
-			if errors.Is(err, ErrNoSession) {
-				// agy may not have recorded where it runs yet: read the
-				// conversation again next scan.
-				return nil, scanner.ErrNotYet
-			}
-			if err != nil {
-				return nil, err
-			}
-			return []scanner.SessionReport{rep}, nil
+			return groupResult(rep, err, read, convos[key].Known)
 		})
 		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// groupResult is what a scan does with a session's parse: read is whether
+// agy's database could be read, known whether it has the conversation.
+// The session is read again next scan while the database may still place
+// it (it lacks the conversation yet, or could not be read); one it has
+// without a workspace is left as it is.
+func groupResult(rep scanner.SessionReport, err error, read, known bool) ([]scanner.SessionReport, error) {
+	switch {
+	case errors.Is(err, ErrNoSession) && (!read || !known):
+		return nil, scanner.ErrNotYet
+	case errors.Is(err, ErrNoSession):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case !read:
+		return []scanner.SessionReport{rep}, scanner.ErrNotYet
+	}
+	return []scanner.SessionReport{rep}, nil
 }
 
 // transcripts returns the transcript of each conversation in the brain
@@ -211,9 +222,15 @@ func sessionGroup(ctx context.Context, path string) (string, []string, map[strin
 		found = map[string]string{}
 	}
 	found[id] = transcript
-	convos, err := readConvos(ctx, filepath.Dir(brain))
+	convos, read, err := readConvos(ctx, filepath.Dir(brain))
 	if err != nil {
 		return "", nil, nil, err
+	}
+	if !read {
+		// Without agy's database the session's subagents and branch are
+		// unknown: leave it to the next worker or scan rather than cache
+		// a partial read.
+		return "", nil, nil, fmt.Errorf("%s: %w: agy's %s could not be read", transcript, ErrNoSession, SummariesFile)
 	}
 	key := rootOf(id, convos)
 	var paths []string

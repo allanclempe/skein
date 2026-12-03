@@ -35,22 +35,27 @@ type convo struct {
 	// and origin as agy recorded them, empty outside a repository.
 	Cwd, Branch, Remote string
 	Created             time.Time
+	// Known: the summaries database has the conversation, so what it says
+	// is what agy recorded, not yet to come.
+	Known bool
 }
 
 // readConvos reads every conversation of the app data directory app: the
 // summaries database, with the prompt history filling in the workspace of
 // conversations the database lacks. Both are agy's, so neither can fail a
 // scan: one that is missing, locked or not in a shape skein reads adds
-// nothing (ADR 0032), and the conversations it would have placed are read
-// again by the next scan. Only ctx ending is an error.
-func readConvos(ctx context.Context, app string) (map[string]convo, error) {
-	out, _ := readSummaries(ctx, filepath.Join(app, SummariesFile))
+// nothing (ADR 0032). read is false when the database exists but could not
+// be read whole: what was read from it may lack branches, repos and
+// parents, so callers read its conversations again later. Only ctx ending
+// is an error.
+func readConvos(ctx context.Context, app string) (convos map[string]convo, read bool, err error) {
+	out, serr := readSummaries(ctx, filepath.Join(app, SummariesFile))
 	if out == nil {
 		out = map[string]convo{}
 	}
 	hist, _ := readHistory(ctx, filepath.Join(app, historyFile))
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for id, cwd := range hist {
 		c := out[id]
@@ -59,7 +64,7 @@ func readConvos(ctx context.Context, app string) (map[string]convo, error) {
 			out[id] = c
 		}
 	}
-	return out, nil
+	return out, serr == nil, nil
 }
 
 // readSummaries reads the summaries database at path, read only. A missing
@@ -101,7 +106,7 @@ func readSummaries(ctx context.Context, path string) (map[string]convo, error) {
 		if err := rows.Scan(&id, &title, &uris, &par, &summary); err != nil || id.String == "" {
 			continue
 		}
-		c.ID, c.Title, c.Parent = id.String, strings.TrimSpace(title.String), par.String
+		c.ID, c.Title, c.Parent, c.Known = id.String, strings.TrimSpace(title.String), par.String, true
 		var list []string
 		if json.Unmarshal([]byte(uris.String), &list) == nil && len(list) > 0 {
 			c.Cwd = fileURIPath(list[0])

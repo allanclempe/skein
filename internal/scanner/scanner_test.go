@@ -617,9 +617,10 @@ func TestParseGroups(t *testing.T) {
 		calls := 0
 		err := ParseGroups(context.Background(), sc, 1, map[string][]string{"later": {c}}, func(string, []string) ([]SessionReport, error) {
 			calls++
-			return nil, ErrNotYet
+			return []SessionReport{{Session: "partial"}}, ErrNotYet
 		})
-		if err != nil || calls != 1 || sc.parsed != 0 || len(sc.reports) != 0 {
+		// What it reported is kept, its file is not cached.
+		if err != nil || calls != 1 || sc.parsed != 0 || len(sc.reports) != 1 {
 			t.Errorf("run %d: err %v, calls %d, parsed %d", i, err, calls, sc.parsed)
 		}
 	}
