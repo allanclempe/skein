@@ -97,7 +97,9 @@ func (Source) Scan(ctx context.Context, sc *scanner.Scope) error {
 		err = scanner.ParseGroups(ctx, sc, ParserVersion, groups, func(key string, paths []string) ([]scanner.SessionReport, error) {
 			rep, err := parse(ctx, key, paths, convos)
 			if errors.Is(err, ErrNoSession) {
-				return nil, nil
+				// agy may not have recorded where it runs yet: read the
+				// conversation again next scan.
+				return nil, scanner.ErrNotYet
 			}
 			if err != nil {
 				return nil, err
@@ -112,8 +114,12 @@ func (Source) Scan(ctx context.Context, sc *scanner.Scope) error {
 }
 
 // transcripts returns the transcript of each conversation in the brain
-// directory root, by conversation id. A missing root holds none.
+// directory root, by conversation id. A missing root, or one that is not
+// a directory (a --path naming a file), holds none.
 func transcripts(root string) (map[string]string, error) {
+	if info, err := os.Stat(root); errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
+		return nil, nil
+	}
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -191,12 +197,18 @@ func sessionGroup(ctx context.Context, path string) (string, []string, map[strin
 	if err != nil {
 		return "", nil, nil, err
 	}
-	if _, err := os.Stat(transcript); err != nil {
+	if _, err := os.Stat(transcript); errors.Is(err, fs.ErrNotExist) {
+		// agy writes it after the hook: nothing to record yet.
+		return "", nil, nil, fmt.Errorf("%s: %w", transcript, ErrNoSession)
+	} else if err != nil {
 		return "", nil, nil, err
 	}
 	found, err := transcripts(brain)
 	if err != nil {
 		return "", nil, nil, err
+	}
+	if found == nil {
+		found = map[string]string{}
 	}
 	found[id] = transcript
 	convos, err := readConvos(ctx, filepath.Dir(brain))
@@ -376,13 +388,15 @@ func (t *thread) read(ctx context.Context) error {
 			if s.Model != "" {
 				t.model = s.Model
 			}
-			if s.Index != nil {
-				if seen[*s.Index] {
-					break
-				}
-				seen[*s.Index] = true
+			if s.Index != nil && seen[*s.Index] {
+				break
 			}
+			// A step is spent once it records usage, so a copy logged
+			// before its tokens were known does not hide them.
 			if s.Input > 0 || s.Output > 0 || s.CacheRead > 0 {
+				if s.Index != nil {
+					seen[*s.Index] = true
+				}
 				t.usage = append(t.usage, scanner.UsagePoint{
 					At: s.createdAt, Model: or(s.Model, t.model, unknownModel),
 					Input: max(0, s.Input), Output: max(0, s.Output), CacheRead: max(0, s.CacheRead),

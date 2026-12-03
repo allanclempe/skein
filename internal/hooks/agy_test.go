@@ -123,6 +123,36 @@ func TestAgyInstallUpdatesAndKeepsEnabled(t *testing.T) {
 	}
 }
 
+func TestAgyKeepsUserHandlersInSkeinEntry(t *testing.T) {
+	path := agyHome(t, `{
+  "skein": {
+    "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "/me/audit.sh"}]}],
+    "Stop": [{"type": "command", "command": "/me/notify.sh"}]
+  }
+}`)
+	if _, err := (Agy{}).Install(InstallOptions{Binary: "skein"}); err != nil {
+		t.Fatal(err)
+	}
+	got := read(t, path)
+	if !strings.Contains(got, "/me/audit.sh") || !strings.Contains(got, "/me/notify.sh") || !strings.Contains(got, "skein hook agy stop") {
+		t.Fatalf("install lost the user's handlers:\n%s", got)
+	}
+	ch, err := Agy{}.Install(InstallOptions{Binary: "skein"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch.Changed {
+		t.Errorf("second install changed %+v", ch)
+	}
+	if _, err := (Agy{}).Uninstall(InstallOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	got = read(t, path)
+	if !strings.Contains(got, "/me/audit.sh") || !strings.Contains(got, "/me/notify.sh") || strings.Contains(got, "hook agy") {
+		t.Errorf("uninstall:\n%s", got)
+	}
+}
+
 func TestAgyUninstall(t *testing.T) {
 	path := agyHome(t, agyExisting)
 	if _, err := (Agy{}).Install(InstallOptions{Binary: "skein"}); err != nil {

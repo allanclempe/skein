@@ -290,6 +290,95 @@ func TestMissingSummariesAndHistory(t *testing.T) {
 	}
 }
 
+// agy's database in shapes skein does not expect never fails a parse:
+// what it cannot read adds nothing.
+func TestUnreadableSummaries(t *testing.T) {
+	ctx := context.Background()
+	t.Run("null columns", func(t *testing.T) {
+		app := fakeApp(t, map[string]map[string][]string{"c-main": {FullTranscript: mainLines}}, nil, nil, nil)
+		db := openDB(t, filepath.Join(app, SummariesFile))
+		mustExec(t, db, "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris text, parent_conversation_id text, raw_summary blob)")
+		mustExec(t, db, "INSERT INTO conversation_summaries VALUES ('c-main', NULL, NULL, NULL, ?)", mainSummary)
+		mustExec(t, db, "INSERT INTO conversation_summaries VALUES (NULL, NULL, NULL, NULL, NULL)")
+		db.Close()
+		rep, err := ParseSession(ctx, transcriptPath(app, "c-main", FullTranscript))
+		if err != nil || rep.Cwd != "/w/app" {
+			t.Errorf("report = %+v, %v", rep, err)
+		}
+	})
+	t.Run("no parent column", func(t *testing.T) {
+		app := fakeApp(t, map[string]map[string][]string{"c-main": {FullTranscript: mainLines}, "c-sub": {FullTranscript: subLines}}, nil, nil, nil)
+		db := openDB(t, filepath.Join(app, SummariesFile))
+		mustExec(t, db, "CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris text, raw_summary blob)")
+		mustExec(t, db, "INSERT INTO conversation_summaries VALUES ('c-main', '', '[]', ?)", mainSummary)
+		mustExec(t, db, "CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL)")
+		mustExec(t, db, "INSERT INTO conversation_parents VALUES ('c-sub', 'c-main')")
+		db.Close()
+		rep, err := ParseSession(ctx, transcriptPath(app, "c-sub", FullTranscript))
+		if err != nil || rep.Session != "c-main" || rep.Cwd != "/w/app" {
+			t.Errorf("report = %+v, %v", rep, err)
+		}
+	})
+	t.Run("not a database", func(t *testing.T) {
+		app := fakeApp(t, map[string]map[string][]string{"c-main": {FullTranscript: mainLines}}, nil, nil,
+			[]string{`{"workspace":"/w/app","conversationId":"c-main"}`})
+		if err := os.WriteFile(filepath.Join(app, SummariesFile), []byte("garbage, not sqlite"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := ParseSession(ctx, transcriptPath(app, "c-main", FullTranscript))
+		if err != nil || rep.Cwd != "/w/app" || rep.Branch != "" {
+			t.Errorf("report = %+v, %v", rep, err)
+		}
+	})
+}
+
+func openDB(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func mustExec(t *testing.T, db *sql.DB, q string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(q, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A step logged before its tokens were known does not hide them.
+func TestUsageOfARewrittenStep(t *testing.T) {
+	app := fakeApp(t,
+		map[string]map[string][]string{"c1": {FullTranscript: {
+			`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-02T10:00:00Z","model":"m"}`,
+			`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-02T10:00:00Z","model":"m","input_tokens":5,"output_tokens":2}`,
+			`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-02T10:00:00Z","model":"m","input_tokens":5,"output_tokens":2}`,
+		}}},
+		[]summaryRow{{id: "c1", uris: []string{"file:///w"}}}, nil, nil)
+	rep, err := ParseSession(context.Background(), transcriptPath(app, "c1", FullTranscript))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sum(t, rep); got["m"] != (totals{Input: 5, Output: 2}) {
+		t.Errorf("usage = %+v", got)
+	}
+}
+
+func TestMissingTranscriptIsNoSession(t *testing.T) {
+	app := standardApp(t)
+	missing := transcriptPath(app, "c-new", FullTranscript)
+	if _, err := SessionFiles(context.Background(), missing); !errors.Is(err, ErrNoSession) {
+		t.Errorf("err = %v, want ErrNoSession", err)
+	}
+	// A --path naming a file holds no conversation.
+	if got, err := transcripts(transcriptPath(app, "c-main", FullTranscript)); err != nil || got != nil {
+		t.Errorf("transcripts(file) = %v, %v", got, err)
+	}
+}
+
 func TestParentsTable(t *testing.T) {
 	app := fakeApp(t,
 		map[string]map[string][]string{"c-main": {FullTranscript: mainLines}, "c-sub": {FullTranscript: subLines}},

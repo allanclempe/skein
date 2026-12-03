@@ -606,6 +606,23 @@ func TestParseGroups(t *testing.T) {
 	if sc, parsed := run(); len(parsed) != 0 || sc.skipped != 2 {
 		t.Errorf("second run parsed %v, skipped %d", parsed, sc.skipped)
 	}
+
+	// A group with nothing to report yet is read again, though unchanged.
+	c := filepath.Join(dir, "c.jsonl")
+	if err := os.WriteFile(c, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		sc := &Scope{source: "x", cache: cache}
+		calls := 0
+		err := ParseGroups(context.Background(), sc, 1, map[string][]string{"later": {c}}, func(string, []string) ([]SessionReport, error) {
+			calls++
+			return nil, ErrNotYet
+		})
+		if err != nil || calls != 1 || sc.parsed != 0 || len(sc.reports) != 0 {
+			t.Errorf("run %d: err %v, calls %d, parsed %d", i, err, calls, sc.parsed)
+		}
+	}
 }
 
 func TestScanDropsHarnessCostAcrossSegments(t *testing.T) {

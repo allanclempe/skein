@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -38,14 +39,17 @@ type convo struct {
 
 // readConvos reads every conversation of the app data directory app: the
 // summaries database, with the prompt history filling in the workspace of
-// conversations the database lacks. Neither existing is no conversation.
+// conversations the database lacks. Both are agy's, so neither can fail a
+// scan: one that is missing, locked or not in a shape skein reads adds
+// nothing (ADR 0032), and the conversations it would have placed are read
+// again by the next scan. Only ctx ending is an error.
 func readConvos(ctx context.Context, app string) (map[string]convo, error) {
-	out, err := readSummaries(ctx, filepath.Join(app, SummariesFile))
-	if err != nil {
-		return nil, err
+	out, _ := readSummaries(ctx, filepath.Join(app, SummariesFile))
+	if out == nil {
+		out = map[string]convo{}
 	}
-	hist, err := readHistory(ctx, filepath.Join(app, historyFile))
-	if err != nil {
+	hist, _ := readHistory(ctx, filepath.Join(app, historyFile))
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	for id, cwd := range hist {
@@ -59,41 +63,47 @@ func readConvos(ctx context.Context, app string) (map[string]convo, error) {
 }
 
 // readSummaries reads the summaries database at path, read only. A missing
-// database is an empty one.
+// database is an empty one; on an error, the rows read so far are returned
+// with it.
 func readSummaries(ctx context.Context, path string) (map[string]convo, error) {
 	out := map[string]convo{}
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		return out, nil
 	} else if err != nil {
-		return nil, err
+		return out, err
 	}
-	// mode=ro never writes agy's database, its WAL or its shared memory
-	// index; busy_timeout rides out agy writing to it.
+	// mode=ro never writes agy's tables. SQLite still needs the WAL's
+	// shared memory index, so opening a WAL database while agy is not
+	// running creates the -wal and -shm files beside it, as agy itself
+	// would (ADR 0032). busy_timeout rides out agy writing to it.
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout(2000)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return out, fmt.Errorf("%s: %w", path, err)
 	}
 	defer db.Close()
 	rows, err := db.QueryContext(ctx, `SELECT conversation_id, title, workspace_uris, parent_conversation_id, raw_summary FROM conversation_summaries`)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		// Older databases have no parent column: parents are in
+		// conversation_parents, read below.
+		rows, err = db.QueryContext(ctx, `SELECT conversation_id, title, workspace_uris, '', raw_summary FROM conversation_summaries`)
+	}
+	if err != nil {
+		return out, fmt.Errorf("%s: %w", path, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			c       convo
-			uris    string
-			title   sql.NullString
-			parent  sql.NullString
-			summary []byte
+			c                    convo
+			id, title, uris, par sql.NullString
+			summary              []byte
 		)
-		if err := rows.Scan(&c.ID, &title, &uris, &parent, &summary); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+		if err := rows.Scan(&id, &title, &uris, &par, &summary); err != nil || id.String == "" {
+			continue
 		}
-		c.Title, c.Parent = strings.TrimSpace(title.String), parent.String
+		c.ID, c.Title, c.Parent = id.String, strings.TrimSpace(title.String), par.String
 		var list []string
-		if json.Unmarshal([]byte(uris), &list) == nil && len(list) > 0 {
+		if json.Unmarshal([]byte(uris.String), &list) == nil && len(list) > 0 {
 			c.Cwd = fileURIPath(list[0])
 		}
 		ws := decodeSummary(summary)
@@ -103,21 +113,22 @@ func readSummaries(ctx context.Context, path string) (map[string]convo, error) {
 		c.Branch, c.Remote, c.Created = ws.branch, ws.remote, ws.created
 		out[c.ID] = c
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
+	rerr := rows.Err()
 	// Older databases name parents in a table of their own.
 	if prow, err := db.QueryContext(ctx, `SELECT conversation_id, parent_id FROM conversation_parents`); err == nil {
 		defer prow.Close()
 		for prow.Next() {
-			var id, parent string
+			var id, parent sql.NullString
 			if prow.Scan(&id, &parent) == nil {
-				if c, ok := out[id]; ok && c.Parent == "" {
-					c.Parent = parent
-					out[id] = c
+				if c := out[id.String]; id.String != "" && c.Parent == "" {
+					c.ID, c.Parent = id.String, parent.String
+					out[id.String] = c
 				}
 			}
 		}
+	}
+	if rerr != nil {
+		return out, fmt.Errorf("%s: %w", path, rerr)
 	}
 	return out, nil
 }
@@ -166,7 +177,7 @@ func fileURIPath(uri string) string {
 	}
 	p := filepath.FromSlash(u.Path)
 	// file:///C:/x on Windows.
-	if len(p) > 2 && p[0] == filepath.Separator && p[2] == ':' {
+	if runtime.GOOS == "windows" && len(p) > 2 && p[0] == filepath.Separator && p[2] == ':' {
 		p = p[1:]
 	}
 	if !filepath.IsAbs(p) {

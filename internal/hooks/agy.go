@@ -105,9 +105,11 @@ func (Agy) IsSkeinCommand(command string) bool { return agyFile.command.MatchStr
 // Command returns the hook command of a native event for binary.
 func (Agy) Command(binary, native string) string { return agyFile.commandFor(binary, native) }
 
-// Install implements Harness: the "skein" entry is set to exactly skein's
-// handlers, keeping whether it is enabled, and skein's commands found
-// under other entries are removed, so running it again changes nothing.
+// Install implements Harness: each of skein's events in the "skein" entry
+// gets exactly one skein handler, after any of the user's, and skein's
+// commands found elsewhere are removed, so running it again changes
+// nothing. Everything else in the file, the entry's "enabled" and the
+// user's handlers in it included, stays as it is.
 func (a Agy) Install(o InstallOptions) (Change, error) {
 	if o.Binary == "" {
 		return Change{}, errors.New("install needs the skein binary")
@@ -127,37 +129,60 @@ func (a Agy) Install(o InstallOptions) (Change, error) {
 			return false, err
 		}
 		changed := removed > 0
-		next := NewObject()
-		if entry != nil {
-			if v, ok := entry.Get("enabled"); ok {
-				next.Set("enabled", v)
-			}
+		created := entry == nil
+		if created {
+			entry = NewObject()
 		}
+		ours := map[string]bool{}
 		for _, e := range agyEvents {
+			ours[e.native] = true
 			cmd := agyFile.commandFor(o.Binary, e.native)
 			action := agyAction(entry, e.native, cmd, e.timeout)
 			if removed > 0 && action == ActionUnchanged {
 				action = ActionUpdated
 			}
 			ch.Events = append(ch.Events, EventChange{Event: e.native, Action: action, Command: cmd})
-			changed = changed || action != ActionUnchanged
+			if action == ActionUnchanged {
+				continue
+			}
+			changed = true
+			// The user's own handlers of the event stay; skein's are
+			// replaced by one, after them.
+			var list []any
+			if v, ok := entry.Get(e.native); ok {
+				l, ok := v.([]any)
+				if !ok {
+					return false, fmt.Errorf("%s: %s.%s is not a list; fix it by hand, it was left unchanged", path, agyEntry, e.native)
+				}
+				list, _ = dropAgySkein(l)
+			}
 			h := NewObject()
 			h.Set("type", "command")
 			h.Set("command", cmd)
 			h.Set("timeout", json.Number(fmt.Sprint(e.timeout)))
-			next.Set(e.native, []any{h})
+			entry.Set(e.native, append(list, h))
 		}
-		if entry != nil {
-			for _, k := range entry.Keys() {
-				if _, kept := next.Get(k); !kept {
-					changed = true
+		// skein's commands under events it no longer hooks.
+		for _, ev := range entry.Keys() {
+			l, ok := entry.vals[ev].([]any)
+			if ours[ev] || !ok {
+				continue
+			}
+			if kept, n := dropAgySkein(l); n > 0 {
+				changed = true
+				if len(kept) == 0 {
+					entry.Delete(ev)
+				} else {
+					entry.Set(ev, kept)
 				}
 			}
 		}
 		if !changed {
 			return false, nil
 		}
-		root.Set(agyEntry, next)
+		if created {
+			root.Set(agyEntry, entry)
+		}
 		return true, nil
 	})
 	if err != nil {
@@ -171,8 +196,8 @@ func (a Agy) Install(o InstallOptions) (Change, error) {
 }
 
 // Uninstall implements Harness: skein's commands are removed from every
-// entry, then the events and entries they leave empty; the "skein" entry
-// goes whole.
+// entry, the "skein" one included, then the events and entries they leave
+// empty; the user's handlers stay where they are.
 func (a Agy) Uninstall(o InstallOptions) (Change, error) {
 	path, err := a.HooksPath(o.Scope, o.ProjectDir)
 	if err != nil {
@@ -184,8 +209,6 @@ func (a Agy) Uninstall(o InstallOptions) (Change, error) {
 		if _, err := agyEntryOf(root, path); err != nil {
 			return false, err
 		}
-		_, had := root.Get(agyEntry)
-		root.Delete(agyEntry)
 		removed, err := removeAgyCommands(root, path, "")
 		if err != nil {
 			return false, err
@@ -204,7 +227,7 @@ func (a Agy) Uninstall(o InstallOptions) (Change, error) {
 				ch.Events = append(ch.Events, EventChange{Event: ev, Action: ActionRemoved})
 			}
 		}
-		return had || removed > 0, nil
+		return removed > 0, nil
 	})
 	if err != nil {
 		return ch, err
@@ -270,12 +293,39 @@ func agyAction(entry *Object, event, command string, timeout int) string {
 	if !ok {
 		return ActionAdded
 	}
-	hs, ok := v.([]any)
-	if !ok || len(hs) != 1 {
+	list, ok := v.([]any)
+	if !ok {
 		return ActionUpdated
 	}
-	h, ok := hs[0].(*Object)
-	if !ok || h.Len() != 3 {
+	// The user's handlers do not count; skein's must be one, outside any
+	// matcher group, exactly as install writes it.
+	var flat []*Object
+	grouped := 0
+	for _, x := range list {
+		o, ok := x.(*Object)
+		if !ok {
+			continue
+		}
+		if hs, ok := o.vals["hooks"].([]any); ok {
+			for _, h := range hs {
+				if ho, ok := h.(*Object); ok && isAgySkein(ho) {
+					grouped++
+				}
+			}
+			continue
+		}
+		if isAgySkein(o) {
+			flat = append(flat, o)
+		}
+	}
+	switch {
+	case len(flat) == 0 && grouped == 0:
+		return ActionAdded
+	case len(flat) != 1 || grouped > 0:
+		return ActionUpdated
+	}
+	h := flat[0]
+	if h.Len() != 3 {
 		return ActionUpdated
 	}
 	typ, _ := h.vals["type"].(string)
