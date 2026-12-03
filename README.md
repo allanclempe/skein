@@ -247,10 +247,13 @@ Requires Go 1.27+.
 
 ```bash
 make build   # builds ./bin/skein
+make install # builds and installs it into ~/.local/bin (override with PREFIX= or BINDIR=)
 make test
 make lint    # go vet
 make prices  # refresh the embedded price snapshot from LiteLLM
 ```
+
+`make install` puts the checked-out skein on this machine from any branch or worktree and prints the installed `skein version`. It replaces the binary even while it is running, but a running `skein mcp` server keeps the old binary until its harness reconnects it (`/mcp` in Claude Code, or restart the session).
 
 Releases are cut by pushing a `v*` tag; see [ADR 0003](docs/adr/0003-releases.md). Check the GoReleaser config locally with `goreleaser check` and `goreleaser release --snapshot --clean`.
 
