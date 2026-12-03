@@ -240,6 +240,11 @@ var (
 	regionPrefix  = regexp.MustCompile(`^(?:[a-z]{2,6}\.)?anthropic\.`)
 	bedrockSuffix = regexp.MustCompile(`-v\d+(?::\d+)?$`)
 	dateSuffix    = regexp.MustCompile(`(?:-\d{8}|-\d{4}-\d{2}-\d{2}|@\d{8})$`)
+	// geminiEffort is the thinking level the Antigravity CLI appends to
+	// Gemini models (gemini-4-neon-medium), which does not change the
+	// price. It is limited to Gemini: other vendors' -max or -high are
+	// models of their own (gpt-5.1-codex-max).
+	geminiEffort = regexp.MustCompile(`^(gemini-.+)-(?:minimal|low|medium|high)$`)
 )
 
 // Candidates returns the names Lookup tries for model, most specific first:
@@ -273,7 +278,9 @@ func Candidates(model string) []string {
 		n = bedrockSuffix.ReplaceAllString(n, "")
 	}
 	add(n)
-	add(dateSuffix.ReplaceAllString(n, ""))
+	n = dateSuffix.ReplaceAllString(n, "")
+	add(n)
+	add(geminiEffort.ReplaceAllString(n, "$1"))
 	return out
 }
 

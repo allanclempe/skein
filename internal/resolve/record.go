@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/allanclempe/skein/internal/config"
@@ -170,7 +171,7 @@ func checkInput(in Input) error {
 	case (in.Harness == "") != (in.Session == ""):
 		return errors.New("give both a harness and a session, or neither")
 	case in.Harness != "" && !event.KnownHarness(in.Harness):
-		return fmt.Errorf("unknown harness %q (known: %s, %s)", in.Harness, event.HarnessClaude, event.HarnessCodex)
+		return fmt.Errorf("unknown harness %q (known: %s)", in.Harness, strings.Join(event.Harnesses(), ", "))
 	case in.Cwd != "" && !filepath.IsAbs(in.Cwd):
 		return fmt.Errorf("cwd %q is not absolute", in.Cwd)
 	case in.Harness != "" && in.Cwd == "":

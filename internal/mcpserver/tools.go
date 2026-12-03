@@ -221,7 +221,7 @@ type StartTaskInput struct {
 	TicketURL string `json:"ticket_url,omitempty" jsonschema:"the ticket's URL, when ticket is a key"`
 	ForceNew  bool   `json:"force_new,omitempty" jsonschema:"create a task even when an open task is linked to the ticket"`
 	Session   string `json:"session,omitempty" jsonschema:"this session's id from the [skein] context line (session:<id>), to move the session onto the task"`
-	Harness   string `json:"harness,omitempty" jsonschema:"claude or codex; needed only when both have a session with this id"`
+	Harness   string `json:"harness,omitempty" jsonschema:"claude, codex or agy; needed only when several have a session with this id"`
 }
 
 // StartTaskOutput is start_task's output.
@@ -280,7 +280,7 @@ func linkTicket(ctx context.Context, b *Backend, in LinkTicketInput) (task.LinkR
 type SwitchTaskInput struct {
 	Task    string `json:"task" jsonschema:"the open task to switch to: its id, short id, or a linked ticket key"`
 	Session string `json:"session" jsonschema:"this session's id from the [skein] context line (session:<id>)"`
-	Harness string `json:"harness,omitempty" jsonschema:"claude or codex; needed only when both have a session with this id"`
+	Harness string `json:"harness,omitempty" jsonschema:"claude, codex or agy; needed only when several have a session with this id"`
 }
 
 // SwitchTaskOutput is switch_task's output.
@@ -354,5 +354,5 @@ func findThread(ctx context.Context, b *Backend, session, harness string) (task.
 	case 1:
 		return task.ThreadRef{Harness: match[0].Harness, Session: session}, nil
 	}
-	return task.ThreadRef{}, fmt.Errorf("session %s is known to several harnesses; give harness (claude or codex)", session)
+	return task.ThreadRef{}, fmt.Errorf("session %s is known to several harnesses; give harness (claude, codex or agy)", session)
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,13 +19,19 @@ import (
 const (
 	HarnessClaude = "claude"
 	HarnessCodex  = "codex"
+	// HarnessAgy is the Antigravity CLI, named after its binary.
+	HarnessAgy = "agy"
 )
 
-var harnesses = map[string]bool{HarnessClaude: true, HarnessCodex: true}
+// harnessNames are the registered harnesses, in the order they are listed.
+var harnessNames = []string{HarnessClaude, HarnessCodex, HarnessAgy}
 
 // KnownHarness reports whether name is a registered harness, one writers
 // may emit.
-func KnownHarness(name string) bool { return harnesses[name] }
+func KnownHarness(name string) bool { return slices.Contains(harnessNames, name) }
+
+// Harnesses returns the registered harnesses, in a fixed order.
+func Harnesses() []string { return append([]string(nil), harnessNames...) }
 
 // Payload is the typed data of one event type.
 type Payload interface {
@@ -408,7 +415,7 @@ func link(id string) []error {
 
 func thread(harness, session string) []error {
 	errs := required("session", session)
-	if !harnesses[harness] {
+	if !KnownHarness(harness) {
 		errs = append(errs, fmt.Errorf("unknown harness %q", harness))
 	}
 	return errs

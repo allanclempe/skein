@@ -405,6 +405,7 @@ func TestResumeCommand(t *testing.T) {
 		{"claude", "0c1d-2e", "/a b", "cd '/a b' && claude -r 0c1d-2e"},
 		{"codex", "019a", "/x/it's", `codex resume -C '/x/it'\''s' 019a`},
 		{"claude", "a;rm -rf", "/w", `cd '/w' && claude -r 'a;rm -rf'`},
+		{"agy", "815966f7-1509-4769-b3c5-ee2609e97b65", "/w/app", "cd '/w/app' && agy --conversation 815966f7-1509-4769-b3c5-ee2609e97b65"},
 	} {
 		got, err := ResumeCommand(c.harness, c.session, c.cwd)
 		if err != nil || got != c.want {

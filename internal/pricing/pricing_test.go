@@ -47,6 +47,9 @@ func TestCandidates(t *testing.T) {
 		"claude-opus-4-5@20251101":                   {"claude-opus-4-5@20251101", "claude-opus-4-5"},
 		"gpt-4o-2024-08-06":                          {"gpt-4o-2024-08-06", "gpt-4o"},
 		"gemini/gemini-2.5-pro":                      {"gemini/gemini-2.5-pro", "gemini-2.5-pro"},
+		"gemini-4-neon-medium":                       {"gemini-4-neon-medium", "gemini-4-neon"},
+		"gemini-3.1-pro-preview-low":                 {"gemini-3.1-pro-preview-low", "gemini-3.1-pro-preview"},
+		"gpt-5.1-codex-max":                          {"gpt-5.1-codex-max"},
 		"  ":                                         nil,
 	} {
 		if got := Candidates(model); !slices.Equal(got, want) {

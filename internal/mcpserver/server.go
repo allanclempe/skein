@@ -48,7 +48,7 @@ type Options struct {
 }
 
 // instructions tell the client what the tools are for.
-const instructions = `skein bundles AI harness threads (Claude Code and Codex sessions) into tasks.
+const instructions = `skein bundles AI harness threads (Claude Code, Codex and Antigravity CLI sessions) into tasks.
 Use find_tasks to look for earlier work, show_task to read a task's threads and their handoff summaries,
 start_task to create (or reuse, for a ticket) the task this session works on, link_ticket to link a ticket,
 switch_task to move this session onto another task, and resume_thread to get the command that resumes a thread.
