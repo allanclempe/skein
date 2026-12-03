@@ -15,7 +15,7 @@ install: build
 	mkdir -p "$(BINDIR)"
 	tmp="$(BINDIR)/.skein.tmp.$$$$"; \
 	cp bin/skein "$$tmp" && chmod 0755 "$$tmp" && mv -f "$$tmp" "$(BINDIR)/skein" || { rm -f "$$tmp"; exit 1; }
-	@echo "installed $(BINDIR)/skein: $$("$(BINDIR)/skein" version)"
+	@printf 'installed %s: ' "$(BINDIR)/skein"; "$(BINDIR)/skein" version
 
 test:
 	go test -race ./...
