@@ -332,6 +332,11 @@ func TestUnreadableSummaries(t *testing.T) {
 		if _, err := ParseSession(ctx, transcriptPath(app, "c-main", FullTranscript)); !errors.Is(err, ErrNoSession) {
 			t.Errorf("err = %v, want ErrNoSession", err)
 		}
+		// The inbox's parse still reads turns and files from the transcript.
+		if rep, err := ParseTranscript(ctx, transcriptPath(app, "c-main", FullTranscript)); err != nil || rep.Digest == nil ||
+			rep.Digest.Turns != 2 || len(rep.Digest.Files) != 2 || rep.Branch != "" {
+			t.Errorf("ParseTranscript = %+v, %v", rep, err)
+		}
 		convos, read, err := readConvos(ctx, app)
 		if err != nil || read || convos["c-main"].Cwd != "/w/app" || convos["c-main"].Known {
 			t.Errorf("readConvos = %+v, %v, %v", convos, read, err)

@@ -56,7 +56,7 @@ func New(s *store.Store, ix *index.Index, tasks *task.Service, cfg *config.Confi
 		Parsers: map[string]Parser{
 			event.HarnessClaude: claude.ParseSession,
 			event.HarnessCodex:  codex.ParseSession,
-			event.HarnessAgy:    agy.ParseSession,
+			event.HarnessAgy:    agy.ParseTranscript,
 		},
 	}
 }

@@ -187,9 +187,23 @@ func layout(path string) (id, brain, transcript string, err error) {
 
 // ParseSession reads the conversation of the transcript at path (either
 // file of its logs directory), with the subagents it spawned, for hooks
-// that know the transcript.
+// that know the transcript. When agy's database cannot be read it reports
+// no session (ErrNoSession), so a worker records nothing it would cache
+// without the session's branch and subagents.
 func ParseSession(ctx context.Context, path string) (scanner.SessionReport, error) {
-	key, paths, convos, err := sessionGroup(ctx, path)
+	return parseSession(ctx, path, true)
+}
+
+// ParseTranscript is ParseSession for callers that want what the
+// transcripts say (turns, edited files) whatever the state of agy's
+// database, as the inbox does: an unreadable database only leaves out
+// what it would have added.
+func ParseTranscript(ctx context.Context, path string) (scanner.SessionReport, error) {
+	return parseSession(ctx, path, false)
+}
+
+func parseSession(ctx context.Context, path string, strict bool) (scanner.SessionReport, error) {
+	key, paths, convos, err := sessionGroup(ctx, path, strict)
 	if err != nil {
 		return scanner.SessionReport{}, err
 	}
@@ -199,11 +213,14 @@ func ParseSession(ctx context.Context, path string) (scanner.SessionReport, erro
 // SessionFiles returns the transcripts ParseSession reads for the
 // conversation of the transcript at path, in lexical order.
 func SessionFiles(ctx context.Context, path string) ([]string, error) {
-	_, paths, _, err := sessionGroup(ctx, path)
+	_, paths, _, err := sessionGroup(ctx, path, true)
 	return paths, err
 }
 
-func sessionGroup(ctx context.Context, path string) (string, []string, map[string]convo, error) {
+// sessionGroup finds the session of the transcript at path: its key, its
+// transcripts in lexical order and agy's records. strict fails it with
+// ErrNoSession when agy's database cannot be read.
+func sessionGroup(ctx context.Context, path string, strict bool) (string, []string, map[string]convo, error) {
 	id, brain, transcript, err := layout(path)
 	if err != nil {
 		return "", nil, nil, err
@@ -226,7 +243,7 @@ func sessionGroup(ctx context.Context, path string) (string, []string, map[strin
 	if err != nil {
 		return "", nil, nil, err
 	}
-	if !read {
+	if strict && !read {
 		// Without agy's database the session's subagents and branch are
 		// unknown: leave it to the next worker or scan rather than cache
 		// a partial read.
