@@ -11,6 +11,8 @@ claude mcp add -s user skein -- skein mcp
 codex mcp add skein -- skein mcp
 ```
 
+For Antigravity CLI (`agy`), add `skein` (`"command": "skein", "args": ["mcp"]`) to `~/.gemini/config/mcp_config.json` (or `.agents/mcp_config.json`).
+
 When `skein` is not on the `PATH` the harness starts servers with, give its absolute path instead (`-- /home/me/.local/bin/skein mcp`). Add `--home <dir>` after `mcp` to use a data directory other than `$SKEIN_HOME` or `~/.skein`, and `--debug` to log every tool call to stderr.
 
 Standard output carries only JSON-RPC. Logs go to standard error: warnings by default, every call with `--debug`.
@@ -50,6 +52,7 @@ Resume commands quote the working directory for POSIX shells:
 ```
 cd '/home/me/app' && claude -r 0c1d2e3f-…
 codex resume -C '/home/me/app' 019a…
+cd '/home/me/app' && agy --conversation 019a…
 ```
 
 They are meant to be run in a terminal, not inside the agent's own session. A thread from another device cannot be resumed here, as its transcript stays on that device; its summary, and those of the task's other threads from `show_task`, are the handoff.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/hlc"
@@ -247,7 +248,7 @@ func (s *Service) Switch(ctx context.Context, ref string, th ThreadRef) (SwitchR
 // checkThread fails with ErrUnknownThread unless the index holds th.
 func (s *Service) checkThread(ctx context.Context, th ThreadRef) error {
 	if !event.KnownHarness(th.Harness) {
-		return fmt.Errorf("unknown harness %q (known: %s, %s)", th.Harness, event.HarnessClaude, event.HarnessCodex)
+		return fmt.Errorf("unknown harness %q (known: %s)", th.Harness, strings.Join(event.Harnesses(), ", "))
 	}
 	if _, ok, err := s.index.Thread(ctx, th.Harness, th.Session); err != nil || !ok {
 		if err == nil {
@@ -287,7 +288,7 @@ func (s *Service) SessionThreads(ctx context.Context, session string) ([]index.T
 		return nil, err
 	}
 	var out []index.Thread
-	for _, h := range []string{event.HarnessClaude, event.HarnessCodex} {
+	for _, h := range event.Harnesses() {
 		th, ok, err := s.index.Thread(ctx, h, session)
 		if err != nil {
 			return nil, err

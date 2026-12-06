@@ -10,6 +10,7 @@ import (
 
 	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/scanner"
+	"github.com/allanclempe/skein/internal/scanner/agy"
 	"github.com/allanclempe/skein/internal/scanner/claude"
 	"github.com/allanclempe/skein/internal/scanner/codex"
 )
@@ -28,6 +29,10 @@ type transcripts struct {
 	// find returns the transcript of a session; nil when the harness always
 	// names it.
 	find func(session string) (string, error)
+	// settle is how long a worker waits before reading the transcript, for
+	// harnesses that write it after the hook that starts the worker (agy
+	// writes it after Stop).
+	settle time.Duration
 }
 
 var transcriptsOf = map[string]transcripts{
@@ -44,6 +49,31 @@ var transcriptsOf = map[string]transcripts{
 		noSession: codex.ErrNoSession,
 		find:      func(session string) (string, error) { return codex.FindRollout(session, nil) },
 	},
+	event.HarnessAgy: {
+		source: agy.Source{}.Name(), version: agy.ParserVersion,
+		files:     agy.SessionFiles,
+		parse:     agy.ParseSession,
+		noSession: agy.ErrNoSession,
+		find:      func(session string) (string, error) { return agy.FindTranscript(session, nil) },
+		settle:    3 * time.Second,
+	},
+}
+
+// settle waits for the harness's transcript to be written, as long as ctx
+// allows.
+func settle(ctx context.Context, harness string) error {
+	t, ok := transcriptsOf[harness]
+	if !ok || t.settle <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(t.settle)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // canFindTranscript reports whether a worker can record in's usage: its

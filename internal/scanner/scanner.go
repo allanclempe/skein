@@ -473,11 +473,7 @@ func WalkFiles(ctx context.Context, sc *Scope, parserVersion int, match func(pat
 // of their names.
 func WalkGroups(ctx context.Context, sc *Scope, parserVersion int, group func(path string) (string, error),
 	parse func(name string, paths []string) ([]SessionReport, error)) error {
-	type file struct {
-		path string
-		info fs.FileInfo
-	}
-	groups := map[string][]file{}
+	groups := map[string][]string{}
 	for _, root := range sc.Roots {
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -496,23 +492,52 @@ func WalkGroups(ctx context.Context, sc *Scope, parserVersion int, group func(pa
 			if err != nil {
 				return fmt.Errorf("%s: %w", path, err)
 			}
-			if name == "" {
-				return nil
+			if name != "" {
+				groups[name] = append(groups[name], path)
 			}
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			groups[name] = append(groups[name], file{path, info})
 			return nil
 		})
 		if err != nil {
 			return err
 		}
 	}
+	return ParseGroups(ctx, sc, parserVersion, groups, parse)
+}
 
-	names := make([]string, 0, len(groups))
-	for n := range groups {
+// ErrNotYet is returned by a group's parse, with or without reports, when
+// what it reports may still change for a reason outside its files (agy's
+// conversation not yet in its summaries, or the summaries unreadable): the
+// reports are kept, but the files are not marked parsed, so the next scan
+// reads them again even unchanged.
+var ErrNotYet = errors.New("nothing to report yet")
+
+// ParseGroups is WalkGroups for sources that find their files themselves:
+// groups maps each group's name to its files. Files that no longer exist
+// are left out, and a group left without files is skipped.
+func ParseGroups(ctx context.Context, sc *Scope, parserVersion int, groups map[string][]string,
+	parse func(name string, paths []string) ([]SessionReport, error)) error {
+	type file struct {
+		path string
+		info fs.FileInfo
+	}
+	stated := make(map[string][]file, len(groups))
+	for name, paths := range groups {
+		for _, p := range paths {
+			info, err := os.Stat(p)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() {
+				stated[name] = append(stated[name], file{p, info})
+			}
+		}
+	}
+
+	names := make([]string, 0, len(stated))
+	for n := range stated {
 		names = append(names, n)
 	}
 	sort.Strings(names)
@@ -520,7 +545,7 @@ func WalkGroups(ctx context.Context, sc *Scope, parserVersion int, group func(pa
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		files := groups[name]
+		files := stated[name]
 		sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
 		changed := false
 		for _, f := range files {
@@ -538,7 +563,10 @@ func WalkGroups(ctx context.Context, sc *Scope, parserVersion int, group func(pa
 			paths[i] = f.path
 		}
 		reports, err := parse(name, paths)
-		if err != nil {
+		// ErrNotYet keeps what the group reported but leaves its files out
+		// of the cache, so the next scan reads them again.
+		notYet := errors.Is(err, ErrNotYet)
+		if err != nil && !notYet {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 		var mod time.Time
@@ -557,6 +585,9 @@ func WalkGroups(ctx context.Context, sc *Scope, parserVersion int, group func(pa
 			}
 			sc.files[k] = append(sc.files[k], paths...)
 			sc.Report(r)
+		}
+		if notYet {
+			continue
 		}
 		sess, segHash := "", ""
 		if len(reports) == 1 {

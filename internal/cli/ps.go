@@ -66,7 +66,7 @@ anchor instead.`,
 	f.BoolVarP(&po.All, "all", "a", false, "include all ended sessions regardless of age")
 	f.StringVar(&sinceStr, "since", "", "include ended sessions active within this window (e.g. 24h, 7d; default 24h)")
 	f.BoolVar(&po.IncludeDismissed, "dismissed", false, "include dismissed ended sessions")
-	f.StringVar(&po.Harness, "harness", "", "only sessions from this harness (claude, codex)")
+	f.StringVar(&po.Harness, "harness", "", "only sessions from this harness (claude, codex, agy)")
 	f.StringVar(&po.Repo, "repo", "", "only sessions matching this repository substring")
 	f.StringVar(&po.Branch, "branch", "", "only sessions matching this branch or glob")
 	cmd.MarkFlagsMutuallyExclusive("live", "all")

@@ -14,12 +14,15 @@ import (
 //
 //	claude: cd '<cwd>' && claude -r <session>
 //	codex:  codex resume -C '<cwd>' <session>
+//	agy:    cd '<cwd>' && agy --conversation <session>
 func Command(harness, session, cwd string) (string, error) {
 	switch harness {
 	case event.HarnessClaude:
 		return "cd " + ShellQuote(cwd) + " && claude -r " + quoteWord(session), nil
 	case event.HarnessCodex:
 		return "codex resume -C " + ShellQuote(cwd) + " " + quoteWord(session), nil
+	case event.HarnessAgy:
+		return "cd " + ShellQuote(cwd) + " && agy --conversation " + quoteWord(session), nil
 	}
 	return "", fmt.Errorf("skein does not know how to resume a %q thread", harness)
 }

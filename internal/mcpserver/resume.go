@@ -14,7 +14,7 @@ import (
 // ResumeThreadInput is resume_thread's input.
 type ResumeThreadInput struct {
 	Session string `json:"session,omitempty" jsonschema:"the thread's session id; leave empty to resume the task's most recent thread"`
-	Harness string `json:"harness,omitempty" jsonschema:"claude or codex; needed only when both have a session with this id"`
+	Harness string `json:"harness,omitempty" jsonschema:"claude, codex or agy; needed only when several harnesses have a session with this id"`
 	Task    string `json:"task,omitempty" jsonschema:"without session: the task (id, short id or ticket key) whose most recent thread to resume, one on this device first"`
 }
 

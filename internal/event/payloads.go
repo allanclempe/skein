@@ -19,9 +19,19 @@ import (
 const (
 	HarnessClaude = "claude"
 	HarnessCodex  = "codex"
+	HarnessAgy    = "agy"
 )
 
-var harnesses = map[string]bool{HarnessClaude: true, HarnessCodex: true}
+var harnessOrder = []string{HarnessClaude, HarnessCodex, HarnessAgy}
+
+var harnesses = map[string]bool{
+	HarnessClaude: true,
+	HarnessCodex:  true,
+	HarnessAgy:    true,
+}
+
+// Harnesses returns the registered harness names in canonical order.
+func Harnesses() []string { return append([]string(nil), harnessOrder...) }
 
 // KnownHarness reports whether name is a registered harness, one writers
 // may emit.
