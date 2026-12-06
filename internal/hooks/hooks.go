@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/allanclempe/skein/internal/config"
+	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/index"
 	"github.com/allanclempe/skein/internal/live"
 	"github.com/allanclempe/skein/internal/resolve"
@@ -427,6 +428,11 @@ type Capture struct {
 	// LiveDir is where runtime live-session JSON files are written
 	// (ADR 0034); empty disables live state writes.
 	LiveDir string
+	// PRStatePath is the path of pr.state (pr.StatePath(home)). Used only
+	// via os.Stat (zero SQLite opens) to re-check pending auto-detach on an
+	// ignored branch after PR state refreshes, without firing on unrelated
+	// index writes (ADR 0037).
+	PRStatePath string
 	// Proc detects the ancestor harness PID/start-time/tty; nil uses
 	// live.DetectHarnessProc.
 	Proc func() live.ProcInfo
@@ -466,13 +472,64 @@ func (c *Capture) envAnchors() live.EnvAnchors {
 	return live.CaptureEnv()
 }
 
+// liveDelta compares the session's current worktree (gitdir) and branch
+// against the ones last processed by SessionStart, Prompt, or Stop worker
+// (ADR 0037). Comparing gitdir rather than raw cwd ensures subdirectory `cd`
+// inside the same worktree stays on the zero-SQLite fast path and never
+// overrides an explicit task switch.
+type liveDelta struct {
+	existed            bool
+	cwd                string
+	gitDir             string
+	branch             string
+	resolvedGitDir     string
+	resolvedBranch     string
+	pendingDetach      bool
+	pendingDetachMtime int64
+}
+
+func (d liveDelta) moved(prStatePath string) bool {
+	if !d.existed {
+		return false
+	}
+	gitDirMoved := d.gitDir != d.resolvedGitDir
+	branchMoved := d.branch != "" && d.branch != d.resolvedBranch
+	if gitDirMoved || branchMoved {
+		return true
+	}
+	if d.pendingDetach && prStatePath != "" {
+		if mtime := fileMtimeUnixNano(prStatePath); mtime != 0 && mtime != d.pendingDetachMtime {
+			return true
+		}
+	}
+	return false
+}
+
+func fileMtimeUnixNano(path string) int64 {
+	if path == "" {
+		return 0
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return info.ModTime().UnixNano()
+}
+
 // updateLive updates the runtime live file for in without touching SQLite.
 // Failures are logged and never fail the hook.
-func (c *Capture) updateLive(in HookInput, fn func(*live.State)) {
+func (c *Capture) updateLive(in HookInput, fn func(*live.State)) liveDelta {
 	if c.LiveDir == "" || in.Harness == "" || in.SessionID == "" {
-		return
+		return liveDelta{}
 	}
+	var delta liveDelta
 	err := live.Update(c.LiveDir, in.Harness, in.SessionID, func(s *live.State) {
+		existed := !s.UpdatedAt.IsZero()
+		// Upgrade path for live files written before ResolvedGitDir/ResolvedBranch existed.
+		if existed && s.ResolvedGitDir == "" && s.GitDir != "" {
+			s.ResolvedGitDir = s.GitDir
+			s.ResolvedBranch = s.Branch
+		}
 		p := c.procInfo()
 		if p.PID > 0 {
 			s.PID = p.PID
@@ -497,6 +554,9 @@ func (c *Capture) updateLive(in HookInput, fn func(*live.State)) {
 		if in.Cwd != "" && in.Cwd != s.Cwd {
 			s.Cwd = in.Cwd
 			s.GitDir = live.ResolveGitDir(in.Cwd)
+			if s.GitDir == "" {
+				s.Branch = ""
+			}
 		} else if s.GitDir == "" && s.Cwd != "" {
 			s.GitDir = live.ResolveGitDir(s.Cwd)
 		}
@@ -504,6 +564,20 @@ func (c *Capture) updateLive(in HookInput, fn func(*live.State)) {
 			if b := live.ReadHeadBranch(s.GitDir); b != "" {
 				s.Branch = b
 			}
+		}
+		if !existed {
+			s.ResolvedGitDir = s.GitDir
+			s.ResolvedBranch = s.Branch
+		}
+		delta = liveDelta{
+			existed:            existed,
+			cwd:                s.Cwd,
+			gitDir:             s.GitDir,
+			branch:             s.Branch,
+			resolvedGitDir:     s.ResolvedGitDir,
+			resolvedBranch:     s.ResolvedBranch,
+			pendingDetach:      s.PendingDetach,
+			pendingDetachMtime: s.PendingDetachMtime,
 		}
 		if in.TranscriptPath != "" {
 			s.TranscriptPath = in.TranscriptPath
@@ -516,6 +590,7 @@ func (c *Capture) updateLive(in HookInput, fn func(*live.State)) {
 	if err != nil {
 		c.Log.Printf("%s %s: live state: %v", in.Harness, in.NativeEvent, err)
 	}
+	return delta
 }
 
 // SessionStart records the thread and resolves its task in-process, as
@@ -553,6 +628,10 @@ func (c *Capture) SessionStart(ctx context.Context, in HookInput) (HookOutput, e
 		} else if err == nil {
 			s.TaskID, s.TaskShortID, s.TaskTitle = "", "", ""
 		}
+		s.ResolvedGitDir = s.GitDir
+		s.ResolvedBranch = s.Branch
+		s.PendingDetach = false
+		s.PendingDetachMtime = 0
 	})
 	return HookOutput{Context: SessionContext(in.SessionID, report)}, nil
 }
@@ -578,13 +657,82 @@ func (c *Capture) resolve(ctx context.Context, in HookInput) (resolve.Report, er
 	return resolve.NewReport(ctx, d.Tasks, d.Index, ri, res, rec)
 }
 
-// SessionContext is what SessionStart shows the agent: the task's context
-// lines and the session id, or a line saying the session is on no task.
+// provenanceNote returns a short resolution provenance label ("via branch wip",
+// "via ticket BLA-1", "via worktree wt-1") and whether the binding is weak
+// enough to merit a conservative detach hint for the agent (ADR 0037).
+func provenanceNote(r resolve.Report) (tag string, weak bool) {
+	switch r.Source {
+	case resolve.FromTicket:
+		if r.Ticket != nil {
+			return "via ticket " + r.Ticket.Key, false
+		}
+		return "via ticket", false
+	case resolve.FromBranch:
+		if r.Branch != "" {
+			return "via branch " + r.Branch, true
+		}
+		return "via branch", true
+	case resolve.FromWorktree:
+		if r.Worktree != "" {
+			return "via worktree " + filepath.Base(r.Worktree), false
+		}
+		return "via worktree", false
+	case resolve.FromSession:
+		switch r.Via {
+		case event.ViaTicket:
+			if r.Ticket != nil {
+				return "via ticket " + r.Ticket.Key, false
+			}
+			return "via ticket", false
+		case event.ViaBranch:
+			if r.Branch != "" && !r.BranchIgnored {
+				return "via branch " + r.Branch, true
+			}
+			return "via branch", true
+		}
+	}
+	return "", false
+}
+
+// SessionContext is what SessionStart (and mid-session attach) shows the agent:
+// the task's context lines with resolution provenance and the session id, or a
+// line saying the session is on no task.
 func SessionContext(session string, r resolve.Report) string {
 	if r.Context == "" {
 		return "[skein] No task for this session yet (session:" + session + ")"
 	}
-	return r.Context + "\n        session:" + session
+	ctx := r.Context
+	tag, weak := provenanceNote(r)
+	if tag != "" {
+		first, rest, hasRest := strings.Cut(ctx, "\n")
+		first += " · " + tag
+		if hasRest {
+			ctx = first + "\n" + rest
+		} else {
+			ctx = first
+		}
+	}
+	if weak {
+		ctx += "\n        if this session is unrelated, call skein detach"
+	}
+	return ctx + "\n        session:" + session
+}
+
+// SwitchContext is what Prompt shows the agent when a mid-session move switches
+// the session from prevTitle onto a new direct-anchor task in r.
+func SwitchContext(session string, r resolve.Report, prevTitle string) string {
+	if r.Task == nil {
+		return ""
+	}
+	parts := []string{fmt.Sprintf(`[skein] Switched to %q (%s)`, r.Task.Title, r.Task.ShortID)}
+	if tag, _ := provenanceNote(r); tag != "" {
+		parts = append(parts, tag)
+	}
+	line := strings.Join(parts, " · ")
+	if prevTitle != "" {
+		line += fmt.Sprintf(" (from %q)", prevTitle)
+	}
+	return line + "\n        session:" + session
 }
 
 // matcher returns the compiled ticket key matcher.
@@ -599,13 +747,15 @@ func (c *Capture) matcher() *TicketMatcher {
 	return c.tickets
 }
 
-// Prompt suggests, for each configured ticket key the prompt names, the
-// task linked to it, unless the session is on that task already. It only
-// suggests: nothing is recorded, and the prompt is never stored or
-// logged. A prompt without a key returns before opening anything.
+// Prompt updates live state, follows any mid-session cwd/branch move (including
+// auto-detaching an in-review/done task on an ignored branch), and suggests the
+// open task of any configured ticket key the prompt names. When neither cwd nor
+// .git/HEAD changed and no ticket key is present, it returns without opening
+// SQLite or spawning git (ADR 0037).
 func (c *Capture) Prompt(ctx context.Context, in HookInput) (HookOutput, error) {
+	var delta liveDelta
 	if in.SessionID != "" {
-		c.updateLive(in, func(s *live.State) {
+		delta = c.updateLive(in, func(s *live.State) {
 			s.State = live.StateWorking
 			s.Notification = ""
 			if sn := live.RedactedSnippet(in.Prompt, live.MaxPromptSnippetRunes); sn != "" {
@@ -613,8 +763,9 @@ func (c *Capture) Prompt(ctx context.Context, in HookInput) (HookOutput, error) 
 			}
 		})
 	}
+	moved := delta.moved(c.PRStatePath)
 	keys := c.matcher().ExtractTicketKeys(in.Prompt)
-	if len(keys) == 0 || in.SessionID == "" {
+	if (!moved && len(keys) == 0) || in.SessionID == "" {
 		return HookOutput{}, nil
 	}
 	d, closeData, err := c.Open(ctx)
@@ -625,15 +776,37 @@ func (c *Capture) Prompt(ctx context.Context, in HookInput) (HookOutput, error) 
 	if _, err := d.Index.Sync(ctx, d.Store); err != nil {
 		return HookOutput{}, err
 	}
+	var parts []string
+	if moved {
+		if notice := c.followPromptMove(ctx, d, in, delta); notice != "" {
+			parts = append(parts, notice)
+		}
+	}
+	if len(keys) > 0 {
+		sug, err := c.promptTicketSuggestions(ctx, d, in, keys)
+		if err != nil {
+			return HookOutput{}, err
+		}
+		if sug != "" {
+			parts = append(parts, sug)
+		}
+	}
+	if len(parts) == 0 {
+		return HookOutput{}, nil
+	}
+	return HookOutput{Context: strings.Join(parts, "\n")}, nil
+}
+
+func (c *Capture) promptTicketSuggestions(ctx context.Context, d *Data, in HookInput, keys []TicketKey) (string, error) {
 	cur, on, err := d.Index.SessionCurrentTask(ctx, in.Harness, in.SessionID)
 	if err != nil {
-		return HookOutput{}, err
+		return "", err
 	}
 	var lines []string
 	for _, k := range keys {
 		found, err := d.Index.TasksByTicketKey(ctx, k.Provider, k.Key)
 		if err != nil {
-			return HookOutput{}, err
+			return "", err
 		}
 		var open *index.Candidate
 		for i := range found {
@@ -649,20 +822,170 @@ func (c *Capture) Prompt(ctx context.Context, in HookInput) (HookOutput, error) 
 		default:
 			t, err := d.Tasks.Resolve(ctx, open.ID)
 			if err != nil {
-				return HookOutput{}, err
+				return "", err
 			}
 			lines = append(lines, `[skein] `+k.Key+` is task "`+t.Title+`" (`+t.ShortID+`)`)
 		}
 	}
 	if len(lines) == 0 {
-		return HookOutput{}, nil
+		return "", nil
 	}
 	where := "this session is on no task"
 	if on {
 		where = `this session is on "` + cur.Title + `"`
 	}
 	lines = append(lines, "        "+where+"; if the work moves there, switch this session (session:"+in.SessionID+")")
-	return HookOutput{Context: strings.Join(lines, "\n")}, nil
+	return strings.Join(lines, "\n"), nil
+}
+
+// followPromptMove handles a mid-session cwd or branch move detected on
+// UserPromptSubmit: auto-detaches an in-review/done task on an ignored branch,
+// or resolves/records a move into a linked worktree, bound branch, or ticket
+// branch.
+func (c *Capture) followPromptMove(ctx context.Context, d *Data, in HookInput, delta liveDelta) string {
+	cwd := in.Cwd
+	if cwd == "" {
+		cwd = delta.cwd
+	}
+	if cwd == "" {
+		return ""
+	}
+	cfg := c.Config
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	st, err := d.Index.SessionState(ctx, in.Harness, in.SessionID)
+	if err != nil {
+		c.Log.Printf("%s %s: move session state: %v", in.Harness, in.NativeEvent, err)
+		return ""
+	}
+
+	// Auto-detach when an in-review or done task sits on main / an ignored
+	// branch at the next user prompt (never on detached HEAD or active tasks).
+	branch := delta.branch
+	isDetachedHead := branch == "" || branch == "HEAD"
+	onIgnoredBranch := !isDetachedHead && config.BranchIgnored(branch, cfg.Resolve.IgnoredBranches())
+	if st.HasTask && onIgnoredBranch {
+		taskState, err := d.Index.TaskState(ctx, st.Task.ID)
+		if err != nil {
+			c.Log.Printf("%s %s: move task state: %v", in.Harness, in.NativeEvent, err)
+			return ""
+		}
+		if taskState == index.StateInReview || taskState == index.StateDone {
+			// Detach BEFORE recording updated thread.seen so Resolver exits at
+			// Step 1 (Detached -> Unattached) and can never bind a spurious new
+			// segment (e.g. if st.Task was closed and another task is open in
+			// this worktree).
+			det, err := d.Tasks.DetachThread(ctx, task.ThreadRef{Harness: in.Harness, Session: in.SessionID})
+			if err != nil {
+				c.Log.Printf("%s %s: auto-detach: %v", in.Harness, in.NativeEvent, err)
+				return ""
+			}
+			ri := resolve.Input{
+				Harness: in.Harness, Session: in.SessionID, Device: d.Store.Device(),
+				Cwd: cwd, Path: in.TranscriptPath,
+			}
+			_, _, _ = resolve.NewRecorder(d.Store, d.Index, cfg).Record(ctx, ri)
+
+			c.updateLive(in, func(s *live.State) {
+				s.TaskID, s.TaskShortID, s.TaskTitle, s.ResolveSource = "", "", "", ""
+				s.ResolvedGitDir = delta.gitDir
+				s.ResolvedBranch = branch
+				s.PendingDetach = false
+				s.PendingDetachMtime = 0
+			})
+			if !det.Detached {
+				return ""
+			}
+			title := st.Task.Title
+			shortID := st.Task.ID
+			if det.Previous != nil {
+				title = det.Previous.Title
+				shortID = det.Previous.ShortID
+			}
+			return fmt.Sprintf("[skein] Detached from %q (%s, %s) on %s (session:%s)", title, shortID, taskState, branch, in.SessionID)
+		}
+	}
+
+	th, seen, err := d.Index.Thread(ctx, in.Harness, in.SessionID)
+	if err != nil {
+		c.Log.Printf("%s %s: move thread: %v", in.Harness, in.NativeEvent, err)
+		return ""
+	}
+	if seen && th.Dismissed {
+		c.updateLive(in, func(s *live.State) {
+			s.ResolvedGitDir = delta.gitDir
+			s.ResolvedBranch = branch
+			s.PendingDetach = false
+			s.PendingDetachMtime = 0
+		})
+		return ""
+	}
+
+	prevTaskID := ""
+	prevTaskTitle := ""
+	if st.HasTask {
+		prevTaskID = st.Task.ID
+		prevTaskTitle = st.Task.Title
+	}
+	ri := resolve.Input{
+		Harness:     in.Harness,
+		Session:     in.SessionID,
+		Device:      d.Store.Device(),
+		Cwd:         cwd,
+		Path:        in.TranscriptPath,
+		Retroactive: true,
+		FollowMove:  true,
+	}
+	res, rec, err := resolve.NewRecorder(d.Store, d.Index, cfg).Record(ctx, ri)
+	if err != nil {
+		c.Log.Printf("%s %s: follow move: %v", in.Harness, in.NativeEvent, err)
+		return ""
+	}
+	report, err := resolve.NewReport(ctx, d.Tasks, d.Index, ri, res, rec)
+	if err != nil {
+		c.Log.Printf("%s %s: follow move report: %v", in.Harness, in.NativeEvent, err)
+		return ""
+	}
+	// If the session stays on an active task while sitting on an ignored branch,
+	// record the current pr.state mtime so a later PR refresh (marking the task
+	// in review or done) triggers an auto-detach check on the next prompt while
+	// unrelated index writes (e.g. Stop worker usage) stay on the zero-SQLite
+	// fast path.
+	keepPendingDetach := report.Task != nil && onIgnoredBranch
+	pendingMtime := int64(0)
+	if keepPendingDetach {
+		pendingMtime = fileMtimeUnixNano(c.PRStatePath)
+	}
+	c.updateLive(in, func(s *live.State) {
+		if report.Repo != "" {
+			s.Repo = report.Repo
+		}
+		if report.Worktree != "" {
+			s.Worktree = report.Worktree
+		}
+		if report.Source != "" {
+			s.ResolveSource = string(report.Source)
+		}
+		if report.Task != nil {
+			s.TaskID = report.Task.ID
+			s.TaskShortID = report.Task.ShortID
+			s.TaskTitle = report.Task.Title
+		} else {
+			s.TaskID, s.TaskShortID, s.TaskTitle = "", "", ""
+		}
+		s.ResolvedGitDir = delta.gitDir
+		s.ResolvedBranch = branch
+		s.PendingDetach = keepPendingDetach
+		s.PendingDetachMtime = pendingMtime
+	})
+	if !rec.SegmentStarted || report.Task == nil {
+		return ""
+	}
+	if prevTaskID != "" && prevTaskID != report.Task.ID {
+		return SwitchContext(in.SessionID, report, prevTaskTitle)
+	}
+	return SessionContext(in.SessionID, report)
 }
 
 // Notification updates live state when the harness asks for user attention
@@ -722,7 +1045,7 @@ func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
 	}
 	defer closeData()
 	if in.SessionID != "" && in.Event == EventStop {
-		c.bindDeferred(ctx, d, in)
+		c.followStopMove(ctx, d, in)
 	}
 	trigger := summary.Stop
 	if in.Event == EventSessionEnd {
@@ -740,17 +1063,19 @@ func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
 	return recordUsage(ctx, d, in, decide, prepare, indexPrompts)
 }
 
-// bindDeferred resolves a session that was left unattached on SessionStart
-// (such as a primary-checkout branch match deferred until Stop) before
-// recording usage. It does nothing for sessions already on a task or
-// explicitly detached.
-func (c *Capture) bindDeferred(ctx context.Context, d *Data, in HookInput) {
+// followStopMove resolves a session at Stop before recording usage: it binds a
+// deferred primary-checkout branch or an untasked session that entered a
+// worktree/branch, and follows mid-session moves onto a new direct anchor
+// (Task A -> Task B). Auto-detach of in-review/done tasks on ignored branches
+// is left to the next UserPromptSubmit so the turn that finished the work keeps
+// its usage and the agent sees the 1-line detach notice.
+func (c *Capture) followStopMove(ctx context.Context, d *Data, in HookInput) {
 	if _, err := d.Index.Sync(ctx, d.Store); err != nil {
-		c.Log.Printf("%s %s: deferred resolve sync: %v", in.Harness, in.NativeEvent, err)
+		c.Log.Printf("%s %s: stop move sync: %v", in.Harness, in.NativeEvent, err)
 		return
 	}
 	st, err := d.Index.SessionState(ctx, in.Harness, in.SessionID)
-	if err != nil || st.HasTask || st.Detached {
+	if err != nil {
 		return
 	}
 	th, seen, err := d.Index.Thread(ctx, in.Harness, in.SessionID)
@@ -764,6 +1089,20 @@ func (c *Capture) bindDeferred(ctx context.Context, d *Data, in HookInput) {
 	if cwd == "" {
 		return
 	}
+	gitDir := live.ResolveGitDir(cwd)
+	curBranch := live.ReadHeadBranch(gitDir)
+	curBranchForThread := curBranch
+	if curBranchForThread == "HEAD" {
+		curBranchForThread = ""
+	}
+	prevGitDir := ""
+	if seen {
+		prevGitDir = live.ResolveGitDir(th.Cwd)
+	}
+	moved := seen && (gitDir != prevGitDir || curBranchForThread != th.Branch)
+	if (st.HasTask || st.Detached) && !moved {
+		return
+	}
 	cfg := c.Config
 	if cfg == nil {
 		cfg = &config.Config{}
@@ -775,24 +1114,46 @@ func (c *Capture) bindDeferred(ctx context.Context, d *Data, in HookInput) {
 		Cwd:         cwd,
 		Path:        in.TranscriptPath,
 		Retroactive: true,
+		FollowMove:  true,
 	}
 	res, rec, err := resolve.NewRecorder(d.Store, d.Index, cfg).Record(ctx, ri)
 	if err != nil {
-		c.Log.Printf("%s %s: deferred resolve: %v", in.Harness, in.NativeEvent, err)
+		c.Log.Printf("%s %s: stop move resolve: %v", in.Harness, in.NativeEvent, err)
 		return
 	}
-	if !rec.SegmentStarted || res.Task == nil || c.LiveDir == "" {
+	if c.LiveDir == "" {
 		return
 	}
+	// If the session is on a task and moved onto an ignored branch (not detached
+	// HEAD), leave ResolvedBranch unchanged so the next UserPromptSubmit detects
+	// the move and auto-detaches if the task is in review or done.
+	pendingAutoDetach := st.HasTask && !rec.SegmentStarted && curBranch != "" && curBranch != "HEAD" &&
+		config.BranchIgnored(curBranch, cfg.Resolve.IgnoredBranches())
 	shortID := ""
-	if t, err := d.Tasks.Resolve(ctx, res.Task.ID); err == nil {
-		shortID = t.ShortID
+	if rec.SegmentStarted && res.Task != nil {
+		if t, err := d.Tasks.Resolve(ctx, res.Task.ID); err == nil {
+			shortID = t.ShortID
+		}
 	}
 	c.updateLive(in, func(s *live.State) {
-		s.TaskID = res.Task.ID
-		s.TaskShortID = shortID
-		s.TaskTitle = res.Task.Title
-		s.ResolveSource = string(res.Source)
+		if res.Git != nil {
+			if res.Git.Repo != "" {
+				s.Repo = res.Git.Repo
+			}
+			if res.Git.Worktree != "" {
+				s.Worktree = res.Git.Worktree
+			}
+		}
+		if rec.SegmentStarted && res.Task != nil {
+			s.TaskID = res.Task.ID
+			s.TaskShortID = shortID
+			s.TaskTitle = res.Task.Title
+			s.ResolveSource = string(res.Source)
+		}
+		if !pendingAutoDetach {
+			s.ResolvedGitDir = gitDir
+			s.ResolvedBranch = curBranch
+		}
 	})
 }
 

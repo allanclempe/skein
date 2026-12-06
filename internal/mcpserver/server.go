@@ -1,5 +1,6 @@
-// Package mcpserver is skein's MCP server: six tools that let an agent
-// find, show, start, link, switch to and resume tasks (ADR 0019).
+// Package mcpserver is skein's MCP server: seven tools that let an agent
+// find, show, start, link, switch to, detach from and resume tasks (ADR 0019,
+// ADR 0037).
 //
 // The server is stateless between calls: every call opens the data
 // directory, folds what other processes and devices appended since the
@@ -51,10 +52,11 @@ type Options struct {
 const instructions = `skein bundles AI harness threads (Claude Code and Codex sessions) into tasks.
 Use find_tasks to look for earlier work, show_task to read a task's threads and their handoff summaries,
 start_task to create (or reuse, for a ticket) the task this session works on, link_ticket to link a ticket,
-switch_task to move this session onto another task, and resume_thread to get the command that resumes a thread.
+switch_task to move this session onto another task, detach to detach this session back to untasked/ad-hoc
+when it is unrelated to the bound task, and resume_thread to get the command that resumes a thread.
 This session's id is in the [skein] context line at session start, as session:<id>.`
 
-// New returns the server with its six tools.
+// New returns the server with its seven tools.
 func New(opts Options) *mcp.Server {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)

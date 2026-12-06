@@ -150,19 +150,29 @@ func (r *Recorder) events(ctx context.Context, clock *hlc.Clock, in Input, res *
 	if res.Task == nil {
 		return events, nil
 	}
-	cur, on, err := r.index.SessionCurrentTask(ctx, in.Harness, in.Session)
+	st, err := r.index.SessionState(ctx, in.Harness, in.Session)
 	if err != nil {
 		return nil, err
 	}
-	if !on || cur.ID != res.Task.ID {
+	if !st.HasTask || st.Task.ID != res.Task.ID {
+		retroactive := false
+		if in.Retroactive && !st.Detached {
+			segs, err := r.index.ThreadSegments(ctx, in.Harness, in.Session)
+			if err != nil {
+				return nil, err
+			}
+			retroactive = len(segs) == 0
+		}
+		via := segmentVia(res.Source)
 		if err := add(res.Task.ID, event.SegmentStartedData{
 			Harness:     in.Harness,
 			Session:     in.Session,
-			Retroactive: in.Retroactive,
-			Via:         segmentVia(res.Source),
+			Retroactive: retroactive,
+			Via:         via,
 		}); err != nil {
 			return nil, err
 		}
+		res.Via = via
 		rec.SegmentStarted = true
 	}
 	return events, nil

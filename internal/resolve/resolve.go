@@ -66,14 +66,26 @@ type Input struct {
 	// worktrees and ticket-key branches eager.
 	DeferPrimaryBranch bool
 	// Retroactive, when true (set when resolving a deferred session on
-	// Stop), marks the recorded segment.started retroactive so turn-1
-	// unattached usage is adopted.
+	// Stop or a mid-session move from untasked), marks the recorded
+	// segment.started retroactive when the thread has never had a segment
+	// and is not explicitly detached.
 	Retroactive bool
+	// FollowMove, when true (set on mid-session cwd or branch moves),
+	// allows a tasked session to switch to a new direct anchor (a branch
+	// directly bound to another task, a linked worktree on another task,
+	// or a ticket key in the branch) and allows a detached session to
+	// attach to a new ticket-key branch (never to the task it detached
+	// from or via generic branch/worktree).
+	FollowMove bool
 }
 
 // Resolution is the outcome of Resolve.
 type Resolution struct {
 	Source Source
+	// Via is the segment provenance (explicit, triage, ticket, branch, pr)
+	// of the resolved task when known (carried from SessionState on
+	// FromSession, or derived from Source).
+	Via string
 	// Task is the open task found; nil when unattached or when a task is
 	// to be created for Ticket.
 	Task *index.Task
@@ -87,6 +99,9 @@ type Resolution struct {
 	// Deferred is true when a primary-checkout branch match was deferred
 	// until Stop (DeferPrimaryBranch was set and no ticket key matched).
 	Deferred bool
+	// BranchIgnored is true when the checked-out branch matched
+	// [resolve] ignore_branches.
+	BranchIgnored bool
 	// Git is the worktree the session runs in; nil outside a repository.
 	Git *gitrepo.Info
 }
@@ -142,6 +157,7 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Resolution, error) {
 		branch = res.Git.Branch
 	}
 	if config.BranchIgnored(branch, r.ignored) {
+		res.BranchIgnored = true
 		branch = ""
 	}
 	if branch != "" {
@@ -151,23 +167,40 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Resolution, error) {
 	}
 
 	// 1. The session's own state.
+	var (
+		currentTask  *index.Task
+		currentVia   string
+		wasDetached  bool
+		detachedFrom string
+	)
 	if in.Harness != "" && in.Session != "" {
 		st, err := r.index.SessionState(ctx, in.Harness, in.Session)
 		if err != nil {
 			return Resolution{}, err
 		}
 		if st.Detached {
-			res.Source = Unattached
-			return res, nil
+			if !in.FollowMove {
+				res.Source = Unattached
+				return res, nil
+			}
+			wasDetached = true
+			detachedFrom = st.LastTaskID
 		}
 		if st.HasTask && !st.Task.Closed {
-			return res.found(FromSession, st.Task), nil
+			if !in.FollowMove {
+				res.Via = st.Via
+				return res.found(FromSession, st.Task), nil
+			}
+			t := st.Task
+			currentTask = &t
+			currentVia = st.Via
 		}
 	}
 
 	// 2. The branch or linked worktree, latest activity across both.
+	// Skipped for detached sessions even on FollowMove (ADR 0035, ADR 0037).
 	deferredPrimaryBranch := false
-	if res.Git != nil {
+	if res.Git != nil && !wasDetached {
 		var best index.Candidate
 		source := Unattached
 		if branch != "" {
@@ -196,7 +229,10 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Resolution, error) {
 			// binds eagerly on SessionStart.
 			deferredPrimaryBranch = true
 		} else if source != Unattached {
-			return res.found(source, best.Task), nil
+			if currentTask == nil || best.ID != currentTask.ID {
+				res.Via = segmentVia(source)
+				return res.found(source, best.Task), nil
+			}
 		}
 	}
 
@@ -206,18 +242,39 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Resolution, error) {
 		if err != nil {
 			return Resolution{}, err
 		}
-		for _, c := range found {
-			if !c.Closed {
-				return res.found(FromTicket, c.Task), nil
+		var open *index.Candidate
+		for i := range found {
+			if !found[i].Closed {
+				open = &found[i]
+				break
 			}
 		}
-		if r.autoCreate {
-			res.Source, res.Create = FromTicket, res.Ticket.Title()
+		switch {
+		case open != nil:
+			if currentTask != nil && open.ID == currentTask.ID {
+				res.Via = currentVia
+				return res.found(FromSession, *currentTask), nil
+			}
+			if wasDetached && detachedFrom != "" && open.ID == detachedFrom {
+				// Stay detached rather than re-attaching to the task we detached from.
+				res.Source = Unattached
+				return res, nil
+			}
+			res.Via = segmentVia(FromTicket)
+			return res.found(FromTicket, open.Task), nil
+		case r.autoCreate:
+			res.Source, res.Create, res.Via = FromTicket, res.Ticket.Title(), segmentVia(FromTicket)
 			return res, nil
 		}
 	}
 
-	// 4. Nothing.
+	// 4. Keep current task on FollowMove when no new direct anchor matched.
+	if currentTask != nil {
+		res.Via = currentVia
+		return res.found(FromSession, *currentTask), nil
+	}
+
+	// 5. Nothing.
 	res.Source = Unattached
 	res.Deferred = deferredPrimaryBranch
 	return res, nil

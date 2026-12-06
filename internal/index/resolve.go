@@ -55,16 +55,22 @@ type SessionState struct {
 	Task     Task
 	HasTask  bool
 	Detached bool
+	// Via is the provenance of the active segment (explicit, triage, ticket,
+	// branch, pr, or "" on legacy events) when HasTask is true.
+	Via string
+	// LastTaskID is the task id of the thread's latest segment before
+	// detaching (or reassigning to ""), when Detached is true.
+	LastTaskID string
 }
 
 // SessionState returns the current segment state of (harness, session).
 func (ix *Index) SessionState(ctx context.Context, harness, session string) (SessionState, error) {
 	var st SessionState
 	err := ix.db.QueryRowContext(ctx,
-		`SELECT s.task, coalesce(t.title, ''), coalesce(t.closed, 0), coalesce(t.created_hlc, '')
+		`SELECT s.task, coalesce(t.title, ''), coalesce(t.closed, 0), coalesce(t.created_hlc, ''), s.via
 		FROM thread_segments s LEFT JOIN tasks t ON t.id = s.task
 		WHERE s.harness = ? AND s.session = ?`, harness, session).
-		Scan(&st.Task.ID, &st.Task.Title, &st.Task.Closed, &st.Task.CreatedHLC)
+		Scan(&st.Task.ID, &st.Task.Title, &st.Task.Closed, &st.Task.CreatedHLC, &st.Via)
 	if err == nil {
 		st.HasTask = true
 		return st, nil
@@ -91,6 +97,16 @@ func (ix *Index) SessionState(ctx context.Context, harness, session string) (Ses
 		return SessionState{}, wrap("session state", err)
 	}
 	st.Detached = detached != 0
+	if st.Detached {
+		var lastTask string
+		err = ix.db.QueryRowContext(ctx,
+			`SELECT coalesce(nullif(task, ''), original_task, '') FROM effective_segments WHERE harness = ? AND session = ? ORDER BY hlc DESC LIMIT 1`,
+			harness, session).Scan(&lastTask)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return SessionState{}, wrap("session state", err)
+		}
+		st.LastTaskID = lastTask
+	}
 	return st, nil
 }
 

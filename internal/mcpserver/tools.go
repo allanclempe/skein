@@ -59,6 +59,12 @@ func (h *handlers) register(s *mcp.Server) {
 		Annotations: additive("Switch task", true),
 	}, call(h, "switch_task", switchTask))
 	mcp.AddTool(s, &mcp.Tool{
+		Name: "detach",
+		Description: "Detach this session from its current task, keeping it untasked (acknowledged ad-hoc) across resumes and compaction. " +
+			"Pass the session id from the [skein] context line (session:<id>); the call fails when it is missing or names no session skein has seen. Already detached: nothing is written.",
+		Annotations: additive("Detach session", true),
+	}, call(h, "detach", detachSession))
+	mcp.AddTool(s, &mcp.Tool{
 		Name: "resume_thread",
 		Description: "Get the shell command that resumes a thread (by session id, or a task's most recent thread). A thread from " +
 			"another device has local: false and no command: read its handoff summary instead.",
@@ -299,6 +305,20 @@ func switchTask(ctx context.Context, b *Backend, in SwitchTaskInput) (SwitchTask
 		return SwitchTaskOutput{}, err
 	}
 	return SwitchTaskOutput{SwitchResult: res, Thread: th}, nil
+}
+
+// DetachInput is detach's input.
+type DetachInput struct {
+	Session string `json:"session" jsonschema:"this session's id from the [skein] context line (session:<id>)"`
+	Harness string `json:"harness,omitempty" jsonschema:"claude or codex; needed only when both have a session with this id"`
+}
+
+func detachSession(ctx context.Context, b *Backend, in DetachInput) (task.DetachResult, error) {
+	th, err := findThread(ctx, b, in.Session, in.Harness)
+	if err != nil {
+		return task.DetachResult{}, err
+	}
+	return b.Tasks.DetachThread(ctx, th)
 }
 
 // parseTicket reads a ticket and its URL, taking the tracker of a bare

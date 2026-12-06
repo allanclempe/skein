@@ -164,7 +164,7 @@ func TestListTools(t *testing.T) {
 	}
 	for name, readOnly := range map[string]bool{
 		"find_tasks": true, "show_task": true, "resume_thread": true,
-		"start_task": false, "link_ticket": false, "switch_task": false,
+		"start_task": false, "link_ticket": false, "switch_task": false, "detach": false,
 	} {
 		tool, ok := got[name]
 		if !ok {
@@ -182,10 +182,10 @@ func TestListTools(t *testing.T) {
 			t.Errorf("%s has no output schema", name)
 		}
 	}
-	if len(got) != 6 {
-		t.Errorf("got %d tools, want 6", len(got))
+	if len(got) != 7 {
+		t.Errorf("got %d tools, want 7", len(got))
 	}
-	if !got["link_ticket"].Annotations.IdempotentHint || got["start_task"].Annotations.IdempotentHint {
+	if !got["link_ticket"].Annotations.IdempotentHint || !got["detach"].Annotations.IdempotentHint || got["start_task"].Annotations.IdempotentHint {
 		t.Error("idempotent hints are wrong")
 	}
 }
@@ -517,5 +517,33 @@ func TestRetroactiveFirstSegmentMCP(t *testing.T) {
 					tc.session, i, seg.Retroactive, seg.Via, tc.want[i], event.ViaExplicit)
 			}
 		}
+	}
+}
+
+func TestDetachTool(t *testing.T) {
+	home := newHome(t, device)
+	appendRaw(t, home, seen(t, "claude", "s-det", "/work/app"))
+	cs := connect(t, home)
+
+	var started StartTaskOutput
+	mustCall(t, cs, "start_task", map[string]any{"title": "Export CSV", "session": "session:s-det"}, &started)
+
+	// Detach removes the session from its task and returns previous.
+	var det task.DetachResult
+	mustCall(t, cs, "detach", map[string]any{"session": "session:s-det"}, &det)
+	if !det.Detached || det.Previous == nil || det.Previous.ID != started.ID || det.Thread.Session != "s-det" {
+		t.Fatalf("detach = %+v, want detached from %s", det, started.ID)
+	}
+
+	// Second detach is idempotent (writes nothing, Detached=false).
+	var again task.DetachResult
+	mustCall(t, cs, "detach", map[string]any{"session": "s-det"}, &again)
+	if again.Detached {
+		t.Fatalf("second detach = %+v, want Detached=false", again)
+	}
+
+	// Unknown session fails closed.
+	if msg := callTool(t, cs, "detach", map[string]any{"session": "unknown-999"}, nil); !strings.Contains(msg, "unknown") {
+		t.Errorf("unknown session error = %q, want unknown", msg)
 	}
 }
