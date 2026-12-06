@@ -100,7 +100,7 @@ func (ix *Index) SessionState(ctx context.Context, harness, session string) (Ses
 	if st.Detached {
 		var lastTask string
 		err = ix.db.QueryRowContext(ctx,
-			`SELECT coalesce(task, '') FROM segments WHERE harness = ? AND session = ? ORDER BY hlc DESC LIMIT 1`,
+			`SELECT coalesce(nullif(task, ''), original_task, '') FROM effective_segments WHERE harness = ? AND session = ? ORDER BY hlc DESC LIMIT 1`,
 			harness, session).Scan(&lastTask)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return SessionState{}, wrap("session state", err)

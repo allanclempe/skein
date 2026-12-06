@@ -57,31 +57,33 @@ const MaxPromptSnippetRunes = 120
 // State is the runtime metadata written for one (harness, session) on this
 // device. It is local-only, never synced, and safe to lose on reboot.
 type State struct {
-	Harness           string    `json:"harness"`
-	Session           string    `json:"session"`
-	State             TurnState `json:"state"`
-	PID               int       `json:"pid,omitempty"`
-	ProcessStartTicks uint64    `json:"process_start_ticks,omitempty"`
-	TTY               string    `json:"tty,omitempty"`
-	TmuxPane          string    `json:"tmux_pane,omitempty"`
-	KittyWindowID     string    `json:"kitty_window_id,omitempty"`
-	WeztermPane       string    `json:"wezterm_pane,omitempty"`
-	TermSessionID     string    `json:"term_session_id,omitempty"`
-	Cwd               string    `json:"cwd,omitempty"`
-	GitDir            string    `json:"git_dir,omitempty"`
-	Repo              string    `json:"repo,omitempty"`
-	Worktree          string    `json:"worktree,omitempty"`
-	Branch            string    `json:"branch,omitempty"`
-	ResolvedCwd       string    `json:"resolved_cwd,omitempty"`
-	ResolvedBranch    string    `json:"resolved_branch,omitempty"`
-	TranscriptPath    string    `json:"transcript_path,omitempty"`
-	TaskID            string    `json:"task_id,omitempty"`
-	TaskShortID       string    `json:"task_short_id,omitempty"`
-	TaskTitle         string    `json:"task_title,omitempty"`
-	ResolveSource     string    `json:"resolve_source,omitempty"`
-	LastPrompt        string    `json:"last_prompt,omitempty"`
-	Notification      string    `json:"notification,omitempty"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	Harness            string    `json:"harness"`
+	Session            string    `json:"session"`
+	State              TurnState `json:"state"`
+	PID                int       `json:"pid,omitempty"`
+	ProcessStartTicks  uint64    `json:"process_start_ticks,omitempty"`
+	TTY                string    `json:"tty,omitempty"`
+	TmuxPane           string    `json:"tmux_pane,omitempty"`
+	KittyWindowID      string    `json:"kitty_window_id,omitempty"`
+	WeztermPane        string    `json:"wezterm_pane,omitempty"`
+	TermSessionID      string    `json:"term_session_id,omitempty"`
+	Cwd                string    `json:"cwd,omitempty"`
+	GitDir             string    `json:"git_dir,omitempty"`
+	Repo               string    `json:"repo,omitempty"`
+	Worktree           string    `json:"worktree,omitempty"`
+	Branch             string    `json:"branch,omitempty"`
+	ResolvedGitDir     string    `json:"resolved_git_dir,omitempty"`
+	ResolvedBranch     string    `json:"resolved_branch,omitempty"`
+	PendingDetach      bool      `json:"pending_detach,omitempty"`
+	PendingDetachMtime int64     `json:"pending_detach_mtime,omitempty"`
+	TranscriptPath     string    `json:"transcript_path,omitempty"`
+	TaskID             string    `json:"task_id,omitempty"`
+	TaskShortID        string    `json:"task_short_id,omitempty"`
+	TaskTitle          string    `json:"task_title,omitempty"`
+	ResolveSource      string    `json:"resolve_source,omitempty"`
+	LastPrompt         string    `json:"last_prompt,omitempty"`
+	Notification       string    `json:"notification,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
 
 // ProcInfo describes the ancestor harness process and terminal of a hook.

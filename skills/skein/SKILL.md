@@ -44,8 +44,8 @@ Search past tasks, linked tickets, handoff summaries, and local prompts:
 ## CLI fallback (if MCP is not registered)
 
 If the `skein` MCP tools are unavailable in this session, run the equivalent CLI commands instead:
-- `switch`: `skein thread move <session> <task>`
-- `new`: `skein new "<title>"` (or `skein new --ticket <key>`) followed by `skein thread move <session> <short-id>`
+- `switch`: `skein thread move <session> <task>` (note: `skein thread move` reassigns existing segments on the thread rather than starting a new segment; prefer MCP `switch_task` on multi-task sessions)
+- `new`: `skein new "<title>"` (or `skein new "<title>" --ticket <key>`, using `<key>` as `<title>` if none was given) followed by `skein thread move <session> <short-id>`
 - `off`: `skein thread detach <session>`
 - `find`: `skein find "<query>"`
 

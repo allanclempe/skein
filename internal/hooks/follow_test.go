@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -449,5 +450,123 @@ func TestSessionStartProvenanceAndWeakBindingGuidance(t *testing.T) {
 		!strings.Contains(out.Context, "call skein detach") ||
 		!strings.HasSuffix(out.Context, "\n        session:s-wip") {
 		t.Errorf("weak branch binding context = %q, want provenance + detach guidance", out.Context)
+	}
+}
+
+func TestSubdirCdStaysFastPathAndPreservesExplicitSwitch(t *testing.T) {
+	f := newCaptureFixture(t)
+	f.capture.LiveDir = filepath.Join(t.TempDir(), "live")
+	ctx := context.Background()
+
+	// Session starts on feat/bla-1-export-csv (ticket BLA-1).
+	if _, err := f.capture.SessionStart(ctx, f.input(EventSessionStart, "")); err != nil {
+		t.Fatal(err)
+	}
+	// User explicitly switches to another task.
+	other, err := task.New(f.store, f.index).Start(ctx, task.StartOptions{
+		Title:  "Explicit override",
+		Thread: &task.ThreadRef{Harness: "claude", Session: "s1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Agent cd's into a subdirectory within the SAME worktree.
+	sub := filepath.Join(f.repo, "internal", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	openedBefore := f.opened
+	inPrompt := HookInput{
+		Harness: "claude", Event: EventPrompt, NativeEvent: "UserPromptSubmit",
+		SessionID: "s1", Cwd: sub, Prompt: "keep working here",
+	}
+	out, err := f.capture.Prompt(ctx, inPrompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.opened != openedBefore {
+		t.Fatalf("subdir cd opened SQLite %d times, want 0", f.opened-openedBefore)
+	}
+	if out.Context != "" {
+		t.Errorf("subdir cd emitted unexpected context: %q", out.Context)
+	}
+	cur, on, err := f.index.SessionCurrentTask(ctx, "claude", "s1")
+	if err != nil || !on || cur.ID != other.ID {
+		t.Fatalf("explicit switch was overridden by subdir cd: got %+v, want %s", cur, other.ID)
+	}
+}
+
+func TestPendingAutoDetachFiresAfterLaterPRRefresh(t *testing.T) {
+	f := newCaptureFixture(t)
+	f.capture.LiveDir = filepath.Join(t.TempDir(), "live")
+	f.capture.IndexPath = index.Path(f.home)
+	ctx := context.Background()
+
+	// Start on feat/bla-1-export-csv -> Task A (active).
+	if _, err := f.capture.SessionStart(ctx, f.input(EventSessionStart, "")); err != nil {
+		t.Fatal(err)
+	}
+	taskA, _, err := f.index.SessionCurrentTask(ctx, "claude", "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Move to main while Task A is still active (before PR refresh).
+	git(t, f.repo, "checkout", "-q", "main")
+	inPrompt := f.input(EventPrompt, "")
+	inPrompt.Prompt = "check status"
+	out1, err := f.capture.Prompt(ctx, inPrompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out1.Context != "" {
+		t.Fatalf("active task on main emitted context = %q", out1.Context)
+	}
+	lv, ok := live.Read(f.capture.LiveDir, "claude", "s1")
+	if !ok || !lv.PendingDetach {
+		t.Fatalf("expected PendingDetach=true while active on main, got %+v", lv)
+	}
+
+	// Steady-state prompt before index.db changes opens SQLite 0 times!
+	openedBefore := f.opened
+	if _, err := f.capture.Prompt(ctx, inPrompt); err != nil {
+		t.Fatal(err)
+	}
+	if f.opened != openedBefore {
+		t.Fatalf("steady-state prompt with unchanged index.db opened SQLite %d times, want 0", f.opened-openedBefore)
+	}
+
+	// Now PR refresh marks Task A as in review and touches index.db mtime.
+	if _, err := f.store.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+		e1, _ := event.New(clock, event.PRLinked, taskA.ID, event.PRLinkedData{
+			Provider: "github", Repo: "github.com/acme/app", Number: 99,
+		})
+		e2, _ := event.New(clock, event.PRRefreshed, taskA.ID, event.PRRefreshedData{
+			Provider: "github", Repo: "github.com/acme/app", Number: 99, State: event.PROpen,
+		})
+		return []event.Event{e1, e2}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.index.Sync(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(f.capture.IndexPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next prompt detects mtime change and auto-detaches!
+	out2, err := f.capture.Prompt(ctx, inPrompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out2.Context, "[skein] Detached from") || !strings.Contains(out2.Context, "in review") {
+		t.Fatalf("pending auto-detach after PR refresh = %q, want Detached notice", out2.Context)
+	}
+	st, err := f.index.SessionState(ctx, "claude", "s1")
+	if err != nil || st.HasTask || !st.Detached {
+		t.Fatalf("after pending auto-detach, state = %+v, %v; want Detached=true", st, err)
 	}
 }

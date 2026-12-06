@@ -19,9 +19,9 @@ At the same time, the `UserPromptSubmit` hook runs on every user prompt and must
 
 ### 1. Fast-path mid-session move detection (`internal/live`, `internal/hooks`)
 
-- `live.State` gains `resolved_cwd` and `resolved_branch`, recording the `cwd` and `.git/HEAD` branch last processed by `SessionStart`, `UserPromptSubmit`, or the `Stop` worker.
+- `live.State` gains `resolved_git_dir` and `resolved_branch` (plus `pending_detach` / `pending_detach_mtime`), recording the worktree gitdir and `.git/HEAD` branch last processed by `SessionStart`, `UserPromptSubmit`, or the `Stop` worker. Comparing `git_dir` rather than raw `cwd` ensures plain subdirectory `cd` inside the same worktree stays on the zero-SQLite fast path and never overrides an explicit task switch.
 - On every `UserPromptSubmit`, `updateLive` uses the cached `git_dir` (calling `live.ResolveGitDir` only when `cwd` changes) and performs one small read of `<git_dir>/HEAD` (`live.ReadHeadBranch`).
-- When neither `cwd` nor `branch` differs from `resolved_cwd` / `resolved_branch` and no configured ticket key appears in the prompt, `UserPromptSubmit` returns immediately without opening SQLite or spawning `git`.
+- When neither `git_dir` nor `branch` differs from `resolved_git_dir` / `resolved_branch`, no pending auto-detach re-check is triggered by an `index.db` mtime change, and no configured ticket key appears in the prompt, `UserPromptSubmit` returns immediately without opening SQLite or spawning `git`.
 
 ### 2. Mid-session resolution rules (`internal/resolve`, `internal/hooks`)
 
