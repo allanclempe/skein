@@ -91,6 +91,28 @@ func TestBranchAttributionHardening(t *testing.T) {
 		if got, ok, err := ix.LatestOpenTaskByBranch(ctx, gh, "wip"); err != nil || !ok || got.ID != taskA {
 			t.Fatalf("after reassigning seg2 to taskA, got %+v, %v, %v; want %s", got, ok, err, taskA)
 		}
+
+		// A single session working on taskA on feat-one, then moving to feat-two
+		// and switching to taskB, must NOT demote feat-one or feat-two.
+		cMulti := &corpus{t: t}
+		cMulti.add(laptop, 50, event.ThreadSeen, "", event.ThreadSeenData{
+			Harness: "claude", Session: "s-multi", Cwd: "/work/app", StartedAt: started,
+			Branch: "feat-one", Repo: gh, Worktree: "/work/app",
+		})
+		cMulti.add(laptop, 51, event.SegmentStarted, taskA, event.SegmentStartedData{
+			Harness: "claude", Session: "s-multi", Via: event.ViaExplicit,
+		})
+		cMulti.add(laptop, 52, event.ThreadSeen, "", event.ThreadSeenData{
+			Harness: "claude", Session: "s-multi", Cwd: "/work/app", StartedAt: started,
+			Branch: "feat-two", Repo: gh, Worktree: "/work/app",
+		})
+		cMulti.add(laptop, 53, event.SegmentStarted, taskB, event.SegmentStartedData{
+			Harness: "claude", Session: "s-multi", Via: event.ViaExplicit,
+		})
+		applyEvents(t, ix, cMulti.events)
+		if got, ok, err := ix.LatestOpenTaskByBranch(ctx, gh, "feat-two"); err != nil || !ok || got.ID != taskB {
+			t.Fatalf("feat-two should not be demoted by earlier segment on feat-one: %+v, %v, %v", got, ok, err)
+		}
 	})
 
 	t.Run("done (PR-merged) task stops binding by branch", func(t *testing.T) {
@@ -214,6 +236,18 @@ func TestSegmentDetachedAndReassignedFold(t *testing.T) {
 	}
 	if rows2[1].Task != taskA || rows2[1].AdHoc || rows2[1].Input != 300 {
 		t.Fatalf("pre-attach retroactive row = %+v; want Task=%s, AdHoc=false, Input=300", rows2[1], taskA)
+	}
+
+	// Re-attaching s2 to taskB with a later retroactive segment (hlc > det2.hlc)
+	// adopts the detached-period usage (det2.ID) onto taskB!
+	c4b := &corpus{t: t}
+	c4b.add(laptop, 98, event.SegmentStarted, taskB, event.SegmentStartedData{
+		Harness: "claude", Session: "s2", Retroactive: true, Via: event.ViaExplicit,
+	})
+	applyEvents(t, ix, c4b.events)
+	rows2b, err := ix.UsageRows(ctx, UsageFilter{Harness: "claude", Session: "s2"})
+	if err != nil || len(rows2b) != 1 || rows2b[0].Task != taskB || rows2b[0].AdHoc || rows2b[0].Input != 800 {
+		t.Fatalf("UsageRows(s2) after later retroactive re-attach = %+v, %v; want Task=%s Input=800", rows2b, err, taskB)
 	}
 
 	// Reassigning a retroactive segment to "" (--segment --untasked without detach)

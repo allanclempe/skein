@@ -24,7 +24,7 @@ const FileName = "index.db"
 // SchemaVersion is the version of the schema below. Bump it whenever the
 // schema or the fold changes: an index of another version is rebuilt from
 // the log on the next Sync rather than migrated.
-const SchemaVersion = 5
+const SchemaVersion = 6
 
 // Path returns the index's path in the data directory home.
 func Path(home string) string {
@@ -202,15 +202,16 @@ CREATE INDEX segment_reassignments_task ON segment_reassignments (task);
 CREATE INDEX threads_repo_branch ON threads (repo, branch);
 CREATE INDEX threads_worktree ON threads (device, worktree);
 
--- Every (repo, branch) a thread has ever been seen on, derived from
--- thread.seen. Append-only so branch auto-demotion stays permanent even
--- after a thread moves to another branch.
+-- Every (repo, branch) a thread has been seen on, with the thread.seen HLC.
+-- Append-only so branch auto-demotion stays permanent after branch moves
+-- while scoping each segment to the branch active when it started.
 CREATE TABLE thread_branches (
 	harness TEXT NOT NULL,
 	session TEXT NOT NULL,
 	repo    TEXT NOT NULL,
 	branch  TEXT NOT NULL,
-	PRIMARY KEY (harness, session, repo, branch)
+	hlc     TEXT NOT NULL,
+	PRIMARY KEY (harness, session, hlc)
 );
 CREATE INDEX thread_branches_repo_branch ON thread_branches (repo, branch);
 
@@ -294,7 +295,9 @@ WHERE s.task <> ''
 -- than untasked or falling back to an older retroactive segment); usage
 -- rows themselves are never rewritten. Post-detach usage carries the
 -- segment.detached event id as segment_id so it is never adopted by an
--- earlier retroactive segment.
+-- earlier retroactive segment, while a later retroactive segment (hlc >
+-- detach hlc, e.g. from skein thread move or skein inbox attach) does
+-- adopt it.
 CREATE VIEW attributed_usage AS
 SELECT u.harness, u.session, u.segment_id, u.model,
 	s.id AS attributed_segment, NULLIF(s.task, '') AS task,
@@ -303,10 +306,18 @@ SELECT u.harness, u.session, u.segment_id, u.model,
 	u.cache_write_1h_tokens, u.runtime_ms, u.cost_usd, u.hlc
 FROM usage u
 LEFT JOIN effective_segments s ON s.id = CASE
-	WHEN u.segment_id <> '' THEN u.segment_id
-	ELSE (SELECT r.id FROM effective_segments r
+	WHEN u.segment_id = '' THEN (
+		SELECT r.id FROM effective_segments r
 		WHERE r.harness = u.harness AND r.session = u.session AND r.retroactive = 1
-		ORDER BY r.hlc DESC LIMIT 1)
+		ORDER BY r.hlc DESC LIMIT 1
+	)
+	WHEN EXISTS (SELECT 1 FROM segment_detaches d WHERE d.id = u.segment_id) THEN (
+		SELECT r.id FROM effective_segments r
+		WHERE r.harness = u.harness AND r.session = u.session AND r.retroactive = 1
+			AND r.hlc > (SELECT d.hlc FROM segment_detaches d WHERE d.id = u.segment_id)
+		ORDER BY r.hlc DESC LIMIT 1
+	)
+	ELSE u.segment_id
 END;
 `
 

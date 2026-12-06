@@ -41,6 +41,6 @@ Meanwhile, there was no way to detach a misattributed or ad-hoc session without 
 
 ## Consequences
 
-- SQLite index schema version bumps from 4 to 5 (`effective_segments` view, `segment_detaches` and `segment_reassignments` tables, `via` column on `segments`); existing indexes rebuild automatically on next sync.
+- SQLite index schema version bumps to 6 (`effective_segments` view, `segment_detaches`, `segment_reassignments`, and `thread_branches` tables, `via` column on `segments`); existing indexes rebuild automatically on next sync.
 - `skein ps` and `skein statusline` respect `Detached` so detached live sessions do not display stale cached tasks.
 - Engine packages remain pure Go (`CGO_ENABLED=0`) with zero UI dependencies.

@@ -130,13 +130,24 @@ func (ix *Index) LatestOpenTaskByBranch(ctx context.Context, repo, branch string
 	if repo == "" || branch == "" {
 		return Candidate{}, false, nil
 	}
-	// Permanently auto-demote any branch with 2+ distinct effective tasks to shared
-	// (using thread_branches so demotion survives later branch moves).
+	// Permanently auto-demote any branch with 2+ distinct effective tasks to shared.
+	// Each segment counts toward the branch active on its thread when the segment
+	// started (most recent thread.seen at or before s.hlc, falling back to earliest),
+	// so demotion survives later branch moves without poisoning unrelated branches
+	// a multi-task session merely passed through.
 	var distinctTasks int
 	err := ix.db.QueryRowContext(ctx, `SELECT count(DISTINCT s.task)
-		FROM thread_branches tb
-		JOIN effective_segments s ON s.harness = tb.harness AND s.session = tb.session
-		WHERE tb.repo = ? AND tb.branch = ? AND s.task <> ''`, repo, branch).Scan(&distinctTasks)
+		FROM effective_segments s
+		WHERE s.task <> ''
+			AND EXISTS (
+				SELECT 1 FROM thread_branches tb
+				WHERE tb.harness = s.harness AND tb.session = s.session
+					AND tb.repo = ?1 AND tb.branch = ?2
+					AND tb.hlc = coalesce(
+						(SELECT MAX(x.hlc) FROM thread_branches x WHERE x.harness = s.harness AND x.session = s.session AND x.hlc <= s.hlc),
+						(SELECT MIN(x.hlc) FROM thread_branches x WHERE x.harness = s.harness AND x.session = s.session)
+					)
+			)`, repo, branch).Scan(&distinctTasks)
 	if err != nil {
 		return Candidate{}, false, wrap("task by branch", err)
 	}
