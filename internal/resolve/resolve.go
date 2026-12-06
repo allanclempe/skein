@@ -35,7 +35,7 @@ const (
 // Index is the part of the index resolution reads. *index.Index
 // implements it.
 type Index interface {
-	SessionCurrentTask(ctx context.Context, harness, session string) (index.Task, bool, error)
+	SessionState(ctx context.Context, harness, session string) (index.SessionState, error)
 	LatestOpenTaskByBranch(ctx context.Context, repo, branch string) (index.Candidate, bool, error)
 	LatestOpenTaskByWorktree(ctx context.Context, device, worktree string) (index.Candidate, bool, error)
 	TasksByTicketKey(ctx context.Context, provider, key string) ([]index.Candidate, error)
@@ -61,6 +61,14 @@ type Input struct {
 	// Path is the thread's transcript, when the harness names it (a hook);
 	// recorded in thread.seen, unused by resolution.
 	Path string
+	// DeferPrimaryBranch, when true (set on SessionStart), defers binding
+	// via branch in a primary checkout until Stop, while keeping linked
+	// worktrees and ticket-key branches eager.
+	DeferPrimaryBranch bool
+	// Retroactive, when true (set when resolving a deferred session on
+	// Stop), marks the recorded segment.started retroactive so turn-1
+	// unattached usage is adopted.
+	Retroactive bool
 }
 
 // Resolution is the outcome of Resolve.
@@ -76,6 +84,9 @@ type Resolution struct {
 	// Source FromTicket and no Task, when no open task is linked to the
 	// key and [resolve] auto_create is on.
 	Create string
+	// Deferred is true when a primary-checkout branch match was deferred
+	// until Stop (DeferPrimaryBranch was set and no ticket key matched).
+	Deferred bool
 	// Git is the worktree the session runs in; nil outside a repository.
 	Git *gitrepo.Info
 }
@@ -139,18 +150,23 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Resolution, error) {
 		}
 	}
 
-	// 1. The session's own task.
+	// 1. The session's own state.
 	if in.Harness != "" && in.Session != "" {
-		t, ok, err := r.index.SessionCurrentTask(ctx, in.Harness, in.Session)
+		st, err := r.index.SessionState(ctx, in.Harness, in.Session)
 		if err != nil {
 			return Resolution{}, err
 		}
-		if ok && !t.Closed {
-			return res.found(FromSession, t), nil
+		if st.Detached {
+			res.Source = Unattached
+			return res, nil
+		}
+		if st.HasTask && !st.Task.Closed {
+			return res.found(FromSession, st.Task), nil
 		}
 	}
 
 	// 2. The branch or linked worktree, latest activity across both.
+	deferredPrimaryBranch := false
 	if res.Git != nil {
 		var best index.Candidate
 		source := Unattached
@@ -174,7 +190,12 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Resolution, error) {
 				best, source = c, FromWorktree
 			}
 		}
-		if source != Unattached {
+		if source == FromBranch && !res.Git.Linked && in.DeferPrimaryBranch {
+			// Primary-checkout branch binding is deferred until Stop;
+			// fall through so an explicit ticket key in the branch still
+			// binds eagerly on SessionStart.
+			deferredPrimaryBranch = true
+		} else if source != Unattached {
 			return res.found(source, best.Task), nil
 		}
 	}
@@ -198,6 +219,7 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Resolution, error) {
 
 	// 4. Nothing.
 	res.Source = Unattached
+	res.Deferred = deferredPrimaryBranch
 	return res, nil
 }
 

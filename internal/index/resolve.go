@@ -27,8 +27,8 @@ func activity(col string) string {
 		coalesce((SELECT max(hlc) FROM ticket_links WHERE task = @), ''),
 		coalesce((SELECT max(hlc) FROM pr_links WHERE task = @), ''),
 		coalesce((SELECT max(hlc) FROM commit_links WHERE task = @), ''),
-		coalesce((SELECT max(hlc) FROM segments WHERE task = @), ''),
-		coalesce((SELECT max(u.hlc) FROM segments s
+		coalesce((SELECT max(hlc) FROM effective_segments WHERE task = @), ''),
+		coalesce((SELECT max(u.hlc) FROM effective_segments s
 			JOIN usage u ON u.harness = s.harness AND u.session = s.session AND u.segment_id = s.id
 			WHERE s.task = @), ''))`, "@", col)
 }
@@ -49,21 +49,60 @@ func scanCandidate(r *sql.Rows) (Candidate, error) {
 	return c, err
 }
 
-// SessionCurrentTask returns the task of the thread (harness, session)'s
-// latest segment, closed or not; ok is false when the thread has none.
-func (ix *Index) SessionCurrentTask(ctx context.Context, harness, session string) (t Task, ok bool, err error) {
-	err = ix.db.QueryRowContext(ctx,
+// SessionState is the current segment state of a thread: attached to a
+// task, explicitly detached (acknowledged ad-hoc), or never attached.
+type SessionState struct {
+	Task     Task
+	HasTask  bool
+	Detached bool
+}
+
+// SessionState returns the current segment state of (harness, session).
+func (ix *Index) SessionState(ctx context.Context, harness, session string) (SessionState, error) {
+	var st SessionState
+	err := ix.db.QueryRowContext(ctx,
 		`SELECT s.task, coalesce(t.title, ''), coalesce(t.closed, 0), coalesce(t.created_hlc, '')
 		FROM thread_segments s LEFT JOIN tasks t ON t.id = s.task
 		WHERE s.harness = ? AND s.session = ?`, harness, session).
-		Scan(&t.ID, &t.Title, &t.Closed, &t.CreatedHLC)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Task{}, false, nil
+		Scan(&st.Task.ID, &st.Task.Title, &st.Task.Closed, &st.Task.CreatedHLC)
+	if err == nil {
+		st.HasTask = true
+		return st, nil
 	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return SessionState{}, wrap("session state", err)
+	}
+	// Not currently on a task: check if explicitly detached (a segment.detached
+	// after the latest segment.started, or latest segment reassigned to "").
+	var detached int
+	err = ix.db.QueryRowContext(ctx, `SELECT (
+		EXISTS (
+			SELECT 1 FROM segment_detaches d
+			WHERE d.harness = ?1 AND d.session = ?2
+				AND d.hlc > coalesce((SELECT MAX(x.hlc) FROM segments x WHERE x.harness = ?1 AND x.session = ?2), '')
+		)
+		OR EXISTS (
+			SELECT 1 FROM effective_segments es
+			WHERE es.harness = ?1 AND es.session = ?2 AND es.task = ''
+				AND es.hlc = (SELECT MAX(x.hlc) FROM segments x WHERE x.harness = ?1 AND x.session = ?2)
+		)
+	)`, harness, session).Scan(&detached)
 	if err != nil {
-		return Task{}, false, wrap("session current task", err)
+		return SessionState{}, wrap("session state", err)
 	}
-	return t, true, nil
+	st.Detached = detached != 0
+	return st, nil
+}
+
+// SessionCurrentTask returns the task of the thread (harness, session)'s
+// latest active segment, closed or not; ok is false when the thread has none
+// or is detached.
+func (ix *Index) SessionCurrentTask(ctx context.Context, harness, session string) (t Task, ok bool, err error) {
+	st, err := ix.SessionState(ctx, harness, session)
+	if err != nil {
+		return Task{}, false, err
+	}
+	return st.Task, st.HasTask, nil
 }
 
 // latestOpen returns the open task with the latest activity among the
@@ -80,15 +119,52 @@ func (ix *Index) latestOpen(ctx context.Context, what, where string, args ...any
 	return found[0], true, nil
 }
 
-// LatestOpenTaskByBranch returns the open task, latest activity first,
-// that a thread last seen on branch of repo is currently on (its latest
-// segment). ok is false when there is none, and always for an empty repo
-// or branch.
+// LatestOpenTaskByBranch returns the open, non-done task, latest activity
+// first, that a thread last seen on branch of repo is currently on via a
+// direct segment (explicit, triage, ticket, pr, reassigned, or legacy empty
+// via — never transitively from via: branch). A branch with 2+ distinct
+// effective tasks in its history is permanently demoted to shared and
+// returns ok = false. ok is also false when the candidate task's derived
+// state is done, or for an empty repo or branch.
 func (ix *Index) LatestOpenTaskByBranch(ctx context.Context, repo, branch string) (Candidate, bool, error) {
 	if repo == "" || branch == "" {
 		return Candidate{}, false, nil
 	}
-	return ix.latestOpen(ctx, "task by branch", `th.repo = ? AND th.branch = ?`, repo, branch)
+	// Permanently auto-demote any branch with 2+ distinct effective tasks to shared.
+	// Each segment counts toward the branch active on its thread when the segment
+	// started (most recent thread.seen at or before s.hlc, falling back to earliest),
+	// so demotion survives later branch moves without poisoning unrelated branches
+	// a multi-task session merely passed through.
+	var distinctTasks int
+	err := ix.db.QueryRowContext(ctx, `SELECT count(DISTINCT s.task)
+		FROM thread_branches tb
+		JOIN effective_segments s ON s.harness = tb.harness AND s.session = tb.session
+		WHERE tb.repo = ?1 AND tb.branch = ?2 AND s.task <> ''
+			AND tb.hlc = coalesce(
+				(SELECT MAX(x.hlc) FROM thread_branches x WHERE x.harness = s.harness AND x.session = s.session AND x.hlc <= s.hlc),
+				(SELECT MIN(x.hlc) FROM thread_branches x WHERE x.harness = s.harness AND x.session = s.session)
+			)`, repo, branch).Scan(&distinctTasks)
+	if err != nil {
+		return Candidate{}, false, wrap("task by branch", err)
+	}
+	if distinctTasks >= 2 {
+		return Candidate{}, false, nil
+	}
+	// Bind from direct segments only (never transitively from via: branch).
+	c, ok, err := ix.latestOpen(ctx, "task by branch",
+		`th.repo = ? AND th.branch = ? AND (s.via <> 'branch' OR s.reassigned = 1)`, repo, branch)
+	if err != nil || !ok {
+		return Candidate{}, false, err
+	}
+	// Stop binding new sessions to done (closed or PR-merged) tasks by branch.
+	st, err := ix.TaskState(ctx, c.ID)
+	if err != nil {
+		return Candidate{}, false, err
+	}
+	if st == StateDone {
+		return Candidate{}, false, nil
+	}
+	return c, true, nil
 }
 
 // LatestOpenTaskByWorktree returns the open task, latest activity first,
@@ -148,13 +224,13 @@ func (ix *Index) TaskContextSummary(ctx context.Context, id string) (c TaskConte
 		return TaskContext{}, false, err
 	}
 	err = ix.db.QueryRowContext(ctx,
-		`SELECT count(*) FROM (SELECT DISTINCT harness, session FROM segments WHERE task = ?)`, id).Scan(&c.Threads)
+		`SELECT count(*) FROM (SELECT DISTINCT harness, session FROM effective_segments WHERE task = ?)`, id).Scan(&c.Threads)
 	if err != nil {
 		return TaskContext{}, false, wrap("task context", err)
 	}
 	var s Summary
 	err = ix.db.QueryRowContext(ctx, `SELECT m.text, m.source, m.hlc FROM summaries m
-		WHERE EXISTS (SELECT 1 FROM segments g WHERE g.task = ? AND g.harness = m.harness AND g.session = m.session)
+		WHERE EXISTS (SELECT 1 FROM effective_segments g WHERE g.task = ? AND g.harness = m.harness AND g.session = m.session)
 		ORDER BY m.hlc DESC LIMIT 1`, id).Scan(&s.Text, &s.Source, &s.HLC)
 	switch {
 	case err == nil:

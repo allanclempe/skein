@@ -1,8 +1,8 @@
-# Event log spec (v0.1)
+# Event log spec (v0.2)
 
 Every change to skein data is an immutable event. Current state is the fold of all events from all devices.
 
-v0.1 is the first contract that store, index, CLI, scanners, hooks and sync build against. The envelope version `v` stays `0`: v0.1 only adds types and optional fields, and readers are lenient (see [Reading and writing](#reading-and-writing)).
+v0.2 extends v0.1 with segment provenance (`via?` on `segment.started`), `segment.detached`, and `segment.reassigned` ([ADR 0035](../adr/0035-branch-attribution-detach-reassign-and-cost-buckets.md)). The envelope version `v` stays `0`: v0.2 only adds types and optional fields, and readers are lenient (see [Reading and writing](#reading-and-writing)).
 
 ## Envelope
 
@@ -48,7 +48,9 @@ v0.1 is the first contract that store, index, CLI, scanners, hooks and sync buil
 | `thread.seen` | `harness`, `session`, `cwd`, `started_at`, `branch?`, `path?`, `repo?`, `worktree?` |
 | `thread.dismissed` | `harness`, `session` |
 | `thread.restored` | `harness`, `session` |
-| `segment.started` | `harness`, `session`, `retroactive?` (task in envelope; ends the thread's previous segment) |
+| `segment.started` | `harness`, `session`, `retroactive?`, `via?` (task in envelope; ends the thread's previous segment) |
+| `segment.detached` | `harness`, `session` (ends the thread's current segment; marks the thread detached / acknowledged ad-hoc) |
+| `segment.reassigned` | `segment` (id of the `segment.started` event), `to?` (target task ULID, or omitted/`""` for acknowledged ad-hoc) |
 | `usage.reported` | `harness`, `session`, `segment`, `model`, `input`, `output`, `cache_read`, `cache_write`, `cache_write_1h?`, `runtime_ms`, `cost_usd?` |
 | `summary.written` | `harness`, `session`, `text`, `source?` |
 
@@ -62,7 +64,9 @@ v0.1 is the first contract that store, index, CLI, scanners, hooks and sync buil
 - **`state`** (in `pr.refreshed`): `open`, `merged` or `closed` (closed without being merged). **`draft`** is `true` only for an open pull request that is a draft; omitted, it is `false`.
 - **`started_at`:** RFC 3339 timestamp in UTC (`Z` suffix), when the harness session started.
 - **`cwd`**, **`path`**, **`worktree`:** absolute paths on the writing device: the session's working directory, its transcript file, and the root of the git worktree it runs in.
-- **`segment`:** id of the `segment.started` event the usage belongs to, or `""` while the thread has no segment (unattached usage).
+- **`segment`:** id of the `segment.started` event (or `segment.detached` event for post-detach ad-hoc usage) the usage belongs to, or `""` while the thread has no segment yet (unattached usage).
+- **`via`** (in `segment.started`): provenance of how the segment was attributed: `explicit`, `triage`, `ticket`, `branch`, or `pr`; omitted when unknown (legacy v0.1 events).
+- **`to`** (in `segment.reassigned`): ULID of the target task, or omitted/`""` to reassign the segment to acknowledged ad-hoc.
 
 ### Usage
 
@@ -99,9 +103,9 @@ Cost estimates are computed at read time from the current price table ([ADR 0014
 - **Scalar fields** (task title, closed; ticket and PR state from `*.refreshed`): last writer wins by `hlc`, field by field. A `ticket.refreshed` that omits `title` or `status` leaves that field as it was. A pull request's fields are keyed by `(provider, repo, number)`, whatever task links it: `state` and `draft` are one field, so a `pr.refreshed` without `draft` sets it to `false`; one that omits `title` leaves the title as it was. A writer writes `pr.refreshed` only when what it reports differs from the folded pull request. Its envelope names a task with an active link to the pull request. `skein pr refresh` and `skein sync` write `pr.linked` and `pr.refreshed` from GitHub ([ADR 0028](../adr/0028-pull-request-discovery.md)).
 - **Links** (tickets, PRs, commits): an add/remove set. A link is present when its `*.linked` event has no `*.unlinked` event pointing at it, so a concurrent add and remove never lose the add silently, and a removed link never comes back. The natural key of a link is `(task, provider, key)` for a ticket, `(task, provider, repo, number)` for a pull request and `(task, repo, sha)` for a commit; devices adding the same one concurrently leave several active `*.linked` events for it. A writer that removes a link writes one `*.unlinked` for every active `*.linked` event of its natural key, in one batch, and a writer does not add a link that is already active. A writer that infers links rather than being told (commit trailer scans, [ADR 0021](../adr/0021-commit-trailers.md); pull request discovery, [ADR 0028](../adr/0028-pull-request-discovery.md)) does not add a link whose natural key was ever linked, so it never brings back a removed link.
 - **Threads:** `thread.seen` facts are last writer wins per `(harness, session)`. Dismissal is last writer wins between `thread.dismissed` and `thread.restored`; a dismissed thread is hidden from triage, not deleted. Triage (`skein inbox`, [ADR 0023](../adr/0023-inbox-triage.md), and its TUI, [ADR 0031](../adr/0031-inbox-tui.md)) writes them, each confirmed batch in one append, and attaches a thread with `segment.started` with `retroactive: true`, after the `task.created` of a new task in the same batch. What triage reads from transcripts on one device (edited files, turn counts) is never written into events.
-- **Segments:** a thread's segment is the latest `segment.started` for its `(harness, session)` by `hlc`; it belongs to the task in its envelope.
-- **Usage:** latest cumulative report per `(harness, session, segment, model)`; totals per task are sums over its segments.
-- **Retroactive adoption:** usage reported with `segment: ""` is unattached. When the thread has a `segment.started` with `retroactive: true`, its latest such segment by `hlc` adopts that usage at fold time, whatever order the events arrive in. A segment without `retroactive` adopts nothing.
+- **Segments:** each `segment.started` has an effective task: the `to` of the latest `segment.reassigned` for its `segment` id by `hlc` (which may be `""` for acknowledged ad-hoc), else the `task` in its own envelope. A thread's active segment is its latest `segment.started` by `hlc`, provided no later `segment.detached` for `(harness, session)` has a higher `hlc` and its effective task is non-empty; otherwise the thread has no active segment (and is detached when a `segment.detached` is latest or its latest segment was reassigned to `""`).
+- **Usage:** latest cumulative report per `(harness, session, segment, model)`; totals per task are sums over its effective segments. `segment.reassigned` moves a segment's usage and reported `cost_usd` without rewriting `usage.reported` events or re-reading transcripts.
+- **Retroactive adoption:** usage reported with `segment: ""` is unattached. When the thread has a `segment.started` with `retroactive: true` whose effective task is non-empty, its latest such segment by `hlc` adopts that usage at fold time, whatever order the events arrive in. A segment without `retroactive` adopts nothing.
 - **Summaries:** last writer wins per `(harness, session)` by `hlc`.
 
 ## Derived task state

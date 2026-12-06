@@ -209,15 +209,19 @@ func (s *Service) StatusLine(ctx context.Context, opts StatusLineOptions) (Statu
 	}
 
 	// Enrich task + tickets + spend from SQLite without syncing.
-	if cur, ok, err := s.index.SessionCurrentTask(ctx, out.Harness, out.Session); err == nil && ok {
-		short := ""
-		if out.Task != nil && out.Task.ID == cur.ID {
-			short = out.Task.ShortID
+	if st, err := s.index.SessionState(ctx, out.Harness, out.Session); err == nil {
+		if st.Detached {
+			out.Task = nil
+		} else if st.HasTask {
+			short := ""
+			if out.Task != nil && out.Task.ID == st.Task.ID {
+				short = out.Task.ShortID
+			}
+			if short == "" && len(st.Task.ID) >= 8 {
+				short = strings.ToLower(st.Task.ID[len(st.Task.ID)-8:])
+			}
+			out.Task = &TaskRef{ID: st.Task.ID, ShortID: short, Title: st.Task.Title}
 		}
-		if short == "" && len(cur.ID) >= 8 {
-			short = strings.ToLower(cur.ID[len(cur.ID)-8:])
-		}
-		out.Task = &TaskRef{ID: cur.ID, ShortID: short, Title: cur.Title}
 	}
 	if out.Task != nil {
 		if links, err := s.index.TicketLinks(ctx, out.Task.ID); err == nil {

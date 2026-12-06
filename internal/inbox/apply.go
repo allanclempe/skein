@@ -229,7 +229,7 @@ func (s *Service) apply(ctx context.Context, targets []Target, decide func([]Gro
 			a.Created = fresh[a.Task.ID]
 			delete(fresh, a.Task.ID)
 			for _, r := range refs {
-				b.add(a.Task.ID, event.SegmentStartedData{Harness: r.Harness, Session: r.Session, Retroactive: true})
+				b.add(a.Task.ID, event.SegmentStartedData{Harness: r.Harness, Session: r.Session, Retroactive: true, Via: event.ViaTriage})
 			}
 			out.Accepted = append(out.Accepted, a)
 		}
@@ -343,15 +343,19 @@ func (s *Service) Attach(ctx context.Context, harness, session, ref string) (Att
 			}
 			return nil, err
 		}
+		st, err := s.index.SessionState(ctx, th.Harness, th.Session)
+		if err != nil {
+			return nil, err
+		}
 		segs, err := s.index.ThreadSegments(ctx, th.Harness, th.Session)
 		if err != nil {
 			return nil, err
 		}
-		if n := len(segs); n > 0 && segs[n-1].Task == t.ID && segs[n-1].Retroactive {
+		if n := len(segs); !st.Detached && n > 0 && segs[n-1].Task == t.ID && segs[n-1].Retroactive {
 			return nil, nil
 		}
 		b := batch{clock: clock}
-		b.add(t.ID, event.SegmentStartedData{Harness: th.Harness, Session: th.Session, Retroactive: true})
+		b.add(t.ID, event.SegmentStartedData{Harness: th.Harness, Session: th.Session, Retroactive: true, Via: event.ViaTriage})
 		res.Changed = b.err == nil
 		return b.events, b.err
 	})

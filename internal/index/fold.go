@@ -427,8 +427,13 @@ const (
 	upsertThreadDismissed = `INSERT INTO threads (harness, session, dismissed, dismissed_hlc) VALUES (?1, ?2, ?3, ?4)
 		ON CONFLICT (harness, session) DO UPDATE SET dismissed = excluded.dismissed, dismissed_hlc = excluded.dismissed_hlc
 		WHERE excluded.dismissed_hlc > threads.dismissed_hlc`
-	insertSegment = `INSERT OR IGNORE INTO segments (id, task, harness, session, retroactive, hlc) VALUES (?, ?, ?, ?, ?, ?)`
-	upsertUsage   = `INSERT INTO usage (harness, session, segment_id, model, input_tokens, output_tokens,
+	insertThreadBranch        = `INSERT OR IGNORE INTO thread_branches (harness, session, repo, branch, hlc) VALUES (?, ?, ?, ?, ?)`
+	insertSegment             = `INSERT OR IGNORE INTO segments (id, task, harness, session, retroactive, via, hlc) VALUES (?, ?, ?, ?, ?, ?, ?)`
+	insertSegmentDetach       = `INSERT OR IGNORE INTO segment_detaches (id, harness, session, hlc) VALUES (?, ?, ?, ?)`
+	upsertSegmentReassignment = `INSERT INTO segment_reassignments (segment_id, task, hlc) VALUES (?1, ?2, ?3)
+		ON CONFLICT (segment_id) DO UPDATE SET task = excluded.task, hlc = excluded.hlc
+		WHERE excluded.hlc > segment_reassignments.hlc`
+	upsertUsage = `INSERT INTO usage (harness, session, segment_id, model, input_tokens, output_tokens,
 			cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, runtime_ms, cost_usd, hlc)
 		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
 		ON CONFLICT (harness, session, segment_id, model) DO UPDATE SET
@@ -566,6 +571,11 @@ func (f *folder) apply(e event.Event) error {
 		if !p.StartedAt.IsZero() {
 			started = p.StartedAt.UTC().Format(time.RFC3339Nano)
 		}
+		if p.Repo != "" && p.Branch != "" {
+			if err := f.exec(insertThreadBranch, p.Harness, p.Session, p.Repo, p.Branch, e.HLC); err != nil {
+				return err
+			}
+		}
 		return f.exec(upsertThreadSeen, p.Harness, p.Session, p.Cwd, started, p.Branch, p.Path, p.Repo, p.Worktree, e.Device, e.HLC)
 	case event.ThreadDismissed:
 		p, err := decode[event.ThreadDismissedData](e)
@@ -596,7 +606,36 @@ func (f *folder) apply(e event.Event) error {
 		}
 		f.dirty.tasks[e.Task] = true
 		f.dirty.threads[threadKey{p.Harness, p.Session}] = true
-		return f.exec(insertSegment, e.ID, e.Task, p.Harness, p.Session, p.Retroactive, e.HLC)
+		return f.exec(insertSegment, e.ID, e.Task, p.Harness, p.Session, p.Retroactive, p.Via, e.HLC)
+	case event.SegmentDetached:
+		p, err := decode[event.SegmentDetachedData](e)
+		if err != nil {
+			return err
+		}
+		if err := checkThread(p.Harness, p.Session); err != nil {
+			return err
+		}
+		f.dirty.threads[threadKey{p.Harness, p.Session}] = true
+		return f.exec(insertSegmentDetach, e.ID, p.Harness, p.Session, e.HLC)
+	case event.SegmentReassigned:
+		p, err := decode[event.SegmentReassignedData](e)
+		if err != nil {
+			return err
+		}
+		if p.Segment == "" {
+			return reject("missing segment")
+		}
+		var prevTask string
+		if err := f.tx.QueryRowContext(f.ctx, `SELECT task FROM segment_reassignments WHERE segment_id = ?`, p.Segment).Scan(&prevTask); err == nil && prevTask != "" {
+			f.dirty.tasks[prevTask] = true
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if p.To != "" {
+			f.dirty.tasks[p.To] = true
+		}
+		f.dirty.segments[p.Segment] = true
+		return f.exec(upsertSegmentReassignment, p.Segment, p.To, e.HLC)
 	case event.UsageReported:
 		p, err := decode[event.UsageReportedData](e)
 		if err != nil {
@@ -626,7 +665,9 @@ func (f *folder) apply(e event.Event) error {
 // needsTask reports whether events of type t carry a task in the envelope.
 func needsTask(t event.Type) bool {
 	switch t {
-	case event.ThreadSeen, event.ThreadDismissed, event.ThreadRestored, event.UsageReported, event.SummaryWritten:
+	case event.ThreadSeen, event.ThreadDismissed, event.ThreadRestored,
+		event.SegmentDetached, event.SegmentReassigned,
+		event.UsageReported, event.SummaryWritten:
 		return false
 	}
 	return true
@@ -656,6 +697,8 @@ type dirtySet struct {
 	// threads whose summary or segments changed: the tasks they have a
 	// segment on are dirty, and so is their unattached-thread document.
 	threads map[threadKey]bool
+	// segments reassigned: their original task, new task and thread are dirty.
+	segments map[string]bool
 }
 
 func newDirtySet() dirtySet {
@@ -664,6 +707,7 @@ func newDirtySet() dirtySet {
 		tickets:     map[ticketKey]bool{},
 		ticketLinks: map[string]bool{},
 		threads:     map[threadKey]bool{},
+		segments:    map[string]bool{},
 	}
 }
 
@@ -681,13 +725,13 @@ const (
 				LEFT JOIN tickets tk ON tk.provider = l.provider AND tk.key = l.key
 				WHERE l.task = t.id) k), ''),
 			coalesce((SELECT group_concat(s.text, char(10) ORDER BY s.harness, s.session) FROM summaries s
-				WHERE EXISTS (SELECT 1 FROM segments g
+				WHERE EXISTS (SELECT 1 FROM effective_segments g
 					WHERE g.task = t.id AND g.harness = s.harness AND g.session = s.session)), '')
 		FROM tasks t `
-	// threadDocs selects the summary of every thread without a segment.
+	// threadDocs selects the summary of every thread without an effective task segment.
 	threadDocs = `INSERT INTO threads_fts (harness, session, summary)
 		SELECT s.harness, s.session, s.text FROM summaries s
-		WHERE NOT EXISTS (SELECT 1 FROM segments g WHERE g.harness = s.harness AND g.session = s.session) `
+		WHERE NOT EXISTS (SELECT 1 FROM effective_segments g WHERE g.harness = s.harness AND g.session = s.session AND g.task <> '') `
 
 	// ?1 is a JSON array of task ids.
 	inTaskList    = `(SELECT value FROM json_each(?1))`
@@ -742,8 +786,27 @@ func (f *folder) refreshSearch() error {
 			return err
 		}
 	}
+	for segID := range d.segments {
+		var origTask, effTask, harness, session string
+		err := f.tx.QueryRowContext(f.ctx,
+			`SELECT original_task, task, harness, session FROM effective_segments WHERE id = ?`, segID).
+			Scan(&origTask, &effTask, &harness, &session)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if origTask != "" {
+			tasks[origTask] = true
+		}
+		if effTask != "" {
+			tasks[effTask] = true
+		}
+		d.threads[threadKey{harness, session}] = true
+	}
 	for k := range d.threads {
-		if err := add(`SELECT DISTINCT task FROM segments WHERE harness = ? AND session = ?`, k.harness, k.session); err != nil {
+		if err := add(`SELECT DISTINCT task FROM effective_segments WHERE harness = ? AND session = ? AND task <> ''`, k.harness, k.session); err != nil {
 			return err
 		}
 	}

@@ -71,8 +71,12 @@ type Thread struct {
 	Worktree  string
 	Device    string // the device of the latest thread.seen
 	Dismissed bool
-	// Segment and Task are the thread's latest segment and its task; empty
-	// when the thread has none.
+	// Detached is true when the thread's latest segment state is detached
+	// (a segment.detached after its latest segment.started, or its latest
+	// segment.started was reassigned to "").
+	Detached bool
+	// Segment and Task are the thread's latest active segment and its
+	// effective task; empty when the thread has none or is detached.
 	Segment string
 	Task    string
 }
@@ -221,8 +225,21 @@ func (ix *Index) CommitLinkHistory(ctx context.Context, repo string) (map[Commit
 	return out, nil
 }
 
+const threadDetachedExpr = `(
+	EXISTS (
+		SELECT 1 FROM segment_detaches d
+		WHERE d.harness = t.harness AND d.session = t.session
+			AND d.hlc > coalesce((SELECT MAX(x.hlc) FROM segments x WHERE x.harness = t.harness AND x.session = t.session), '')
+	)
+	OR EXISTS (
+		SELECT 1 FROM effective_segments es
+		WHERE es.harness = t.harness AND es.session = t.session AND es.task = ''
+			AND es.hlc = (SELECT MAX(x.hlc) FROM segments x WHERE x.harness = t.harness AND x.session = t.session)
+	)
+)`
+
 const threadSelect = `SELECT t.harness, t.session, t.cwd, t.started_at, t.branch, t.path, t.repo,
-	t.worktree, t.device, t.dismissed, coalesce(s.id, ''), coalesce(s.task, '')
+	t.worktree, t.device, t.dismissed, ` + threadDetachedExpr + `, coalesce(s.id, ''), coalesce(s.task, '')
 	FROM threads t
 	LEFT JOIN thread_segments s ON s.harness = t.harness AND s.session = t.session `
 
@@ -230,7 +247,7 @@ func scanThread(r *sql.Rows) (Thread, error) {
 	var t Thread
 	var started string
 	err := r.Scan(&t.Harness, &t.Session, &t.Cwd, &started, &t.Branch, &t.Path, &t.Repo,
-		&t.Worktree, &t.Device, &t.Dismissed, &t.Segment, &t.Task)
+		&t.Worktree, &t.Device, &t.Dismissed, &t.Detached, &t.Segment, &t.Task)
 	if err == nil && started != "" {
 		t.StartedAt, err = time.Parse(time.RFC3339Nano, started)
 	}
@@ -264,8 +281,20 @@ func (ix *Index) TaskThreads(ctx context.Context, task string) ([]Thread, error)
 		`SELECT k.harness, k.session, coalesce(t.cwd, ''), coalesce(t.started_at, ''),
 			coalesce(t.branch, ''), coalesce(t.path, ''), coalesce(t.repo, ''),
 			coalesce(t.worktree, ''), coalesce(t.device, ''), coalesce(t.dismissed, 0),
+			(
+				EXISTS (
+					SELECT 1 FROM segment_detaches d
+					WHERE d.harness = k.harness AND d.session = k.session
+						AND d.hlc > coalesce((SELECT MAX(x.hlc) FROM segments x WHERE x.harness = k.harness AND x.session = k.session), '')
+				)
+				OR EXISTS (
+					SELECT 1 FROM effective_segments es
+					WHERE es.harness = k.harness AND es.session = k.session AND es.task = ''
+						AND es.hlc = (SELECT MAX(x.hlc) FROM segments x WHERE x.harness = k.harness AND x.session = k.session)
+				)
+			),
 			coalesce(s.id, ''), coalesce(s.task, '')
-		FROM (SELECT DISTINCT harness, session FROM segments WHERE task = ?) k
+		FROM (SELECT DISTINCT harness, session FROM effective_segments WHERE task = ?) k
 		LEFT JOIN threads t ON t.harness = k.harness AND t.session = k.session
 		LEFT JOIN thread_segments s ON s.harness = k.harness AND s.session = k.session
 		ORDER BY coalesce(t.started_at, '') DESC, k.harness, k.session`,
@@ -402,11 +431,13 @@ func query[T any](ctx context.Context, q queryer, what, sqlText string, args []a
 	return out, nil
 }
 
-// Segment is one segment.started of a thread.
+// Segment is one segment.started of a thread, with its effective task
+// (after any segment.reassigned).
 type Segment struct {
 	ID          string // id of the segment.started event
-	Task        string
+	Task        string // effective task id; "" when reassigned to untasked
 	Retroactive bool
+	Via         string
 	HLC         string
 }
 
@@ -414,23 +445,50 @@ type Segment struct {
 // oldest first by HLC.
 func (ix *Index) ThreadSegments(ctx context.Context, harness, session string) ([]Segment, error) {
 	return query(ctx, ix.db, "thread segments",
-		`SELECT id, task, retroactive, hlc FROM segments WHERE harness = ? AND session = ? ORDER BY hlc`,
+		`SELECT id, task, retroactive, via, hlc FROM effective_segments WHERE harness = ? AND session = ? ORDER BY hlc`,
 		[]any{harness, session}, func(r *sql.Rows) (Segment, error) {
 			var s Segment
-			err := r.Scan(&s.ID, &s.Task, &s.Retroactive, &s.HLC)
+			err := r.Scan(&s.ID, &s.Task, &s.Retroactive, &s.Via, &s.HLC)
 			return s, err
 		})
 }
 
-// SegmentTasks returns, for every thread that has at least one segment, the
-// distinct task ids it has segments on, ordered by latest segment HLC first.
+// SegmentBoundary is a point in a thread's segment timeline used to
+// partition transcript usage: a segment.started (ID is its ULID) or a
+// segment.detached (ID is "", ending the active segment).
+type SegmentBoundary struct {
+	ID  string
+	HLC string
+}
+
+// ThreadSegmentBoundaries returns the thread's segment.started and
+// segment.detached boundaries, oldest first by HLC. Each boundary carries
+// its event ULID so post-detach usage is keyed by the detach event id and
+// never collides with pre-segment "" usage or triggers retroactive adoption.
+func (ix *Index) ThreadSegmentBoundaries(ctx context.Context, harness, session string) ([]SegmentBoundary, error) {
+	return query(ctx, ix.db, "thread segment boundaries",
+		`SELECT id, hlc FROM segments WHERE harness = ?1 AND session = ?2
+		UNION ALL
+		SELECT id, hlc FROM segment_detaches WHERE harness = ?1 AND session = ?2
+		ORDER BY hlc`,
+		[]any{harness, session}, func(r *sql.Rows) (SegmentBoundary, error) {
+			var b SegmentBoundary
+			err := r.Scan(&b.ID, &b.HLC)
+			return b, err
+		})
+}
+
+// SegmentTasks returns, for every thread that has at least one effective
+// segment on a task, the distinct task ids it has segments on, ordered by
+// latest segment HLC first.
 func (ix *Index) SegmentTasks(ctx context.Context) (map[ThreadKey][]string, error) {
 	type row struct {
 		k    ThreadKey
 		task string
 	}
 	rows, err := query(ctx, ix.db, "segment tasks",
-		`SELECT harness, session, task FROM segments
+		`SELECT harness, session, task FROM effective_segments
+		WHERE task <> ''
 		GROUP BY harness, session, task
 		ORDER BY harness, session, MAX(hlc) DESC`,
 		nil, func(r *sql.Rows) (row, error) {
@@ -511,27 +569,39 @@ type UsageRow struct {
 	// CostUSD sums the costs the harness reported; nil when the row's
 	// usage has none.
 	CostUSD *float64
+	// AdHoc is true for unclaimed usage (Task == "") that has been
+	// acknowledged as ad-hoc: the thread is dismissed or detached, or the
+	// usage's segment was explicitly reassigned to untasked.
+	AdHoc bool
 }
 
 // UsageRows returns the usage f selects through attributed_usage, so
 // unattached usage counts toward the task that retroactively adopted it,
-// one row per task, thread, model and whether a cost was reported, ordered
-// by task, harness, session and model.
+// one row per task, thread, model, whether a cost was reported, and whether
+// unclaimed usage is acknowledged ad-hoc, ordered by task, harness, session
+// and model.
 func (ix *Index) UsageRows(ctx context.Context, f UsageFilter) ([]UsageRow, error) {
 	return query(ctx, ix.db, "usage rows",
-		`SELECT coalesce(task, ''), harness, session, model, sum(input_tokens), sum(output_tokens),
-			sum(cache_read_tokens), sum(cache_write_tokens), sum(cache_write_1h_tokens),
-			sum(runtime_ms), sum(cost_usd)
-		FROM attributed_usage
-		WHERE (?1 = '' OR task = ?1) AND (?2 = '' OR hlc >= ?2)
-			AND (?4 = '' OR (harness = ?3 AND session = ?4))
-		GROUP BY coalesce(task, ''), harness, session, model, cost_usd IS NULL
-		ORDER BY 1, harness, session, model, cost_usd IS NULL`,
+		`SELECT coalesce(u.task, ''), u.harness, u.session, u.model, sum(u.input_tokens), sum(u.output_tokens),
+			sum(u.cache_read_tokens), sum(u.cache_write_tokens), sum(u.cache_write_1h_tokens),
+			sum(u.runtime_ms), sum(u.cost_usd),
+			CASE WHEN u.task IS NULL AND (
+				u.reassigned_untasked = 1
+				OR coalesce(th.dismissed, 0) = 1
+				OR EXISTS (SELECT 1 FROM segment_detaches d WHERE d.id = u.segment_id)
+				OR (u.segment_id = '' AND EXISTS (SELECT 1 FROM segment_detaches d WHERE d.harness = u.harness AND d.session = u.session))
+			) THEN 1 ELSE 0 END AS ad_hoc
+		FROM attributed_usage u
+		LEFT JOIN threads th ON th.harness = u.harness AND th.session = u.session
+		WHERE (?1 = '' OR u.task = ?1) AND (?2 = '' OR u.hlc >= ?2)
+			AND (?4 = '' OR (u.harness = ?3 AND u.session = ?4))
+		GROUP BY coalesce(u.task, ''), u.harness, u.session, u.model, u.cost_usd IS NULL, ad_hoc
+		ORDER BY 1, u.harness, u.session, u.model, u.cost_usd IS NULL, ad_hoc`,
 		[]any{f.Task, f.SinceHLC, f.Harness, f.Session}, func(r *sql.Rows) (UsageRow, error) {
 			var u UsageRow
 			var cost sql.NullFloat64
 			err := r.Scan(&u.Task, &u.Harness, &u.Session, &u.Model, &u.Input, &u.Output, &u.CacheRead,
-				&u.CacheWrite, &u.CacheWrite1h, &u.RuntimeMs, &cost)
+				&u.CacheWrite, &u.CacheWrite1h, &u.RuntimeMs, &cost, &u.AdHoc)
 			if cost.Valid {
 				u.CostUSD = &cost.Float64
 			}

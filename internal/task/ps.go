@@ -234,13 +234,14 @@ func (s *Service) PS(ctx context.Context, opts PSOptions) (PSReport, error) {
 			}
 		}
 
-		// Resolve current task from index first, falling back to live file cache.
+		// Resolve current task from index first, falling back to live file cache
+		// unless the thread has been explicitly detached in the log.
 		var taskRef *TaskRef
 		if th.Task != "" {
 			if t, ok := taskByID[th.Task]; ok {
 				taskRef = &TaskRef{ID: t.ID, ShortID: names.short[t.ID], Title: t.Title}
 			}
-		} else if ls.TaskID != "" {
+		} else if !th.Detached && ls.TaskID != "" {
 			short := names.short[ls.TaskID]
 			if short == "" {
 				short = ls.TaskShortID

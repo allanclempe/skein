@@ -157,12 +157,50 @@ type ThreadRestoredData struct {
 	Session string `json:"session"`
 }
 
+// Segment provenance values written in segment.started's optional via field.
+const (
+	ViaExplicit = "explicit"
+	ViaTriage   = "triage"
+	ViaTicket   = "ticket"
+	ViaBranch   = "branch"
+	ViaPR       = "pr"
+)
+
+var segmentVias = map[string]bool{
+	ViaExplicit: true,
+	ViaTriage:   true,
+	ViaTicket:   true,
+	ViaBranch:   true,
+	ViaPR:       true,
+}
+
+// KnownVia reports whether v is a registered segment.started provenance value.
+func KnownVia(v string) bool { return segmentVias[v] }
+
 // SegmentStartedData is the data of segment.started.
 type SegmentStartedData struct {
 	Harness string `json:"harness"`
 	Session string `json:"session"`
 	// Retroactive makes the segment adopt the thread's unattached usage.
 	Retroactive bool `json:"retroactive,omitempty"`
+	// Via records how the segment was attributed: explicit, triage, ticket,
+	// branch or pr; omitted when unknown (legacy v0.1 events).
+	Via string `json:"via,omitempty"`
+}
+
+// SegmentDetachedData is the data of segment.detached: ends the thread's
+// current segment and marks the thread detached (acknowledged ad-hoc).
+type SegmentDetachedData struct {
+	Harness string `json:"harness"`
+	Session string `json:"session"`
+}
+
+// SegmentReassignedData is the data of segment.reassigned: reassigns an
+// existing segment (by its segment.started event id) to task To, or to ""
+// for untasked / acknowledged ad-hoc, preserving reported usage and cost.
+type SegmentReassignedData struct {
+	Segment string `json:"segment"`
+	To      string `json:"to,omitempty"`
 }
 
 // UsageReportedData is the data of usage.reported: cumulative totals for
@@ -195,24 +233,26 @@ type SummaryWrittenData struct {
 	Source  string `json:"source,omitempty"`
 }
 
-func (TaskCreatedData) EventType() Type     { return TaskCreated }
-func (TaskRenamedData) EventType() Type     { return TaskRenamed }
-func (TaskClosedData) EventType() Type      { return TaskClosed }
-func (TaskReopenedData) EventType() Type    { return TaskReopened }
-func (TicketLinkedData) EventType() Type    { return TicketLinked }
-func (TicketUnlinkedData) EventType() Type  { return TicketUnlinked }
-func (TicketRefreshedData) EventType() Type { return TicketRefreshed }
-func (PRLinkedData) EventType() Type        { return PRLinked }
-func (PRUnlinkedData) EventType() Type      { return PRUnlinked }
-func (PRRefreshedData) EventType() Type     { return PRRefreshed }
-func (CommitLinkedData) EventType() Type    { return CommitLinked }
-func (CommitUnlinkedData) EventType() Type  { return CommitUnlinked }
-func (ThreadSeenData) EventType() Type      { return ThreadSeen }
-func (ThreadDismissedData) EventType() Type { return ThreadDismissed }
-func (ThreadRestoredData) EventType() Type  { return ThreadRestored }
-func (SegmentStartedData) EventType() Type  { return SegmentStarted }
-func (UsageReportedData) EventType() Type   { return UsageReported }
-func (SummaryWrittenData) EventType() Type  { return SummaryWritten }
+func (TaskCreatedData) EventType() Type       { return TaskCreated }
+func (TaskRenamedData) EventType() Type       { return TaskRenamed }
+func (TaskClosedData) EventType() Type        { return TaskClosed }
+func (TaskReopenedData) EventType() Type      { return TaskReopened }
+func (TicketLinkedData) EventType() Type      { return TicketLinked }
+func (TicketUnlinkedData) EventType() Type    { return TicketUnlinked }
+func (TicketRefreshedData) EventType() Type   { return TicketRefreshed }
+func (PRLinkedData) EventType() Type          { return PRLinked }
+func (PRUnlinkedData) EventType() Type        { return PRUnlinked }
+func (PRRefreshedData) EventType() Type       { return PRRefreshed }
+func (CommitLinkedData) EventType() Type      { return CommitLinked }
+func (CommitUnlinkedData) EventType() Type    { return CommitUnlinked }
+func (ThreadSeenData) EventType() Type        { return ThreadSeen }
+func (ThreadDismissedData) EventType() Type   { return ThreadDismissed }
+func (ThreadRestoredData) EventType() Type    { return ThreadRestored }
+func (SegmentStartedData) EventType() Type    { return SegmentStarted }
+func (SegmentDetachedData) EventType() Type   { return SegmentDetached }
+func (SegmentReassignedData) EventType() Type { return SegmentReassigned }
+func (UsageReportedData) EventType() Type     { return UsageReported }
+func (SummaryWrittenData) EventType() Type    { return SummaryWritten }
 
 func (p TaskCreatedData) check() []error    { return required("title", p.Title) }
 func (p TaskRenamedData) check() []error    { return required("title", p.Title) }
@@ -225,7 +265,26 @@ func (p ThreadDismissedData) check() []error {
 	return thread(p.Harness, p.Session)
 }
 func (p ThreadRestoredData) check() []error { return thread(p.Harness, p.Session) }
-func (p SegmentStartedData) check() []error { return thread(p.Harness, p.Session) }
+func (p SegmentStartedData) check() []error {
+	errs := thread(p.Harness, p.Session)
+	if p.Via != "" && !segmentVias[p.Via] {
+		errs = append(errs, fmt.Errorf("unknown via %q", p.Via))
+	}
+	return errs
+}
+func (p SegmentDetachedData) check() []error { return thread(p.Harness, p.Session) }
+func (p SegmentReassignedData) check() []error {
+	var errs []error
+	if _, err := ulid.ParseStrict(p.Segment); err != nil {
+		errs = append(errs, fmt.Errorf("segment %q: %w", p.Segment, err))
+	}
+	if p.To != "" {
+		if _, err := ulid.ParseStrict(p.To); err != nil {
+			errs = append(errs, fmt.Errorf("to %q: %w", p.To, err))
+		}
+	}
+	return errs
+}
 
 // A ticket.linked provider may be "": a bare key with no configured prefix
 // mapping, provider unspecified.
@@ -322,24 +381,26 @@ type typeSpec struct {
 }
 
 var specs = map[Type]typeSpec{
-	TaskCreated:     {true, func() Payload { return &TaskCreatedData{} }},
-	TaskRenamed:     {true, func() Payload { return &TaskRenamedData{} }},
-	TaskClosed:      {true, nil},
-	TaskReopened:    {true, nil},
-	TicketLinked:    {true, func() Payload { return &TicketLinkedData{} }},
-	TicketUnlinked:  {true, func() Payload { return &TicketUnlinkedData{} }},
-	TicketRefreshed: {true, func() Payload { return &TicketRefreshedData{} }},
-	PRLinked:        {true, func() Payload { return &PRLinkedData{} }},
-	PRUnlinked:      {true, func() Payload { return &PRUnlinkedData{} }},
-	PRRefreshed:     {true, func() Payload { return &PRRefreshedData{} }},
-	CommitLinked:    {true, func() Payload { return &CommitLinkedData{} }},
-	CommitUnlinked:  {true, func() Payload { return &CommitUnlinkedData{} }},
-	ThreadSeen:      {false, func() Payload { return &ThreadSeenData{} }},
-	ThreadDismissed: {false, func() Payload { return &ThreadDismissedData{} }},
-	ThreadRestored:  {false, func() Payload { return &ThreadRestoredData{} }},
-	SegmentStarted:  {true, func() Payload { return &SegmentStartedData{} }},
-	UsageReported:   {false, func() Payload { return &UsageReportedData{} }},
-	SummaryWritten:  {false, func() Payload { return &SummaryWrittenData{} }},
+	TaskCreated:       {true, func() Payload { return &TaskCreatedData{} }},
+	TaskRenamed:       {true, func() Payload { return &TaskRenamedData{} }},
+	TaskClosed:        {true, nil},
+	TaskReopened:      {true, nil},
+	TicketLinked:      {true, func() Payload { return &TicketLinkedData{} }},
+	TicketUnlinked:    {true, func() Payload { return &TicketUnlinkedData{} }},
+	TicketRefreshed:   {true, func() Payload { return &TicketRefreshedData{} }},
+	PRLinked:          {true, func() Payload { return &PRLinkedData{} }},
+	PRUnlinked:        {true, func() Payload { return &PRUnlinkedData{} }},
+	PRRefreshed:       {true, func() Payload { return &PRRefreshedData{} }},
+	CommitLinked:      {true, func() Payload { return &CommitLinkedData{} }},
+	CommitUnlinked:    {true, func() Payload { return &CommitUnlinkedData{} }},
+	ThreadSeen:        {false, func() Payload { return &ThreadSeenData{} }},
+	ThreadDismissed:   {false, func() Payload { return &ThreadDismissedData{} }},
+	ThreadRestored:    {false, func() Payload { return &ThreadRestoredData{} }},
+	SegmentStarted:    {true, func() Payload { return &SegmentStartedData{} }},
+	SegmentDetached:   {false, func() Payload { return &SegmentDetachedData{} }},
+	SegmentReassigned: {false, func() Payload { return &SegmentReassignedData{} }},
+	UsageReported:     {false, func() Payload { return &UsageReportedData{} }},
+	SummaryWritten:    {false, func() Payload { return &SummaryWrittenData{} }},
 }
 
 // typeOrder is the order of the types in the spec.
@@ -349,7 +410,8 @@ var typeOrder = []Type{
 	PRLinked, PRUnlinked, PRRefreshed,
 	CommitLinked, CommitUnlinked,
 	ThreadSeen, ThreadDismissed, ThreadRestored,
-	SegmentStarted, UsageReported, SummaryWritten,
+	SegmentStarted, SegmentDetached, SegmentReassigned,
+	UsageReported, SummaryWritten,
 }
 
 // validate checks the task and the payload of e against its type.

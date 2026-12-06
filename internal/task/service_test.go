@@ -400,11 +400,17 @@ func TestCost(t *testing.T) {
 		!rep.Total.Estimated || !rep.Total.Unknown || rep.Total.RuntimeMs != 10000 {
 		t.Errorf("total = %+v", rep.Total)
 	}
-	if len(rep.Tasks) != 3 || rep.Tasks[0].ID != "" || *rep.Tasks[0].CostUSD != 10 ||
-		rep.Tasks[1].ID != a.ID || rep.Tasks[1].ShortID != a.ShortID || rep.Tasks[1].Title != "Invoice export" ||
-		*rep.Tasks[1].CostUSD != 6.25 || !rep.Tasks[1].Estimated || !rep.Tasks[1].Unknown || rep.Tasks[1].Input != 607 ||
-		rep.Tasks[2].ID != b.ID || *rep.Tasks[2].CostUSD != 0.5 || rep.Tasks[2].Estimated || rep.Tasks[2].Unknown {
+	if len(rep.Tasks) != 2 ||
+		rep.Tasks[0].ID != a.ID || rep.Tasks[0].ShortID != a.ShortID || rep.Tasks[0].Title != "Invoice export" ||
+		*rep.Tasks[0].CostUSD != 6.25 || !rep.Tasks[0].Estimated || !rep.Tasks[0].Unknown || rep.Tasks[0].Input != 607 ||
+		rep.Tasks[1].ID != b.ID || *rep.Tasks[1].CostUSD != 0.5 || rep.Tasks[1].Estimated || rep.Tasks[1].Unknown {
 		t.Errorf("tasks = %+v", rep.Tasks)
+	}
+	if len(rep.Untasked) != 1 || *rep.Untasked[0].CostUSD != 10 || rep.Untasked[0].Threads != 1 {
+		t.Errorf("untasked = %+v", rep.Untasked)
+	}
+	if *rep.Buckets.Tasks.CostUSD != 6.75 || *rep.Buckets.Untasked.CostUSD != 10 || rep.Buckets.AdHoc.CostUSD != nil {
+		t.Errorf("buckets = %+v", rep.Buckets)
 	}
 	if len(rep.Threads) != 4 || rep.Threads[0].Session != "s4" || rep.Threads[1].Session != "s1" || *rep.Threads[1].CostUSD != 3.25 ||
 		rep.Threads[2].Session != "s2" || rep.Threads[2].Task != a.ID || *rep.Threads[2].CostUSD != 3 || !rep.Threads[2].Unknown {

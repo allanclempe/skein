@@ -419,7 +419,7 @@ func (r *Runner) sessionEvents(ctx context.Context, clock *hlc.Clock, rep Sessio
 		seen++
 	}
 
-	segments, err := r.index.ThreadSegments(ctx, rep.Harness, rep.Session)
+	boundaries, err := r.index.ThreadSegmentBoundaries(ctx, rep.Harness, rep.Session)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -427,7 +427,7 @@ func (r *Runner) sessionEvents(ctx context.Context, clock *hlc.Clock, rep Sessio
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	want, err := partition(rep.Usage, segments)
+	want, err := partition(rep.Usage, boundaries)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -495,16 +495,17 @@ func (r *Runner) threadSeen(ctx context.Context, rep SessionReport) (next event.
 type usageKey struct{ segment, model string }
 
 // partition sums points into cumulative totals per (segment, model): a
-// point belongs to the latest segment that started at or before it, by the
-// wall time of its HLC, and to "" before the first. Points are summed in
-// time order so the totals, costs included, are the same on every run.
-// Harness costs are dropped when the points span several segments.
-func partition(points []UsagePoint, segments []index.Segment) (map[usageKey]index.UsageTotals, error) {
-	starts := make([]int64, len(segments))
-	for i, s := range segments {
-		ts, err := hlc.Parse(s.HLC)
+// point belongs to the latest segment boundary (segment.started or
+// segment.detached, where ID == "") at or before it, by the wall time of
+// its HLC, and to "" before the first. Points are summed in time order so
+// the totals, costs included, are the same on every run. Harness costs are
+// dropped when the points span several segments.
+func partition(points []UsagePoint, boundaries []index.SegmentBoundary) (map[usageKey]index.UsageTotals, error) {
+	starts := make([]int64, len(boundaries))
+	for i, b := range boundaries {
+		ts, err := hlc.Parse(b.HLC)
 		if err != nil {
-			return nil, fmt.Errorf("segment %s: %w", s.ID, err)
+			return nil, fmt.Errorf("segment %s: %w", b.ID, err)
 		}
 		starts[i] = ts.WallMs
 	}
@@ -515,9 +516,9 @@ func partition(points []UsagePoint, segments []index.Segment) (map[usageKey]inde
 	for _, p := range sorted {
 		seg := ""
 		at := p.At.UnixMilli()
-		// segments are sorted by HLC, so their wall times ascend.
+		// boundaries are sorted by HLC, so their wall times ascend.
 		if i := sort.Search(len(starts), func(i int) bool { return starts[i] > at }); i > 0 {
-			seg = segments[i-1].ID
+			seg = boundaries[i-1].ID
 		}
 		k := usageKey{seg, p.Model}
 		t := out[k]

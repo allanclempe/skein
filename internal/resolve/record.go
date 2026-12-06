@@ -155,12 +155,27 @@ func (r *Recorder) events(ctx context.Context, clock *hlc.Clock, in Input, res *
 		return nil, err
 	}
 	if !on || cur.ID != res.Task.ID {
-		if err := add(res.Task.ID, event.SegmentStartedData{Harness: in.Harness, Session: in.Session}); err != nil {
+		if err := add(res.Task.ID, event.SegmentStartedData{
+			Harness:     in.Harness,
+			Session:     in.Session,
+			Retroactive: in.Retroactive,
+			Via:         segmentVia(res.Source),
+		}); err != nil {
 			return nil, err
 		}
 		rec.SegmentStarted = true
 	}
 	return events, nil
+}
+
+func segmentVia(src Source) string {
+	switch src {
+	case FromTicket:
+		return event.ViaTicket
+	case FromBranch, FromWorktree:
+		return event.ViaBranch
+	}
+	return ""
 }
 
 // checkInput rejects a thread half named, an unregistered harness, or a

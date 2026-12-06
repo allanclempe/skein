@@ -452,11 +452,12 @@ func (ix *Index) SearchPrompts(ctx context.Context, text string, limit int, incl
 }
 
 // UnattachedThreads returns the threads triage offers: seen, not
-// dismissed, and with no segment at all, so no task claims their usage;
-// ordered by harness and session.
+// dismissed, not detached, and with no segment at all, so no task claims
+// their usage; ordered by harness and session.
 func (ix *Index) UnattachedThreads(ctx context.Context) ([]Thread, error) {
 	return query(ctx, ix.db, "unattached threads", threadSelect+`WHERE t.seen_hlc <> '' AND t.dismissed = 0
 		AND NOT EXISTS (SELECT 1 FROM segments g WHERE g.harness = t.harness AND g.session = t.session)
+		AND NOT EXISTS (SELECT 1 FROM segment_detaches d WHERE d.harness = t.harness AND d.session = t.session)
 		ORDER BY t.harness, t.session`, nil, scanThread)
 }
 
@@ -465,7 +466,8 @@ func (ix *Index) UnattachedThreads(ctx context.Context) ([]Thread, error) {
 func (ix *Index) UnattachedThread(ctx context.Context, harness, session string) (t Thread, ok bool, err error) {
 	threads, err := query(ctx, ix.db, "unattached thread", threadSelect+`WHERE t.harness = ?1 AND t.session = ?2
 		AND t.seen_hlc <> '' AND t.dismissed = 0
-		AND NOT EXISTS (SELECT 1 FROM segments g WHERE g.harness = t.harness AND g.session = t.session)`,
+		AND NOT EXISTS (SELECT 1 FROM segments g WHERE g.harness = t.harness AND g.session = t.session)
+		AND NOT EXISTS (SELECT 1 FROM segment_detaches d WHERE d.harness = t.harness AND d.session = t.session)`,
 		[]any{harness, session}, scanThread)
 	if err != nil || len(threads) == 0 {
 		return Thread{}, false, err
@@ -480,12 +482,12 @@ type TaskThread struct {
 }
 
 // OpenTaskThreads returns, for every open task, the seen threads with any
-// segment on it, ordered by task, harness and session.
+// effective segment on it, ordered by task, harness and session.
 func (ix *Index) OpenTaskThreads(ctx context.Context) ([]TaskThread, error) {
 	return query(ctx, ix.db, "open task threads",
 		`SELECT k.task, t.harness, t.session, t.cwd, t.started_at, t.branch, t.path, t.repo,
-			t.worktree, t.device, t.dismissed, coalesce(s.id, ''), coalesce(s.task, '')
-		FROM (SELECT DISTINCT task, harness, session FROM segments) k
+			t.worktree, t.device, t.dismissed, `+threadDetachedExpr+`, coalesce(s.id, ''), coalesce(s.task, '')
+		FROM (SELECT DISTINCT task, harness, session FROM effective_segments WHERE task <> '') k
 		JOIN tasks o ON o.id = k.task AND o.closed = 0
 		JOIN threads t ON t.harness = k.harness AND t.session = k.session AND t.seen_hlc <> ''
 		LEFT JOIN thread_segments s ON s.harness = k.harness AND s.session = k.session
@@ -495,7 +497,7 @@ func (ix *Index) OpenTaskThreads(ctx context.Context) ([]TaskThread, error) {
 			var started string
 			var t Thread
 			err := r.Scan(&task, &t.Harness, &t.Session, &t.Cwd, &started, &t.Branch, &t.Path, &t.Repo,
-				&t.Worktree, &t.Device, &t.Dismissed, &t.Segment, &t.Task)
+				&t.Worktree, &t.Device, &t.Dismissed, &t.Detached, &t.Segment, &t.Task)
 			if err == nil && started != "" {
 				t.StartedAt, err = time.Parse(time.RFC3339Nano, started)
 			}

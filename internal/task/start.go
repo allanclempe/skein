@@ -263,7 +263,7 @@ func (s *Service) segmentEvent(ctx context.Context, task string, th ThreadRef, a
 	if err != nil || (on && cur.ID == task) {
 		return false, err
 	}
-	return true, add(task, event.SegmentStartedData{Harness: th.Harness, Session: th.Session})
+	return true, add(task, event.SegmentStartedData{Harness: th.Harness, Session: th.Session, Via: event.ViaExplicit})
 }
 
 // SessionThreads returns the threads in the log with the session id, one
