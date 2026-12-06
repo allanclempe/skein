@@ -99,7 +99,7 @@ line, nothing when the session is unattached. --read-only records nothing.`,
 	fl.StringVar(&in.Cwd, "cwd", "", "the session's working directory (default: the current one)")
 	fl.StringVar(&in.Branch, "branch", "", "the branch, instead of the one checked out in --cwd")
 	fl.StringVar(&in.Session, "session", "", "the harness's session id")
-	fl.StringVar(&in.Harness, "harness", "", "the harness: claude or codex")
+	fl.StringVar(&in.Harness, "harness", "", "the harness: claude, codex or agy")
 	fl.BoolVar(&readOnly, "read-only", false, "resolve without recording anything")
 	fl.StringVar(&format, "format", "json", "output: json or context")
 	return cmd

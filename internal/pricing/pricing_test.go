@@ -78,6 +78,20 @@ func TestLookupPrefersExactNames(t *testing.T) {
 	if _, ok := tbl.Lookup("gpt-4o-mini"); ok {
 		t.Error("gpt-4o-mini matched gpt-4o")
 	}
+	// Gemini thinking-level suffixes (agy) strip to the base model; other
+	// vendors' suffixes do not.
+	g := testTable(map[string]Price{
+		"gemini-4-neon": {Input: 1.5, Output: 6},
+		"gpt-5.1-codex": {Input: 2, Output: 8},
+	})
+	for _, m := range []string{"gemini-4-neon-minimal", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high"} {
+		if e, ok := g.Lookup(m); !ok || e.Model != "gemini-4-neon" {
+			t.Errorf("Lookup(%q) = %+v, %v; want gemini-4-neon", m, e, ok)
+		}
+	}
+	if _, ok := g.Lookup("gpt-5.1-codex-high"); ok {
+		t.Error("non-gemini -high suffix should not strip")
+	}
 }
 
 func TestEstimate(t *testing.T) {

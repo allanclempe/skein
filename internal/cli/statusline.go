@@ -66,7 +66,7 @@ skein init so status bars never display errors.`,
 				readStatusLineStdin(cmd.InOrStdin(), &so)
 			}
 			if so.Session == "" {
-				so.Session = firstEnv("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "SKEIN_SESSION")
+				so.Session = firstEnv("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "AGY_CONVERSATION_ID", "SKEIN_SESSION")
 			}
 			if so.Harness == "" {
 				so.Harness = strings.TrimSpace(os.Getenv("SKEIN_HARNESS"))
@@ -104,7 +104,7 @@ skein init so status bars never display errors.`,
 	}
 	f := cmd.Flags()
 	f.StringVar(&so.Session, "session", "", "session id (defaults to stdin JSON or harness env vars)")
-	f.StringVar(&so.Harness, "harness", "", "harness name (claude, codex)")
+	f.StringVar(&so.Harness, "harness", "", "harness name (claude, codex, agy)")
 	f.StringVar(&so.Cwd, "cwd", "", "working directory to match a live session")
 	f.StringVar(&so.TmuxPane, "pane", "", "tmux pane id (defaults to $TMUX_PANE)")
 	f.BoolVar(&so.SummaryMode, "summary", false, "summarize live session counts instead of one session")
@@ -124,17 +124,22 @@ func readStatusLineStdin(r io.Reader, so *task.StatusLineOptions) {
 		return
 	}
 	var payload struct {
-		SessionID string `json:"session_id"`
-		Cwd       string `json:"cwd"`
-		Workspace struct {
+		SessionID      string `json:"session_id"`
+		ConversationID string `json:"conversationId"`
+		Cwd            string `json:"cwd"`
+		Workspace      struct {
 			CurrentDir string `json:"current_dir"`
 		} `json:"workspace"`
 	}
 	if json.Unmarshal(raw, &payload) != nil {
 		return
 	}
-	if so.Session == "" && payload.SessionID != "" {
-		so.Session = payload.SessionID
+	if so.Session == "" {
+		if payload.SessionID != "" {
+			so.Session = payload.SessionID
+		} else if payload.ConversationID != "" {
+			so.Session = payload.ConversationID
+		}
 	}
 	if so.Cwd == "" {
 		if payload.Cwd != "" {

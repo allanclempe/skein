@@ -36,15 +36,16 @@ func newHookCmd(opts *options) *cobra.Command {
 what the harness should pass on to the agent, if anything. The event defaults
 to the one the input names. ` + "`skein hooks install`" + ` sets harnesses up to run it.
 
-The harnesses are claude (Claude Code) and codex (Codex CLI); the events of
-both are session-start, user-prompt, stop and session-end (their own names,
-such as SessionStart, work too). session-start records the thread and its
-task and tells the agent both; user-prompt suggests the tasks of ticket keys
-the prompt names, without storing the prompt; stop and session-end start a
-detached worker (--worker) that records the session's usage from its
-transcript, which for Codex is looked up by session id when the input names
-none (ADR 0017, ADR 0018), then starts ` + "`skein sync --background`" + ` when a sync
-remote is set and auto_sync is on (ADR 0026).
+The harnesses are claude (Claude Code), codex (Codex CLI) and agy (Antigravity
+CLI); claude and codex use session-start, user-prompt, stop and session-end,
+agy uses session-start, pre-invocation and stop (their native names, such as
+SessionStart, work too). session-start records the thread and its task and
+tells the agent both; user-prompt / pre-invocation update live state, follow
+mid-session worktree/branch moves, and suggest tasks of ticket keys the prompt
+names; stop and session-end start a detached worker (--worker) that records the
+session's usage from its transcript, which for Codex and agy is looked up by
+session id when the input names none (ADR 0017, ADR 0018, ADR 0039), then
+starts ` + "`skein sync --background`" + ` when a sync remote is set and auto_sync is on (ADR 0026).
 
 ` + "`skein hook git commit-msg <file>`" + ` adds a Skein-Task trailer naming the task of
 the commit being made, and ` + "`skein hook git post-commit`" + ` links the commit just
@@ -187,8 +188,9 @@ func newHooksCmd() *cobra.Command {
 
 Without --harness, every harness installed for this user is set up: Claude
 Code when ~/.claude ($CLAUDE_CONFIG_DIR) exists, Codex when ~/.codex
-($CODEX_HOME) does. Git hooks are never set up that way: they are opt-in,
-per repository, with --harness git (or ` + "`skein hooks install git`" + `).
+($CODEX_HOME) does, and Antigravity CLI when ~/.gemini/antigravity-cli does.
+Git hooks are never set up that way: they are opt-in, per repository, with
+--harness git (or ` + "`skein hooks install git`" + `).
 
 Claude Code's hooks go in ~/.claude/settings.json ($CLAUDE_CONFIG_DIR when
 set) with --scope user (the default), .claude/settings.json of the project
@@ -196,7 +198,9 @@ with --scope project, or .claude/settings.local.json with --scope local.
 Codex's go in ~/.codex/hooks.json ($CODEX_HOME when set) or .codex/hooks.json
 of the project; Codex runs them only once trusted with /hooks in Codex, and
 skein never edits its config.toml, only reads it to warn when hooks are off
-or wait for review (ADR 0018). The project is the git worktree the command
+or wait for review (ADR 0018). Antigravity CLI's go in
+~/.gemini/config/hooks.json or .agents/hooks.json of the project, under the
+"skein" entry (ADR 0039). The project is the git worktree the command
 runs in, else the current directory. Every other setting and hook in the
 file is kept as it is.
 
@@ -303,7 +307,7 @@ func selectHarnesses(name string, all bool) ([]hooks.Harness, error) {
 		return found, nil
 	}
 	if !all {
-		return nil, errors.New("found no harness to set up (no ~/.claude or ~/.codex); name one with --harness")
+		return nil, errors.New("found no harness to set up (no ~/.claude, ~/.codex or ~/.gemini/antigravity-cli); name one with --harness")
 	}
 	var out []hooks.Harness
 	for _, n := range hooks.Names() {

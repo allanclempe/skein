@@ -83,7 +83,7 @@ turned off with [index] index_prompts = false in config.toml.`,
 	f.BoolVarP(&all, "all", "a", false, "include closed tasks")
 	f.BoolVar(&closed, "closed", false, "only closed tasks (or threads of closed tasks with --threads)")
 	f.BoolVar(&so.IncludeDismissed, "dismissed", false, "include dismissed threads")
-	f.StringVar(&so.Harness, "harness", "", "only threads from this harness (claude, codex)")
+	f.StringVar(&so.Harness, "harness", "", "only threads from this harness (claude, codex, agy)")
 	f.StringVar(&so.Repo, "repo", "", "only threads matching this repository substring")
 	f.StringVar(&so.Branch, "branch", "", "only threads matching this branch or glob")
 	f.IntVarP(&so.Limit, "limit", "n", 0, "maximum results to return (default 20)")

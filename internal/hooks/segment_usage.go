@@ -10,6 +10,7 @@ import (
 
 	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/scanner"
+	"github.com/allanclempe/skein/internal/scanner/agy"
 	"github.com/allanclempe/skein/internal/scanner/claude"
 	"github.com/allanclempe/skein/internal/scanner/codex"
 )
@@ -22,12 +23,23 @@ type transcripts struct {
 	version int
 	files   func(ctx context.Context, path string) ([]string, error)
 	parse   func(ctx context.Context, path string) (scanner.SessionReport, error)
+	// parseWorker, when non-nil, is used by recordUsage and may return
+	// scanner.ErrNotYet alongside a report to skip caching the file.
+	parseWorker func(ctx context.Context, path string) (scanner.SessionReport, error)
+	// filesLenient and parseLenient, when non-nil, are used by ReadTranscript
+	// for read-only callers (such as turns/split lookup) that never write usage.
+	filesLenient func(ctx context.Context, path string) ([]string, error)
+	parseLenient func(ctx context.Context, path string) (scanner.SessionReport, error)
 	// noSession is the parse error of a transcript with nothing to record
 	// yet.
 	noSession error
 	// find returns the transcript of a session; nil when the harness always
 	// names it.
 	find func(session string) (string, error)
+	// settle is how long a worker waits before reading the transcript, for
+	// harnesses that write it after the hook that starts the worker (agy
+	// writes it after Stop).
+	settle time.Duration
 }
 
 var transcriptsOf = map[string]transcripts{
@@ -44,6 +56,34 @@ var transcriptsOf = map[string]transcripts{
 		noSession: codex.ErrNoSession,
 		find:      func(session string) (string, error) { return codex.FindRollout(session, nil) },
 	},
+	event.HarnessAgy: {
+		source: agy.Source{}.Name(), version: agy.ParserVersion,
+		files:        agy.SessionFiles,
+		parse:        agy.ParseSession,
+		parseWorker:  agy.ParseSessionForWorker,
+		filesLenient: agy.TranscriptFiles,
+		parseLenient: agy.ParseTranscript,
+		noSession:    agy.ErrNoSession,
+		find:         func(session string) (string, error) { return agy.FindTranscript(session, nil) },
+		settle:       3 * time.Second,
+	},
+}
+
+// settle waits for the harness's transcript to be written, as long as ctx
+// allows.
+func settle(ctx context.Context, harness string) error {
+	t, ok := transcriptsOf[harness]
+	if !ok || t.settle <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(t.settle)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // canFindTranscript reports whether a worker can record in's usage: its
@@ -146,12 +186,17 @@ func recordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 	}
 
 	var out UsageResult
-	rep, err := t.parse(ctx, transcript)
+	parseFn := t.parse
+	if t.parseWorker != nil {
+		parseFn = t.parseWorker
+	}
+	rep, err := parseFn(ctx, transcript)
+	notYet := errors.Is(err, scanner.ErrNotYet)
 	switch {
 	case errors.Is(err, t.noSession):
 		// Nothing to record yet; a later run sees the transcript grow.
 		return out, nil
-	case err != nil:
+	case err != nil && !notYet:
 		return out, err
 	}
 	for _, st := range states {
@@ -187,6 +232,9 @@ func recordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 	if out.SummaryDeferred = len(res.Deferred) > 0; out.SummaryDeferred {
 		return out, nil
 	}
+	if notYet {
+		return out, nil
+	}
 
 	if rep.Session != "" {
 		if h, err := d.Index.ThreadSegmentsHash(ctx, in.Harness, rep.Session); err == nil {
@@ -207,11 +255,21 @@ func recordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 	return out, cache.Save()
 }
 
-// ReadSession parses the transcript of harness's session for its digest
-// and usage, as a worker does: path, else the transcript found by session
-// id where the harness allows it. ModTime is the latest modification time
-// of the session's files.
+// ReadSession parses the transcript of harness's session strictly for its
+// digest and usage (including subagents), as a worker or re-partitioner
+// needs. ModTime is the latest modification time of the session's files.
 func ReadSession(ctx context.Context, harness, session, path string) (scanner.SessionReport, error) {
+	return readSession(ctx, harness, session, path, false)
+}
+
+// ReadTranscript parses the transcript of harness's session leniently for
+// read-only callers (such as `skein thread turns` and turn-number lookup)
+// that only need turns and timestamps from the transcript itself.
+func ReadTranscript(ctx context.Context, harness, session, path string) (scanner.SessionReport, error) {
+	return readSession(ctx, harness, session, path, true)
+}
+
+func readSession(ctx context.Context, harness, session, path string, lenient bool) (scanner.SessionReport, error) {
 	t, ok := transcriptsOf[harness]
 	if !ok {
 		return scanner.SessionReport{}, fmt.Errorf("no transcript parser for harness %q", harness)
@@ -225,11 +283,20 @@ func ReadSession(ctx context.Context, harness, session, path string) (scanner.Se
 			return scanner.SessionReport{}, err
 		}
 	}
-	paths, err := t.files(ctx, path)
+	filesFn, parseFn := t.files, t.parse
+	if lenient {
+		if t.filesLenient != nil {
+			filesFn = t.filesLenient
+		}
+		if t.parseLenient != nil {
+			parseFn = t.parseLenient
+		}
+	}
+	paths, err := filesFn(ctx, path)
 	if err != nil {
 		return scanner.SessionReport{}, err
 	}
-	rep, err := t.parse(ctx, path)
+	rep, err := parseFn(ctx, path)
 	if err != nil {
 		return rep, err
 	}

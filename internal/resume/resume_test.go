@@ -13,6 +13,7 @@ func TestCommand(t *testing.T) {
 		{event.HarnessClaude, "abc-123", "/home/me/app", "cd '/home/me/app' && claude -r abc-123"},
 		{event.HarnessClaude, "a b", "/home/me/it's here", `cd '/home/me/it'\''s here' && claude -r 'a b'`},
 		{event.HarnessCodex, "019a-bc", "/home/me/app", "codex resume -C '/home/me/app' 019a-bc"},
+		{event.HarnessAgy, "conv-42", "/home/me/app", "cd '/home/me/app' && agy --conversation conv-42"},
 	}
 	for _, tc := range tests {
 		got, err := Command(tc.harness, tc.session, tc.cwd)

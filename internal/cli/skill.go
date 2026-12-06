@@ -46,12 +46,14 @@ func newSkillCmd() *cobra.Command {
 		Short: "Install, remove or check the optional /skein agent skill",
 		Long: `Install, remove or check the optional /skein skill (SKILL.md) that gives
 explicit /skein switch, /skein new, /skein off and /skein find control inside
-Claude Code and Codex sessions (ADR 0037).
+Claude Code, Codex and Antigravity CLI sessions (ADR 0037, ADR 0039).
 
 Without --harness, every harness installed for this user is targeted: Claude
-Code (~/.claude/skills/skein/SKILL.md, or $CLAUDE_CONFIG_DIR) and Codex
-(~/.codex/skills/skein/SKILL.md, or $CODEX_HOME). Use --scope project to
-install into the current project's .claude/skills/skein or .codex/skills/skein.`,
+Code (~/.claude/skills/skein/SKILL.md, or $CLAUDE_CONFIG_DIR), Codex
+(~/.codex/skills/skein/SKILL.md, or $CODEX_HOME) and Antigravity CLI
+(~/.gemini/config/skills/skein/SKILL.md). Use --scope project to install into
+the current project's .claude/skills/skein, .codex/skills/skein or
+.agents/skills/skein.`,
 		Annotations: skipInit(),
 		Args:        cobra.NoArgs,
 	}
@@ -103,6 +105,12 @@ func skillPath(harness string, scope hooks.Scope, projectDir string) (string, er
 				return "", err
 			}
 			return filepath.Join(dir, "skills", "skein", "SKILL.md"), nil
+		case "agy":
+			dir, err := (hooks.Agy{}).ConfigDir()
+			if err != nil {
+				return "", err
+			}
+			return filepath.Join(dir, "skills", "skein", "SKILL.md"), nil
 		default:
 			return "", fmt.Errorf("unknown harness %q: want one of %s", harness, strings.Join(hooks.Names(), ", "))
 		}
@@ -115,6 +123,8 @@ func skillPath(harness string, scope hooks.Scope, projectDir string) (string, er
 			return filepath.Join(projectDir, ".claude", "skills", "skein", "SKILL.md"), nil
 		case "codex":
 			return filepath.Join(projectDir, ".codex", "skills", "skein", "SKILL.md"), nil
+		case "agy":
+			return filepath.Join(projectDir, ".agents", "skills", "skein", "SKILL.md"), nil
 		default:
 			return "", fmt.Errorf("unknown harness %q: want one of %s", harness, strings.Join(hooks.Names(), ", "))
 		}

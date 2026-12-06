@@ -195,3 +195,15 @@ func TestCommitMsgLeavesMessagesAlone(t *testing.T) {
 		t.Errorf("tasks %d -> %d", len(tasks), len(after))
 	}
 }
+
+func TestSessionEnvAgy(t *testing.T) {
+	h, id := session(func(k string) string {
+		if k == EnvAgyConversation {
+			return "agy-conv-7"
+		}
+		return ""
+	})
+	if h != event.HarnessAgy || id != "agy-conv-7" {
+		t.Errorf("session(AGY_CONVERSATION_ID) = (%q, %q), want (%q, %q)", h, id, event.HarnessAgy, "agy-conv-7")
+	}
+}

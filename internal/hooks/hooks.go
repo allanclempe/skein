@@ -32,6 +32,7 @@ import (
 const (
 	EventSessionStart = "session_start"
 	EventPrompt       = "prompt"
+	EventHeartbeat    = "heartbeat"
 	EventNotification = "notification"
 	EventStop         = "stop"
 	EventSessionEnd   = "session_end"
@@ -248,7 +249,7 @@ func Budget(event string) time.Duration {
 	switch event {
 	case EventPrompt:
 		return 2 * time.Second
-	case EventSessionEnd, EventNotification:
+	case EventSessionEnd, EventNotification, EventHeartbeat:
 		return time.Second
 	default:
 		return 5 * time.Second
@@ -452,6 +453,7 @@ func (c *Capture) Dispatcher() *Dispatcher {
 	d := NewDispatcher()
 	d.Handle(EventSessionStart, c.SessionStart)
 	d.Handle(EventPrompt, c.Prompt)
+	d.Handle(EventHeartbeat, c.Heartbeat)
 	d.Handle(EventNotification, c.Notification)
 	d.Handle(EventStop, c.Stop)
 	d.Handle(EventSessionEnd, c.SessionEnd)
@@ -998,6 +1000,20 @@ func (c *Capture) followPromptMove(ctx context.Context, d *Data, in HookInput, d
 	return SessionContext(in.SessionID, report)
 }
 
+// Heartbeat refreshes live working state (UpdatedAt) on mid-turn follow-up
+// model calls (e.g. agy PreInvocation with invocationNum > 0) without
+// opening SQLite, overwriting LastPrompt, or re-running move/ticket checks.
+func (c *Capture) Heartbeat(_ context.Context, in HookInput) (HookOutput, error) {
+	if in.SessionID == "" {
+		return HookOutput{}, nil
+	}
+	c.updateLive(in, func(s *live.State) {
+		s.State = live.StateWorking
+		s.Notification = ""
+	})
+	return HookOutput{}, nil
+}
+
 // Notification updates live state when the harness asks for user attention
 // (e.g. permission_prompt or elicitation_dialog), without opening SQLite.
 func (c *Capture) Notification(_ context.Context, in HookInput) (HookOutput, error) {
@@ -1049,6 +1065,9 @@ func (c *Capture) Detach(_ context.Context, in HookInput) (HookOutput, error) {
 // falling back to the heuristic (ADR 0029); Stop never calls the LLM.
 // The summary's text and the digest are never logged.
 func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
+	if err := settle(ctx, in.Harness); err != nil {
+		return UsageResult{}, err
+	}
 	d, closeData, err := c.Open(ctx)
 	if err != nil {
 		return UsageResult{}, err

@@ -56,7 +56,7 @@ v0.2 extends v0.1 with segment provenance (`via?` on `segment.started`), `segmen
 
 ### Field formats
 
-- **`harness`:** canonical lowercase name. Registered: `claude` (Claude Code), `codex` (Codex CLI). A new harness is added here before anything writes it.
+- **`harness`:** canonical lowercase name. Registered: `claude` (Claude Code), `codex` (Codex CLI), `agy` (Antigravity CLI). A new harness is added here before anything writes it.
 - **`session`:** the harness's own session id. `(harness, session)` identifies a thread.
 - **`provider`:** lowercase name of a tracker (`linear`, `jira`) or forge (`github`, `gitlab`, `bitbucket`). In `ticket.linked` it is `""` (unspecified) for a bare key no configured prefix maps to a tracker; such a link is a different ticket from the same key with a provider.
 - **`key`:** the ticket's key in its tracker; Linear and Jira style keys (`BLA-733`) are written in upper case and match in any case.

@@ -173,7 +173,7 @@ func (s *Service) ResolveThread(ctx context.Context, harness, session string) (T
 		return ThreadRef{}, errors.New("session is required")
 	}
 	if harness != "" && !event.KnownHarness(harness) {
-		return ThreadRef{}, fmt.Errorf("unknown harness %q (known: %s, %s)", harness, event.HarnessClaude, event.HarnessCodex)
+		return ThreadRef{}, fmt.Errorf("unknown harness %q (known: %s)", harness, strings.Join(event.Harnesses(), ", "))
 	}
 	found, err := s.SessionThreads(ctx, session)
 	if err != nil {
