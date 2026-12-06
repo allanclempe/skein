@@ -26,11 +26,12 @@ type Report struct {
 	Ticket *Ticket `json:"ticket,omitempty"`
 	// Create is the title of the task a recording resolve would create;
 	// set only by a read-only resolve.
-	Create   string   `json:"create,omitempty"`
-	Repo     string   `json:"repo,omitempty"`
-	Branch   string   `json:"branch,omitempty"`
-	Worktree string   `json:"worktree,omitempty"`
-	Recorded Recorded `json:"recorded"`
+	Create        string   `json:"create,omitempty"`
+	Repo          string   `json:"repo,omitempty"`
+	Branch        string   `json:"branch,omitempty"`
+	BranchIgnored bool     `json:"branch_ignored,omitempty"`
+	Worktree      string   `json:"worktree,omitempty"`
+	Recorded      Recorded `json:"recorded"`
 	// Context is the one or two lines a hook shows the agent; empty when
 	// no task is resolved.
 	Context string `json:"context"`
@@ -63,7 +64,7 @@ type TaskSummary struct {
 // NewReport builds the report of res for the thread (harness, session),
 // reading the task from tasks and ix.
 func NewReport(ctx context.Context, tasks *task.Service, ix *index.Index, in Input, res Resolution, rec Recorded) (Report, error) {
-	r := Report{Source: res.Source, Via: res.Via, Ticket: res.Ticket, Create: res.Create, Recorded: rec}
+	r := Report{Source: res.Source, Via: res.Via, Ticket: res.Ticket, Create: res.Create, BranchIgnored: res.BranchIgnored, Recorded: rec}
 	if res.Git != nil {
 		r.Repo, r.Branch, r.Worktree = res.Git.Repo, res.Git.Branch, res.Git.Worktree
 	} else {

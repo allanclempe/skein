@@ -428,10 +428,11 @@ type Capture struct {
 	// LiveDir is where runtime live-session JSON files are written
 	// (ADR 0034); empty disables live state writes.
 	LiveDir string
-	// IndexPath is the path of the local SQLite index (index.Path(home)).
-	// Used only via os.Stat (zero SQLite opens) to re-check pending
-	// auto-detach on an ignored branch after PR state refreshes (ADR 0037).
-	IndexPath string
+	// PRStatePath is the path of pr.state (pr.StatePath(home)). Used only
+	// via os.Stat (zero SQLite opens) to re-check pending auto-detach on an
+	// ignored branch after PR state refreshes, without firing on unrelated
+	// index writes (ADR 0037).
+	PRStatePath string
 	// Proc detects the ancestor harness PID/start-time/tty; nil uses
 	// live.DetectHarnessProc.
 	Proc func() live.ProcInfo
@@ -487,7 +488,7 @@ type liveDelta struct {
 	pendingDetachMtime int64
 }
 
-func (d liveDelta) moved(indexPath string) bool {
+func (d liveDelta) moved(prStatePath string) bool {
 	if !d.existed {
 		return false
 	}
@@ -496,8 +497,8 @@ func (d liveDelta) moved(indexPath string) bool {
 	if gitDirMoved || branchMoved {
 		return true
 	}
-	if d.pendingDetach && indexPath != "" {
-		if mtime := fileMtimeUnixNano(indexPath); mtime != 0 && mtime != d.pendingDetachMtime {
+	if d.pendingDetach && prStatePath != "" {
+		if mtime := fileMtimeUnixNano(prStatePath); mtime != 0 && mtime != d.pendingDetachMtime {
 			return true
 		}
 	}
@@ -684,7 +685,7 @@ func provenanceNote(r resolve.Report) (tag string, weak bool) {
 			}
 			return "via ticket", false
 		case event.ViaBranch:
-			if r.Branch != "" && !config.BranchIgnored(r.Branch, config.DefaultIgnoreBranches) {
+			if r.Branch != "" && !r.BranchIgnored {
 				return "via branch " + r.Branch, true
 			}
 			return "via branch", true
@@ -762,7 +763,7 @@ func (c *Capture) Prompt(ctx context.Context, in HookInput) (HookOutput, error) 
 			}
 		})
 	}
-	moved := delta.moved(c.IndexPath)
+	moved := delta.moved(c.PRStatePath)
 	keys := c.matcher().ExtractTicketKeys(in.Prompt)
 	if (!moved && len(keys) == 0) || in.SessionID == "" {
 		return HookOutput{}, nil
@@ -947,13 +948,14 @@ func (c *Capture) followPromptMove(ctx context.Context, d *Data, in HookInput, d
 		return ""
 	}
 	// If the session stays on an active task while sitting on an ignored branch,
-	// record the current index.db mtime so a later PR refresh (marking the task
+	// record the current pr.state mtime so a later PR refresh (marking the task
 	// in review or done) triggers an auto-detach check on the next prompt while
-	// keeping steady-state prompts on the zero-SQLite fast path.
+	// unrelated index writes (e.g. Stop worker usage) stay on the zero-SQLite
+	// fast path.
 	keepPendingDetach := report.Task != nil && onIgnoredBranch
 	pendingMtime := int64(0)
 	if keepPendingDetach {
-		pendingMtime = fileMtimeUnixNano(c.IndexPath)
+		pendingMtime = fileMtimeUnixNano(c.PRStatePath)
 	}
 	c.updateLive(in, func(s *live.State) {
 		if report.Repo != "" {

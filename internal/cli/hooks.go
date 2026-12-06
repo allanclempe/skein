@@ -14,8 +14,8 @@ import (
 	"github.com/allanclempe/skein/internal/githook"
 	"github.com/allanclempe/skein/internal/gitrepo"
 	"github.com/allanclempe/skein/internal/hooks"
-	"github.com/allanclempe/skein/internal/index"
 	"github.com/allanclempe/skein/internal/live"
+	"github.com/allanclempe/skein/internal/pr"
 	"github.com/allanclempe/skein/internal/task"
 )
 
@@ -85,10 +85,10 @@ var spawnWorker = func(home string, in hooks.HookInput) error {
 // only when a handler needs it.
 func newCapture(home string, cfg *config.Config, log *hooks.Logger) *hooks.Capture {
 	return &hooks.Capture{
-		Config:    cfg,
-		Log:       log,
-		LiveDir:   live.Dir(home),
-		IndexPath: index.Path(home),
+		Config:      cfg,
+		Log:         log,
+		LiveDir:     live.Dir(home),
+		PRStatePath: pr.StatePath(home),
 		Open: func(ctx context.Context) (*hooks.Data, func() error, error) {
 			d, err := openData(ctx, &options{home: home})
 			if err != nil {

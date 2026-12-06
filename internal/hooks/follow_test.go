@@ -13,6 +13,7 @@ import (
 	"github.com/allanclempe/skein/internal/hlc"
 	"github.com/allanclempe/skein/internal/index"
 	"github.com/allanclempe/skein/internal/live"
+	"github.com/allanclempe/skein/internal/pr"
 	"github.com/allanclempe/skein/internal/task"
 )
 
@@ -500,11 +501,12 @@ func TestSubdirCdStaysFastPathAndPreservesExplicitSwitch(t *testing.T) {
 func TestPendingAutoDetachFiresAfterLaterPRRefresh(t *testing.T) {
 	f := newCaptureFixture(t)
 	f.capture.LiveDir = filepath.Join(t.TempDir(), "live")
-	f.capture.IndexPath = index.Path(f.home)
+	f.capture.PRStatePath = pr.StatePath(f.home)
 	ctx := context.Background()
 
 	// Start on feat/bla-1-export-csv -> Task A (active).
-	if _, err := f.capture.SessionStart(ctx, f.input(EventSessionStart, "")); err != nil {
+	transcript := filepath.Join(t.TempDir(), "s1.jsonl")
+	if _, err := f.capture.SessionStart(ctx, f.input(EventSessionStart, transcript)); err != nil {
 		t.Fatal(err)
 	}
 	taskA, _, err := f.index.SessionCurrentTask(ctx, "claude", "s1")
@@ -514,7 +516,7 @@ func TestPendingAutoDetachFiresAfterLaterPRRefresh(t *testing.T) {
 
 	// Move to main while Task A is still active (before PR refresh).
 	git(t, f.repo, "checkout", "-q", "main")
-	inPrompt := f.input(EventPrompt, "")
+	inPrompt := f.input(EventPrompt, transcript)
 	inPrompt.Prompt = "check status"
 	out1, err := f.capture.Prompt(ctx, inPrompt)
 	if err != nil {
@@ -528,16 +530,21 @@ func TestPendingAutoDetachFiresAfterLaterPRRefresh(t *testing.T) {
 		t.Fatalf("expected PendingDetach=true while active on main, got %+v", lv)
 	}
 
-	// Steady-state prompt before index.db changes opens SQLite 0 times!
+	// Unrelated index write (e.g. Stop worker recording usage) does NOT write
+	// pr.state, so the next prompt still stays on the zero-SQLite fast path!
+	writeMinimalTranscript(t, transcript, "s1", f.repo, time.Now().UTC())
+	if _, err := f.capture.Work(ctx, f.input(EventStop, transcript)); err != nil {
+		t.Fatal(err)
+	}
 	openedBefore := f.opened
 	if _, err := f.capture.Prompt(ctx, inPrompt); err != nil {
 		t.Fatal(err)
 	}
 	if f.opened != openedBefore {
-		t.Fatalf("steady-state prompt with unchanged index.db opened SQLite %d times, want 0", f.opened-openedBefore)
+		t.Fatalf("prompt after unrelated Stop usage write opened SQLite %d times, want 0", f.opened-openedBefore)
 	}
 
-	// Now PR refresh marks Task A as in review and touches index.db mtime.
+	// Now PR refresh marks Task A as in review and writes pr.state.
 	if _, err := f.store.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
 		e1, _ := event.New(clock, event.PRLinked, taskA.ID, event.PRLinkedData{
 			Provider: "github", Repo: "github.com/acme/app", Number: 99,
@@ -549,15 +556,11 @@ func TestPendingAutoDetachFiresAfterLaterPRRefresh(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.index.Sync(ctx, f.store); err != nil {
-		t.Fatal(err)
-	}
-	future := time.Now().Add(2 * time.Second)
-	if err := os.Chtimes(f.capture.IndexPath, future, future); err != nil {
+	if err := pr.SaveState(f.home, pr.State{LastAttemptAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Next prompt detects mtime change and auto-detaches!
+	// Next prompt detects pr.state mtime change and auto-detaches!
 	out2, err := f.capture.Prompt(ctx, inPrompt)
 	if err != nil {
 		t.Fatal(err)

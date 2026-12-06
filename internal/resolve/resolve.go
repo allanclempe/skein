@@ -99,6 +99,9 @@ type Resolution struct {
 	// Deferred is true when a primary-checkout branch match was deferred
 	// until Stop (DeferPrimaryBranch was set and no ticket key matched).
 	Deferred bool
+	// BranchIgnored is true when the checked-out branch matched
+	// [resolve] ignore_branches.
+	BranchIgnored bool
 	// Git is the worktree the session runs in; nil outside a repository.
 	Git *gitrepo.Info
 }
@@ -154,6 +157,7 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Resolution, error) {
 		branch = res.Git.Branch
 	}
 	if config.BranchIgnored(branch, r.ignored) {
+		res.BranchIgnored = true
 		branch = ""
 	}
 	if branch != "" {

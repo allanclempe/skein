@@ -21,7 +21,7 @@ At the same time, the `UserPromptSubmit` hook runs on every user prompt and must
 
 - `live.State` gains `resolved_git_dir` and `resolved_branch` (plus `pending_detach` / `pending_detach_mtime`), recording the worktree gitdir and `.git/HEAD` branch last processed by `SessionStart`, `UserPromptSubmit`, or the `Stop` worker. Comparing `git_dir` rather than raw `cwd` ensures plain subdirectory `cd` inside the same worktree stays on the zero-SQLite fast path and never overrides an explicit task switch.
 - On every `UserPromptSubmit`, `updateLive` uses the cached `git_dir` (calling `live.ResolveGitDir` only when `cwd` changes) and performs one small read of `<git_dir>/HEAD` (`live.ReadHeadBranch`).
-- When neither `git_dir` nor `branch` differs from `resolved_git_dir` / `resolved_branch`, no pending auto-detach re-check is triggered by an `index.db` mtime change, and no configured ticket key appears in the prompt, `UserPromptSubmit` returns immediately without opening SQLite or spawning `git`.
+- When neither `git_dir` nor `branch` differs from `resolved_git_dir` / `resolved_branch`, no pending auto-detach re-check is triggered by a `pr.state` mtime change, and no configured ticket key appears in the prompt, `UserPromptSubmit` returns immediately without opening SQLite or spawning `git`.
 
 ### 2. Mid-session resolution rules (`internal/resolve`, `internal/hooks`)
 
@@ -49,5 +49,5 @@ When a mid-session `cwd` or branch move is detected on `UserPromptSubmit` or `St
 ## Consequences
 
 - Steady-state `UserPromptSubmit` remains sub-10 ms with zero SQLite opens and zero `git` subprocesses.
-- No new event type or SQLite schema version bump is required; existing `thread.seen`, `segment.started` (`retroactive`, `via`), and `segment.detached` events carry all transitions.
+- No new event type or SQLite schema version bump is required; existing `thread.seen`, `segment.started` (`retroactive`, `via`), and `segment.detached` events carry all transitions. Because auto-detach writes `segment.detached`, after an auto-detach only a new ticket-key branch or an explicit switch/start re-attaches the session.
 - Engine packages remain pure Go (`CGO_ENABLED=0`) with zero UI dependencies.
