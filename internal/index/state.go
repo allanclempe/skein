@@ -49,8 +49,9 @@ type StateInput struct {
 	// ReopenedHLC is the HLC of the task.reopened that last reopened it;
 	// empty when it was never reopened or is closed.
 	ReopenedHLC string
-	// SegmentHLC is the HLC of its latest segment.started that is not
-	// retroactive; empty when it has none.
+	// SegmentHLC is the HLC of its latest segment.started that counts as new
+	// work (non-retroactive, or explicit retroactive per ADR 0036); empty when
+	// it has none.
 	SegmentHLC string
 }
 
@@ -155,7 +156,7 @@ func (ix *Index) taskStates(ctx context.Context, id string) (map[string]TaskStat
 
 	type segRow struct{ task, hlc string }
 	segs, err := query(ctx, ix.db, "task segment states",
-		`SELECT task, max(hlc) FROM effective_segments WHERE task <> '' AND retroactive = 0 AND (?1 = '' OR task = ?1) GROUP BY task`,
+		`SELECT task, max(hlc) FROM effective_segments WHERE task <> '' AND (retroactive = 0 OR via = 'explicit') AND (?1 = '' OR task = ?1) GROUP BY task`,
 		[]any{id}, func(r *sql.Rows) (segRow, error) {
 			var v segRow
 			err := r.Scan(&v.task, &v.hlc)

@@ -44,7 +44,7 @@ func (h *handlers) register(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "start_task",
 		Description: "Start a task: create it, linked to a ticket when one is given, and move this session onto it when its session id " +
-			"is given. With a ticket, an open task already linked to it is reused unless force_new is true.",
+			"is given (claiming earlier unattached usage when the session has never had a segment and is not detached). With a ticket, an open task already linked to it is reused unless force_new is true.",
 		Annotations: additive("Start task", false),
 	}, call(h, "start_task", startTask))
 	mcp.AddTool(s, &mcp.Tool{
@@ -54,7 +54,7 @@ func (h *handlers) register(s *mcp.Server) {
 	}, call(h, "link_ticket", linkTicket))
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "switch_task",
-		Description: "Move this session onto another open task, so its usage from now on counts toward it. Pass the session id from " +
+		Description: "Move this session onto another open task, so its usage counts toward it (claiming earlier unattached usage when the session has never had a segment and is not detached). Pass the session id from " +
 			"the [skein] context line (session:<id>); the call fails when it is missing or names no session skein has seen.",
 		Annotations: additive("Switch task", true),
 	}, call(h, "switch_task", switchTask))
