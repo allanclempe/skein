@@ -302,15 +302,19 @@ func (s *Service) Thread(ctx context.Context, th ThreadRef) (Thread, error) {
 	if !ok {
 		return Thread{}, fmt.Errorf("%w: %s session %s", ErrUnknownThread, th.Harness, th.Session)
 	}
-	out := toThread(it, it.Task)
 	sum, ok, err := s.index.Summary(ctx, th.Harness, th.Session)
 	if err != nil {
 		return Thread{}, err
 	}
+	var sumText string
 	if ok {
-		out.Summary = sum.Text
+		sumText = sum.Text
 	}
-	return out, nil
+	local, _, err := s.index.ThreadLocalOf(ctx, th.Harness, th.Session)
+	if err != nil {
+		return Thread{}, err
+	}
+	return s.buildThread(it, it.Task, sumText, local), nil
 }
 
 // SessionTask returns the task of the thread's latest segment; ok is

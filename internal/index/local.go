@@ -16,10 +16,12 @@ var localTables = []string{"thread_local"}
 // localSchema creates the local tables when they do not exist.
 //
 // thread_local holds what this device read from a thread's transcript for
-// triage (ADR 0023): the files it edited, as a JSON array of paths as the
-// transcript names them, and how many prompts the user typed, NULL when
-// unknown. source_mtime is the transcript's modification time when it was
-// read (RFC 3339), so it is read again only once it changes.
+// triage (ADR 0023) and local search (ADR 0033): the files it edited, as a
+// JSON array of paths as the transcript names them, how many prompts the
+// user typed (NULL when unknown), its redacted single-line harness title,
+// its redacted typed prompts as a JSON array, and the transcript path and
+// modification time when it was read (RFC 3339), so it is read again only
+// once it changes.
 // attach_prompted_at is when the user was last asked to attach the thread
 // (RFC 3339), for the nudge (SKE-27); NULL until then.
 const localSchema = `
@@ -30,9 +32,134 @@ CREATE TABLE IF NOT EXISTS thread_local (
 	turn_count         INTEGER,
 	source_mtime       TEXT NOT NULL DEFAULT '',
 	attach_prompted_at TEXT,
+	title              TEXT NOT NULL DEFAULT '',
+	prompts_json       TEXT NOT NULL DEFAULT '[]',
+	source_path        TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (harness, session)
 );
 `
+
+// promptsFTSSchema is the local-only FTS5 index over thread_local's title
+// and redacted prompts. It is derived from thread_local, so resetSchema
+// drops, recreates and repopulates it cleanly on every rebuild without
+// touching FTS5 shadow tables in localTables.
+const promptsFTSSchema = `
+CREATE VIRTUAL TABLE IF NOT EXISTS prompts_fts USING fts5(
+	harness UNINDEXED, session UNINDEXED, title, prompts,
+	tokenize = 'unicode61 remove_diacritics 2'
+);
+`
+
+// initLocal creates thread_local, adds any columns missing from an older
+// index, and ensures prompts_fts exists.
+func initLocal(ctx context.Context, q queryer) error {
+	if _, err := q.ExecContext(ctx, localSchema); err != nil {
+		return err
+	}
+	if err := ensureLocalColumns(ctx, q); err != nil {
+		return err
+	}
+	_, err := q.ExecContext(ctx, promptsFTSSchema)
+	return err
+}
+
+// ensureLocalColumns migrates an existing thread_local table created by an
+// earlier skein version.
+func ensureLocalColumns(ctx context.Context, q queryer) error {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(thread_local)`)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid       int
+			name, typ string
+			notnull   int
+			dflt      sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, col := range []struct {
+		name, ddl string
+	}{
+		{"title", `ALTER TABLE thread_local ADD COLUMN title TEXT NOT NULL DEFAULT ''`},
+		{"prompts_json", `ALTER TABLE thread_local ADD COLUMN prompts_json TEXT NOT NULL DEFAULT '[]'`},
+		{"source_path", `ALTER TABLE thread_local ADD COLUMN source_path TEXT NOT NULL DEFAULT ''`},
+	} {
+		if !have[col.name] {
+			if _, err := q.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// rebuildPromptsFTS repopulates prompts_fts from thread_local inside tx.
+func rebuildPromptsFTS(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM prompts_fts`); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT harness, session, title, prompts_json FROM thread_local WHERE title <> '' OR prompts_json <> '[]'`)
+	if err != nil {
+		return err
+	}
+	type doc struct {
+		harness, session, title, prompts string
+	}
+	var docs []doc
+	for rows.Next() {
+		var harness, session, title, raw string
+		if err := rows.Scan(&harness, &session, &title, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		var prompts []string
+		_ = json.Unmarshal([]byte(raw), &prompts)
+		joined := joinLines(prompts)
+		if title == "" && joined == "" {
+			continue
+		}
+		docs = append(docs, doc{harness, session, title, joined})
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, d := range docs {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO prompts_fts (harness, session, title, prompts) VALUES (?1, ?2, ?3, ?4)`,
+			d.harness, d.session, d.title, d.prompts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func joinLines(ss []string) string {
+	if len(ss) == 0 {
+		return ""
+	}
+	var n int
+	for _, s := range ss {
+		n += len(s) + 1
+	}
+	buf := make([]byte, 0, n)
+	for i, s := range ss {
+		if i > 0 {
+			buf = append(buf, '\n')
+		}
+		buf = append(buf, s...)
+	}
+	return string(buf)
+}
 
 // ThreadLocal is what this device read from a thread's transcript.
 type ThreadLocal struct {
@@ -48,6 +175,15 @@ type ThreadLocal struct {
 	// AttachPromptedAt is when the user was asked to attach the thread
 	// (SKE-27); zero until then. PutThreadLocal never changes it.
 	AttachPromptedAt time.Time
+	// Title is the redacted single-line harness title, when the harness
+	// gave the session one.
+	Title string
+	// Prompts are the redacted typed user prompts of the session, oldest
+	// first, kept locally for search and never synced (ADR 0033).
+	Prompts []string
+	// SourcePath is the transcript file path on this device when read,
+	// used to prune prompts once a transcript is deleted.
+	SourcePath string
 }
 
 // ThreadKey names a thread.
@@ -68,21 +204,22 @@ func (ix *Index) ThreadLocals(ctx context.Context) (map[ThreadKey]ThreadLocal, e
 }
 
 const threadLocalSelect = `SELECT harness, session, touched_files_json, turn_count, source_mtime,
-	coalesce(attach_prompted_at, '') FROM thread_local `
+	coalesce(attach_prompted_at, ''), title, prompts_json, source_path FROM thread_local `
 
 func scanThreadLocal(r *sql.Rows) (ThreadLocal, error) {
 	var (
 		l               ThreadLocal
-		files           string
+		files, prompts  string
 		turns           sql.NullInt64
 		mtime, prompted string
 	)
-	if err := r.Scan(&l.Harness, &l.Session, &files, &turns, &mtime, &prompted); err != nil {
+	if err := r.Scan(&l.Harness, &l.Session, &files, &turns, &mtime, &prompted, &l.Title, &prompts, &l.SourcePath); err != nil {
 		return l, err
 	}
-	// A row that does not decode is treated as holding no files; the next
-	// read of the transcript rewrites it.
+	// A row that does not decode is treated as holding no files or prompts;
+	// the next read of the transcript rewrites it.
 	_ = json.Unmarshal([]byte(files), &l.Files)
+	_ = json.Unmarshal([]byte(prompts), &l.Prompts)
 	if turns.Valid {
 		n := int(turns.Int64)
 		l.Turns = &n
@@ -124,13 +261,21 @@ func (ix *Index) MarkAttachPrompted(ctx context.Context, harness, session string
 }
 
 // PutThreadLocal records what was read from a thread's transcript,
-// keeping its attach_prompted_at.
+// keeping its attach_prompted_at, and refreshes prompts_fts for the thread.
 func (ix *Index) PutThreadLocal(ctx context.Context, l ThreadLocal) error {
 	files := l.Files
 	if files == nil {
 		files = []string{}
 	}
-	raw, err := json.Marshal(files)
+	rawFiles, err := json.Marshal(files)
+	if err != nil {
+		return wrap("put thread local", err)
+	}
+	prompts := l.Prompts
+	if prompts == nil {
+		prompts = []string{}
+	}
+	rawPrompts, err := json.Marshal(prompts)
 	if err != nil {
 		return wrap("put thread local", err)
 	}
@@ -142,12 +287,108 @@ func (ix *Index) PutThreadLocal(ctx context.Context, l ThreadLocal) error {
 	if !l.SourceMtime.IsZero() {
 		mtime = l.SourceMtime.UTC().Format(time.RFC3339Nano)
 	}
-	_, err = ix.db.ExecContext(ctx, `INSERT INTO thread_local (harness, session, touched_files_json, turn_count, source_mtime)
-		VALUES (?1, ?2, ?3, ?4, ?5)
-		ON CONFLICT (harness, session) DO UPDATE SET touched_files_json = excluded.touched_files_json,
-			turn_count = excluded.turn_count, source_mtime = excluded.source_mtime`,
-		l.Harness, l.Session, string(raw), turns, mtime)
+	joined := joinLines(prompts)
+	err = ix.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO thread_local
+				(harness, session, touched_files_json, turn_count, source_mtime, title, prompts_json, source_path)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+			ON CONFLICT (harness, session) DO UPDATE SET touched_files_json = excluded.touched_files_json,
+				turn_count = excluded.turn_count, source_mtime = excluded.source_mtime,
+				title = excluded.title, prompts_json = excluded.prompts_json,
+				source_path = CASE WHEN excluded.source_path <> '' THEN excluded.source_path ELSE thread_local.source_path END`,
+			l.Harness, l.Session, string(rawFiles), turns, mtime, l.Title, string(rawPrompts), l.SourcePath); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM prompts_fts WHERE harness = ?1 AND session = ?2`, l.Harness, l.Session); err != nil {
+			return err
+		}
+		if l.Title != "" || joined != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO prompts_fts (harness, session, title, prompts) VALUES (?1, ?2, ?3, ?4)`,
+				l.Harness, l.Session, l.Title, joined); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	return wrap("put thread local", err)
+}
+
+// ClearThreadPrompts clears the indexed prompts of keys from thread_local
+// and refreshes prompts_fts (keeping any harness title). Used to prune
+// prompts whose source transcript was deleted from disk.
+func (ix *Index) ClearThreadPrompts(ctx context.Context, keys []ThreadKey) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	err := ix.inTx(ctx, func(tx *sql.Tx) error {
+		for _, k := range keys {
+			if _, err := tx.ExecContext(ctx, `UPDATE thread_local SET prompts_json = '[]' WHERE harness = ?1 AND session = ?2`,
+				k.Harness, k.Session); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM prompts_fts WHERE harness = ?1 AND session = ?2`,
+				k.Harness, k.Session); err != nil {
+				return err
+			}
+			var title string
+			err := tx.QueryRowContext(ctx, `SELECT title FROM thread_local WHERE harness = ?1 AND session = ?2`, k.Harness, k.Session).Scan(&title)
+			if err == nil && title != "" {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO prompts_fts (harness, session, title, prompts) VALUES (?1, ?2, ?3, '')`,
+					k.Harness, k.Session, title); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	return wrap("clear thread prompts", err)
+}
+
+// ClearAllPrompts removes every stored prompt from thread_local and
+// rebuilds prompts_fts with titles only (when [index] index_prompts = false).
+func (ix *Index) ClearAllPrompts(ctx context.Context) error {
+	err := ix.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE thread_local SET prompts_json = '[]' WHERE prompts_json <> '[]'`); err != nil {
+			return err
+		}
+		return rebuildPromptsFTS(ctx, tx)
+	})
+	return wrap("clear all prompts", err)
+}
+
+// PromptHit is one thread matched through local prompts_fts.
+type PromptHit struct {
+	Harness string
+	Session string
+	// Score is the BM25 score; lower is a better match.
+	Score float64
+}
+
+// SearchPrompts returns the threads whose local title or redacted prompts
+// match text, best first, at most limit of them (DefaultSearchLimit when
+// limit <= 0). When includePrompts is false, only the title column is
+// searched.
+func (ix *Index) SearchPrompts(ctx context.Context, text string, limit int, includePrompts bool) ([]PromptHit, error) {
+	match := matchExpr(text)
+	if match == "" {
+		return nil, nil
+	}
+	if !includePrompts {
+		match = "title : (" + match + ")"
+	}
+	if limit <= 0 {
+		limit = DefaultSearchLimit
+	}
+	return query(ctx, ix.db, "search prompts",
+		`SELECT harness, session, bm25(prompts_fts, 0.0, 0.0, 5.0, 1.0) AS score
+		FROM prompts_fts WHERE prompts_fts MATCH ?1
+		ORDER BY score, harness, session
+		LIMIT ?2`,
+		[]any{match, limit}, func(r *sql.Rows) (PromptHit, error) {
+			var h PromptHit
+			err := r.Scan(&h.Harness, &h.Session, &h.Score)
+			return h, err
+		})
 }
 
 // UnattachedThreads returns the threads triage offers: seen, not

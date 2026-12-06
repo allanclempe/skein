@@ -116,11 +116,19 @@ func writeDetail(w io.Writer, d task.Detail) error {
 			fmt.Fprintf(tw, "  %s\t%s\n", shortSHA(c.SHA), c.Repo)
 		}
 	})
-	section(w, "Threads", len(d.Threads), func(tw *tabwriter.Writer) {
+	fmt.Fprintf(w, "\nThreads\n")
+	if len(d.Threads) == 0 {
+		fmt.Fprintf(w, "  %s\n", none)
+	} else {
+		var hdr bytes.Buffer
+		tw := newTable(&hdr)
 		for _, t := range d.Threads {
 			var notes []string
 			if t.Branch != "" {
 				notes = append(notes, t.Branch)
+			}
+			if !t.Local && t.Device != "" {
+				notes = append(notes, "on "+t.Device)
 			}
 			if !t.Current {
 				notes = append(notes, "moved to another task")
@@ -131,11 +139,21 @@ func writeDetail(w io.Writer, d task.Detail) error {
 			used := t.Cost != (task.Spend{})
 			fmt.Fprintf(tw, "  %s %s\t%s\t%s\t%s\t%s\t%s\n", t.Harness, t.Session, timeOrNone(t.StartedAt),
 				runtimeOrNone(t.Cost, used), costOrNone(t.Cost, used), orNone(t.Cwd), strings.Join(notes, ", "))
+		}
+		tw.Flush()
+		lines := strings.Split(strings.TrimRight(hdr.String(), "\n"), "\n")
+		for i, t := range d.Threads {
+			fmt.Fprintln(w, strings.TrimRight(lines[i], " "))
 			if t.Summary != "" {
-				fmt.Fprintf(tw, "    %s\n", firstLine(t.Summary))
+				fmt.Fprintf(w, "    %s\n", firstLine(t.Summary))
+			} else if t.Title != "" && t.Title != t.Branch && !strings.HasPrefix(t.Title, "Work in ") {
+				fmt.Fprintf(w, "    %s\n", firstLine(t.Title))
+			}
+			if t.ResumeCommand != "" {
+				fmt.Fprintf(w, "    resume: %s\n", t.ResumeCommand)
 			}
 		}
-	})
+	}
 	section(w, "Usage by model", len(d.Usage), func(tw *tabwriter.Writer) {
 		fmt.Fprintln(tw, "  MODEL\t"+usageColumns)
 		for _, u := range d.Usage {

@@ -9,7 +9,6 @@ package resolve
 import (
 	"context"
 	"errors"
-	"slices"
 
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/gitrepo"
@@ -131,7 +130,7 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Resolution, error) {
 	if res.Git != nil {
 		branch = res.Git.Branch
 	}
-	if slices.Contains(r.ignored, branch) {
+	if config.BranchIgnored(branch, r.ignored) {
 		branch = ""
 	}
 	if branch != "" {

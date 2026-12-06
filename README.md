@@ -49,7 +49,8 @@ Work with tasks:
 ```bash
 skein new Export invoices as CSV   # prints the task's short id, e.g. 1v6r4xna
 skein list                          # open tasks, newest first, with status, cost and runtime (--all, --closed, --state in-review, --ticket BLA-733, -q "invoice timezone", --limit 10)
-skein show 1v6r4xna                 # status, tickets, PRs and their status, commits, threads, tokens, runtime and cost per model and thread
+skein find invoice timezone         # search tasks, unattached threads and local prompts, with resume commands (--threads, --tasks, --unattached, --harness, --repo, --branch)
+skein show 1v6r4xna                 # status, tickets, PRs and their status, commits, threads with resume commands, tokens, runtime and cost per model and thread
 skein cost                          # tokens, runtime and cost per task (--by thread|model, --task 4xna, --since 7d)
 skein rename 4xna CSV invoice export
 skein close 1v6r4xna                # and skein reopen 1v6r4xna
@@ -103,7 +104,10 @@ prefixes = { BLA = "linear", OPS = "jira" }
 
 [resolve]
 auto_create = true   # create "BLA-733: export csv" for feat/bla-733-export-csv when no task has the key
-ignore_branches = ["main", "master", "develop", "trunk", "HEAD"]
+ignore_branches = ["main", "master", "develop", "trunk", "HEAD"]   # supports globs like "wip*", "*/working", "dev/**"
+
+[index]
+index_prompts = true # index redacted local prompts for `skein find` (never synced; pruned when transcripts are deleted)
 ```
 
 Hooks run `skein resolve --harness claude --session <id>` (`--cwd` and `--branch` default to where it runs). It records the outcome once, creating the ticket's task when needed, and prints JSON with a context line, or the line alone with `--format context`:
@@ -238,6 +242,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0029: Optional LLM handoff summaries and `skein summarize`](docs/adr/0029-llm-summaries.md)
 - [ADR 0030: Global git hooks for every repository](docs/adr/0030-global-git-hooks.md)
 - [ADR 0031: An interactive TUI for inbox triage](docs/adr/0031-inbox-tui.md)
+- [ADR 0033: Unified search, local prompt indexing, resume commands, and ignore-branch globs](docs/adr/0033-unified-search-and-resume.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 

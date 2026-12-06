@@ -63,19 +63,27 @@ const (
 	DigestTexts = 8
 	// DigestFiles is how many edited files are kept.
 	DigestFiles = 64
+	// DigestPrompts is how many typed user prompts are kept for local search.
+	DigestPrompts = 64
 	// digestRunes caps each text and the first prompt.
 	digestRunes = 4000
+	// digestPromptRunes caps each prompt kept for local search.
+	digestPromptRunes = 500
 )
 
-// Digest is the raw material of a session's handoff summary (ADR 0020),
-// gathered while its transcript is parsed for usage, so it is read once.
-// It holds prompt and model text, which skein writes nowhere until
-// internal/summary has redacted and truncated it.
+// Digest is the raw material of a session's handoff summary (ADR 0020)
+// and local prompt index (ADR 0033), gathered while its transcript is
+// parsed for usage, so it is read once. It holds prompt and model text,
+// which skein writes nowhere until redacted and truncated.
 type Digest struct {
 	// Title is the session's title when the harness gives it one.
 	Title string
 	// FirstPrompt is the first prompt the user typed.
 	FirstPrompt string
+	// Prompts are the prompts the user typed in the main thread, oldest
+	// first, at most DigestPrompts (keeping the first prompt and the most
+	// recent ones when a long session exceeds the cap).
+	Prompts []string
 	// Texts are the latest assistant text blocks of the main thread,
 	// oldest first, at most DigestTexts.
 	Texts []string
@@ -91,6 +99,28 @@ func (d *Digest) SetPrompt(text string) {
 	if text = strings.TrimSpace(text); d.FirstPrompt == "" && text != "" {
 		d.FirstPrompt = capRunes(text, digestRunes)
 	}
+}
+
+// AddPrompt records a typed user prompt: the first one sets FirstPrompt,
+// and every distinct consecutive prompt is appended to Prompts up to
+// DigestPrompts (retaining index 0 plus the newest prompts past the cap).
+func (d *Digest) AddPrompt(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	d.SetPrompt(text)
+	capped := capRunes(text, digestPromptRunes)
+	if n := len(d.Prompts); n > 0 && d.Prompts[n-1] == capped {
+		return
+	}
+	if len(d.Prompts) == DigestPrompts {
+		// Keep the initial prompt at index 0 and slide the tail window.
+		copy(d.Prompts[1:], d.Prompts[2:])
+		d.Prompts[DigestPrompts-1] = capped
+		return
+	}
+	d.Prompts = append(d.Prompts, capped)
 }
 
 // AddText records an assistant text block, dropping the oldest beyond

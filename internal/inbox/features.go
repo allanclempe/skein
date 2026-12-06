@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/allanclempe/skein/internal/config"
 )
 
 // Weights of the affinity between two threads, or a thread and a task
@@ -94,7 +96,7 @@ func (p parts) total() float64 { return p.branch + p.files + p.text + p.place + 
 // newFeatures normalizes t, with ignored the default branch names.
 func newFeatures(t ThreadInput, ignored []string) features {
 	f := features{repo: t.Repo, cwd: t.Cwd, start: t.StartedAt, files: map[string]bool{}}
-	if t.Branch != "" && !slices.Contains(ignored, t.Branch) {
+	if t.Branch != "" && !config.BranchIgnored(t.Branch, ignored) {
 		f.branch = t.Branch
 	}
 	place := or(t.Repo, or(t.Worktree, t.Cwd))

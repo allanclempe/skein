@@ -85,8 +85,9 @@ func (ix *Index) init(ctx context.Context) error {
 		return err
 	}
 	if v != 0 {
-		_, err := ix.db.ExecContext(ctx, localSchema)
-		return err
+		return ix.inTx(ctx, func(tx *sql.Tx) error {
+			return initLocal(ctx, tx)
+		})
 	}
 	return ix.inTx(ctx, func(tx *sql.Tx) error {
 		// Another process may have created it while this one waited.

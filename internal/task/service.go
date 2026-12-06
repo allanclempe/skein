@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/hlc"
 	"github.com/allanclempe/skein/internal/index"
@@ -51,6 +52,23 @@ type Service struct {
 	// Estimate prices usage the harness reported no cost for; nil leaves it
 	// unpriced. See Estimator.
 	Estimate Estimator
+	// IgnoredBranches are branch names/globs skipped when deriving a
+	// fallback thread title; nil uses config.DefaultIgnoreBranches.
+	IgnoredBranches []string
+	// IndexPrompts controls whether local prompt search (prompts_fts) is
+	// queried; nil means true.
+	IndexPrompts *bool
+}
+
+func (s *Service) ignoredBranches() []string {
+	if s.IgnoredBranches == nil {
+		return config.DefaultIgnoreBranches
+	}
+	return s.IgnoredBranches
+}
+
+func (s *Service) indexPromptsEnabled() bool {
+	return s.IndexPrompts == nil || *s.IndexPrompts
 }
 
 // New returns a service writing to s and reading from ix.
@@ -361,14 +379,59 @@ func (s *Service) List(ctx context.Context, opts ListOptions) ([]Task, error) {
 		if err != nil {
 			return nil, err
 		}
+		promptHits, err := s.index.SearchPrompts(ctx, opts.Query, searchLimit, s.indexPromptsEnabled())
+		if err != nil {
+			return nil, err
+		}
 		byID := make(map[string]index.Task, len(all))
 		for _, t := range all {
 			byID[t.ID] = t
 		}
-		for _, h := range hits {
-			if t, ok := byID[h.Task]; ok && h.Task != "" {
-				order = append(order, t)
+		type scoredTask struct {
+			task  index.Task
+			score float64
+		}
+		ranked := map[string]scoredTask{}
+		addScore := func(id string, score float64) {
+			t, ok := byID[id]
+			if !ok {
+				return
 			}
+			if cur, exists := ranked[id]; !exists || score < cur.score {
+				ranked[id] = scoredTask{task: t, score: score}
+			}
+		}
+		for _, h := range hits {
+			if h.Task != "" {
+				addScore(h.Task, h.Score)
+			}
+		}
+		if len(promptHits) > 0 {
+			segTasks, err := s.index.SegmentTasks(ctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, ph := range promptHits {
+				for _, tid := range segTasks[index.ThreadKey{Harness: ph.Harness, Session: ph.Session}] {
+					addScore(tid, ph.Score)
+				}
+			}
+		}
+		scored := make([]scoredTask, 0, len(ranked))
+		for _, st := range ranked {
+			scored = append(scored, st)
+		}
+		slices.SortFunc(scored, func(a, b scoredTask) int {
+			if a.score < b.score {
+				return -1
+			}
+			if a.score > b.score {
+				return 1
+			}
+			return strings.Compare(a.task.ID, b.task.ID)
+		})
+		for _, st := range scored {
+			order = append(order, st.task)
 		}
 	} else {
 		order = slices.Clone(all)
