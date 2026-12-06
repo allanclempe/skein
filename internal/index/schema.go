@@ -319,7 +319,13 @@ func resetSchema(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, schema+localSchema); err != nil {
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	if err := initLocal(ctx, tx); err != nil {
+		return err
+	}
+	if err := rebuildPromptsFTS(ctx, tx); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO meta (id, schema_version) VALUES (1, ?)`, SchemaVersion)

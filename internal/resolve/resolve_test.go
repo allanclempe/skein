@@ -183,6 +183,7 @@ func TestResolve(t *testing.T) {
 		{name: "ignored branch", session: "new", git: primary("main"), source: Unattached},
 		{name: "ignored branch in a linked worktree", session: "new", git: linked("main"), source: FromWorktree, task: wt},
 		{name: "ignore_branches configured", cfg: &config.Config{Resolve: config.Resolve{IgnoreBranches: []string{"feat-x"}}}, session: "new", git: primary("feat-x"), source: Unattached},
+		{name: "ignore_branches glob", cfg: &config.Config{Resolve: config.Resolve{IgnoreBranches: []string{"feat-*"}}}, session: "new", git: primary("feat-x"), source: Unattached},
 		{name: "ignore_branches emptied", cfg: &config.Config{Resolve: config.Resolve{IgnoreBranches: []string{}}}, session: "new", git: primary("main"), source: FromBranch, task: onMain},
 
 		// 3. Ticket key.

@@ -55,6 +55,9 @@ func (d *data) pricedTasks() (s *task.Service, warning error, err error) {
 		return nil, nil, err
 	}
 	s = d.tasks()
+	s.IgnoredBranches = cfg.Resolve.IgnoredBranches()
+	indexPrompts := cfg.Index.IndexPromptsEnabled()
+	s.IndexPrompts = &indexPrompts
 	prices, warning := loadPricesLeniently(d.home, cfg)
 	if prices != nil {
 		s.Estimate = task.TableEstimator(prices)

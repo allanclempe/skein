@@ -422,6 +422,32 @@ func (ix *Index) ThreadSegments(ctx context.Context, harness, session string) ([
 		})
 }
 
+// SegmentTasks returns, for every thread that has at least one segment, the
+// distinct task ids it has segments on, ordered by latest segment HLC first.
+func (ix *Index) SegmentTasks(ctx context.Context) (map[ThreadKey][]string, error) {
+	type row struct {
+		k    ThreadKey
+		task string
+	}
+	rows, err := query(ctx, ix.db, "segment tasks",
+		`SELECT harness, session, task FROM segments
+		GROUP BY harness, session, task
+		ORDER BY harness, session, MAX(hlc) DESC`,
+		nil, func(r *sql.Rows) (row, error) {
+			var v row
+			err := r.Scan(&v.k.Harness, &v.k.Session, &v.task)
+			return v, err
+		})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[ThreadKey][]string, len(rows))
+	for _, v := range rows {
+		out[v.k] = append(out[v.k], v.task)
+	}
+	return out, nil
+}
+
 // UsageTotals is the latest cumulative usage.reported of one
 // (harness, session, segment, model), as folded.
 type UsageTotals struct {

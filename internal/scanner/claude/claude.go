@@ -23,7 +23,7 @@ import (
 
 // ParserVersion is bumped whenever parsing changes what a transcript
 // reports, so the next scan re-parses every file.
-const ParserVersion = 2
+const ParserVersion = 3
 
 // ErrNoSession is returned by ParseSession for a transcript without a
 // session in it: no user or assistant record, no working directory or no
@@ -490,7 +490,7 @@ func (s *session) digestOf(r *record) {
 		turn := false
 		for _, t := range c.texts {
 			if typed(t) {
-				s.digest.SetPrompt(t)
+				s.digest.AddPrompt(t)
 				turn = true
 			}
 		}

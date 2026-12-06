@@ -582,13 +582,15 @@ func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
 		trigger = summary.End
 	}
 	var cfg config.Summary
+	indexPrompts := true
 	if c.Config != nil {
 		cfg = c.Config.Summary
+		indexPrompts = c.Config.Index.IndexPromptsEnabled()
 	}
 	p := summary.New(cfg, c.Log.Printf)
 	p.Now = c.Now
 	decide, prepare := p.Funcs(trigger)
-	return RecordUsage(ctx, d, in, decide, prepare)
+	return recordUsage(ctx, d, in, decide, prepare, indexPrompts)
 }
 
 // WorkerBudget bounds a detached worker. Nobody waits for it, but a stuck

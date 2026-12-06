@@ -80,6 +80,8 @@ what would be recorded and writes nothing.`,
 				return err
 			}
 			runner := scanner.NewRunner(d.store, d.index, d.home)
+			indexPrompts := cfg.Index.IndexPromptsEnabled()
+			runner.IndexPrompts = &indexPrompts
 			runner.Summarize, runner.Prepare = summary.New(cfg.Summary, hooks.NewLogger(d.home).Printf).Funcs(summary.Scan)
 			res, err := runner.Run(ctx, sources, run)
 			if err != nil {

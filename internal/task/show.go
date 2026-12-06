@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/allanclempe/skein/internal/index"
+	"github.com/allanclempe/skein/internal/resume"
 )
 
 // Detail is everything skein knows about one task: its links, threads and
@@ -57,8 +58,11 @@ type Commit struct {
 
 // Thread is a harness session with a segment on the task.
 type Thread struct {
-	Harness   string     `json:"harness"`
-	Session   string     `json:"session"`
+	Harness string `json:"harness"`
+	Session string `json:"session"`
+	// Title is a short single-line title computed at read time (ADR 0033):
+	// harness title, else summary headline, else first prompt, else branch/cwd.
+	Title     string     `json:"title,omitempty"`
 	StartedAt *time.Time `json:"started_at,omitempty"`
 	Cwd       string     `json:"cwd,omitempty"`
 	Branch    string     `json:"branch,omitempty"`
@@ -66,7 +70,11 @@ type Thread struct {
 	Worktree  string     `json:"worktree,omitempty"`
 	Path      string     `json:"path,omitempty"`
 	Device    string     `json:"device,omitempty"`
-	Dismissed bool       `json:"dismissed"`
+	// Local is true when the thread ran on this device.
+	Local bool `json:"local"`
+	// ResumeCommand resumes the thread in a POSIX shell when Local and Cwd is known.
+	ResumeCommand string `json:"resume_command,omitempty"`
+	Dismissed     bool   `json:"dismissed"`
 	// Current is true when the thread's latest segment is on this task;
 	// false when it has moved on to another task since.
 	Current bool   `json:"current"`
@@ -149,25 +157,46 @@ func (s *Service) threads(ctx context.Context, id string, n int) ([]Thread, erro
 		if n > 0 && len(out) == n {
 			break
 		}
-		t := toThread(th, id)
 		sum, ok, err := s.index.Summary(ctx, th.Harness, th.Session)
 		if err != nil {
 			return nil, err
 		}
+		var sumText string
 		if ok {
-			t.Summary = sum.Text
+			sumText = sum.Text
 		}
-		out = append(out, t)
+		local, _, err := s.index.ThreadLocalOf(ctx, th.Harness, th.Session)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s.buildThread(th, id, sumText, local))
 	}
 	return out, nil
 }
 
-// toThread converts th, Current when its latest segment is on task.
-func toThread(th index.Thread, task string) Thread {
+// buildThread populates a Thread with computed title, Local flag, and ResumeCommand.
+func (s *Service) buildThread(th index.Thread, task, summaryText string, local index.ThreadLocal) Thread {
+	dev := s.store.Device()
+	isLocal := th.Device != "" && th.Device == dev
+	firstPrompt := ""
+	if s.indexPromptsEnabled() && len(local.Prompts) > 0 {
+		firstPrompt = local.Prompts[0]
+	}
 	t := Thread{
-		Harness: th.Harness, Session: th.Session, Cwd: th.Cwd, Branch: th.Branch,
-		Repo: th.Repo, Worktree: th.Worktree, Path: th.Path, Device: th.Device,
-		Dismissed: th.Dismissed, Current: task != "" && th.Task == task,
+		Harness:       th.Harness,
+		Session:       th.Session,
+		Title:         ThreadTitle(local.Title, summaryText, firstPrompt, th.Branch, th.Cwd, s.ignoredBranches()),
+		Cwd:           th.Cwd,
+		Branch:        th.Branch,
+		Repo:          th.Repo,
+		Worktree:      th.Worktree,
+		Path:          th.Path,
+		Device:        th.Device,
+		Local:         isLocal,
+		ResumeCommand: resume.LocalCommand(th.Harness, th.Session, th.Cwd, th.Device, dev),
+		Dismissed:     th.Dismissed,
+		Current:       task != "" && th.Task == task,
+		Summary:       summaryText,
 	}
 	if !th.StartedAt.IsZero() {
 		at := th.StartedAt

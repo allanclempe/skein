@@ -29,7 +29,7 @@ var (
 func (h *handlers) register(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "find_tasks",
-		Description: "Find skein tasks: full-text search over task titles, linked ticket keys and titles, and thread summaries, " +
+		Description: "Find skein tasks: full-text search over task titles, linked ticket keys and titles, thread summaries, and local redacted prompts and titles, " +
 			"best match first; without a query, the newest tasks. Each task comes with its state (open or closed), its status derived " +
 			"from its pull requests (active, in review or done), and its 3 most recent threads and their summaries.",
 		Annotations: readOnly("Find tasks"),

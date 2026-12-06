@@ -29,10 +29,11 @@ type Parser func(ctx context.Context, path string) (scanner.SessionReport, error
 
 // Service lists proposals and applies what the user confirms.
 type Service struct {
-	store *store.Store
-	index *index.Index
-	tasks *task.Service
-	opts  Options
+	store        *store.Store
+	index        *index.Index
+	tasks        *task.Service
+	opts         Options
+	indexPrompts bool
 	// Parsers read transcripts by harness; tests replace them.
 	Parsers map[string]Parser
 }
@@ -42,9 +43,10 @@ type Service struct {
 func New(s *store.Store, ix *index.Index, tasks *task.Service, cfg *config.Config) *Service {
 	matcher := resolve.NewMatcher(cfg.Tickets.Prefixes)
 	return &Service{
-		store: s,
-		index: ix,
-		tasks: tasks,
+		store:        s,
+		index:        ix,
+		tasks:        tasks,
+		indexPrompts: cfg.Index.IndexPromptsEnabled(),
 		opts: Options{
 			IgnoredBranches: cfg.Resolve.IgnoredBranches(),
 			BranchTitle: func(branch string) (string, bool) {
@@ -341,10 +343,9 @@ func (s *Service) refreshLocal(ctx context.Context) error {
 		if l, ok := local[k]; ok && l.SourceMtime.Equal(info.ModTime()) {
 			continue
 		}
-		l := index.ThreadLocal{Harness: t.Harness, Session: t.Session, SourceMtime: info.ModTime()}
+		l := index.ThreadLocal{Harness: t.Harness, Session: t.Session, SourcePath: t.Path, SourceMtime: info.ModTime()}
 		if rep, err := parse(ctx, t.Path); err == nil && rep.Digest != nil {
-			turns := rep.Digest.Turns
-			l.Files, l.Turns = rep.Digest.Files, &turns
+			l = scanner.BuildThreadLocal(t.Harness, t.Session, t.Path, info.ModTime(), rep.Digest, s.indexPrompts)
 		} else if ctx.Err() != nil {
 			return ctx.Err()
 		}

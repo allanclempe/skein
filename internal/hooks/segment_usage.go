@@ -6,11 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/allanclempe/skein/internal/event"
-	"github.com/allanclempe/skein/internal/index"
 	"github.com/allanclempe/skein/internal/scanner"
 	"github.com/allanclempe/skein/internal/scanner/claude"
 	"github.com/allanclempe/skein/internal/scanner/codex"
@@ -88,6 +86,10 @@ type UsageResult struct {
 // batch (ADR 0020); the transcript is parsed once for both. prepare, when
 // not nil, asks the LLM for it before the store lock (ADR 0029).
 func RecordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.SummaryFunc, prepare scanner.SummaryPrepareFunc) (UsageResult, error) {
+	return recordUsage(ctx, d, in, summarize, prepare, true)
+}
+
+func recordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.SummaryFunc, prepare scanner.SummaryPrepareFunc, indexPrompts bool) (UsageResult, error) {
 	t, ok := transcriptsOf[in.Harness]
 	if !ok {
 		return UsageResult{}, fmt.Errorf("no transcript parser for harness %q", in.Harness)
@@ -148,12 +150,12 @@ func RecordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 			rep.ModTime = mod
 		}
 	}
-	// What the triage nudge of the next Stop reads (ADR 0024): the turns
-	// and edited files, as `skein inbox` would read them.
-	local := index.ThreadLocal{Harness: in.Harness, Session: rep.Session}
+	// What the triage nudge (ADR 0024) and local search (ADR 0033) read:
+	// turns, edited files, harness title and redacted prompts, kept locally.
+	var hasLocal bool
+	var localTime time.Time
 	if info, err := os.Stat(transcript); err == nil && rep.Digest != nil {
-		turns := rep.Digest.Turns
-		local.Files, local.Turns, local.SourceMtime = slices.Clone(rep.Digest.Files), &turns, info.ModTime()
+		hasLocal, localTime = true, info.ModTime()
 	}
 	runner := scanner.NewRunner(d.Store, d.Index, d.Home)
 	runner.Summarize, runner.Prepare = summarize, prepare
@@ -161,7 +163,8 @@ func RecordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 	if err != nil {
 		return out, err
 	}
-	if local.Turns != nil && local.Session != "" {
+	if hasLocal && rep.Session != "" {
+		local := scanner.BuildThreadLocal(in.Harness, rep.Session, transcript, localTime, rep.Digest, indexPrompts)
 		if err := d.Index.PutThreadLocal(ctx, local); err != nil {
 			return out, err
 		}

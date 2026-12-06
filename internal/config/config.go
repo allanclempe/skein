@@ -43,6 +43,7 @@ type Config struct {
 	Device    Device  `toml:"device"`
 	Tickets   Tickets `toml:"tickets,omitempty"`
 	Resolve   Resolve `toml:"resolve,omitempty"`
+	Index     Index   `toml:"index,omitempty"`
 	Summary   Summary `toml:"summary,omitempty"`
 	Inbox     Inbox   `toml:"inbox,omitempty"`
 	Sync      Sync    `toml:"sync,omitempty"`
@@ -120,6 +121,19 @@ func (r Resolve) IgnoredBranches() []string {
 		return slices.Clone(DefaultIgnoreBranches)
 	}
 	return r.IgnoreBranches
+}
+
+// Index configures the local search index (~/.skein/index.db).
+type Index struct {
+	// IndexPrompts indexes redacted typed prompts from local transcripts in
+	// thread_local / prompts_fts for unified search (ADR 0033); nil means the
+	// default, true. Prompts are never written into events or synced.
+	IndexPrompts *bool `toml:"index_prompts,omitempty"`
+}
+
+// IndexPromptsEnabled reports whether local prompt indexing is on (the default).
+func (i Index) IndexPromptsEnabled() bool {
+	return i.IndexPrompts == nil || *i.IndexPrompts
 }
 
 // Summary configures the handoff summaries written when sessions end
@@ -440,8 +454,8 @@ func (cfg *Config) validateSettings() error {
 		seen[upper] = prefix
 	}
 	for _, b := range cfg.Resolve.IgnoreBranches {
-		if strings.TrimSpace(b) == "" {
-			return errors.New("ignore_branches holds an empty branch name")
+		if err := ValidateBranchPattern(b); err != nil {
+			return err
 		}
 	}
 	if err := cfg.Summary.validate(); err != nil {

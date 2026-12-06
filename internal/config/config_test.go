@@ -220,6 +220,7 @@ func TestValidateSettings(t *testing.T) {
 		"empty tracker":        {Tickets: Tickets{Prefixes: map[string]string{"BLA": ""}}},
 		"prefixes by case":     {Tickets: Tickets{Prefixes: map[string]string{"BLA": "linear", "bla": "jira"}}},
 		"empty ignored branch": {Resolve: Resolve{IgnoreBranches: []string{"main", " "}}},
+		"bad ignore glob":      {Resolve: Resolve{IgnoreBranches: []string{"wip/[bad"}}},
 		"relative prices_url":  {PricesURL: "prices.json"},
 		"ftp prices_url":       {PricesURL: "ftp://mirror.example.com/prices.json"},
 		"negative price":       {Prices: map[string]ModelPrice{"claude-opus-5-5": {Output: ptr(-1)}}},
@@ -460,5 +461,74 @@ func TestLoadLeavesOutBadPrices(t *testing.T) {
 	}
 	if _, err := Load(home); err == nil {
 		t.Error("Load of a config with a bad device id succeeded")
+	}
+}
+
+func TestMatchBranch(t *testing.T) {
+	tests := []struct {
+		pattern, branch string
+		want            bool
+	}{
+		{"main", "main", true},
+		{"main", "main-2", false},
+		{"wip*", "wip", true},
+		{"wip*", "wip-123", true},
+		{"wip*", "wip/foo", false},
+		{"wip/*", "wip/foo", true},
+		{"wip/*", "wip/a/b", false},
+		{"wip/**", "wip/foo", true},
+		{"wip/**", "wip/a/b", true},
+		{"wip/**", "wip", false},
+		{"*/working", "allan/working", true},
+		{"*/working", "working", false},
+		{"**/working", "working", true},
+		{"**/working", "allan/working", true},
+		{"**/working", "team/allan/working", true},
+		{"a/**/b", "a/b", true},
+		{"a/**/b", "a/x/b", true},
+		{"a/**/b", "a/x/y/b", true},
+		{"a/**/b", "a/x/c", false},
+		{"release/[0-9]*", "release/1.0", true},
+		{"release/[0-9]*", "release/v1", false},
+		{"**", "anything/at/all", true},
+		{"**", "", false},
+		{"", "main", false},
+		{"[bad", "a", false},
+	}
+	for _, tc := range tests {
+		if got := MatchBranch(tc.pattern, tc.branch); got != tc.want {
+			t.Errorf("MatchBranch(%q, %q) = %v, want %v", tc.pattern, tc.branch, got, tc.want)
+		}
+	}
+	if !BranchIgnored("allan/working", []string{"main", "*/working"}) {
+		t.Error("BranchIgnored missed glob")
+	}
+	if BranchIgnored("feat/bla-1", []string{"main", "*/working"}) {
+		t.Error("BranchIgnored matched non-ignored branch")
+	}
+}
+
+func TestIndexSettings(t *testing.T) {
+	var ix Index
+	if !ix.IndexPromptsEnabled() {
+		t.Error("index_prompts is off by default")
+	}
+	home := t.TempDir()
+	if err := Save(home, &Config{Device: Device{ID: "laptop-7f3a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(Path(home)); strings.Contains(string(raw), "index_prompts") {
+		t.Errorf("default index settings were written:\n%s", raw)
+	}
+	data := "[device]\nid = \"laptop-7f3a\"\n\n[index]\nindex_prompts = false\n"
+	if err := os.WriteFile(Path(home), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Index.IndexPromptsEnabled() {
+		t.Error("index_prompts = false was ignored")
 	}
 }

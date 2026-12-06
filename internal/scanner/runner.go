@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 
@@ -80,8 +81,15 @@ type Runner struct {
 	// Prepare, when set with Summarize, runs for each session before the
 	// batch is built under the store lock.
 	Prepare SummaryPrepareFunc
+	// IndexPrompts controls whether scanned transcripts' redacted prompts
+	// are written to the local prompt index (ADR 0033); nil means true.
+	IndexPrompts *bool
 	// summariesOnly writes summary.written and nothing else.
 	summariesOnly bool
+}
+
+func (r *Runner) indexPromptsEnabled() bool {
+	return r.IndexPrompts == nil || *r.IndexPrompts
 }
 
 // NewRunner returns a runner writing to s, deciding on ix, which it keeps
@@ -146,6 +154,14 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 	if opts.DryRun {
 		return res, nil
 	}
+	if !r.summariesOnly {
+		if err := r.recordLocal(ctx, sessions); err != nil {
+			return res, err
+		}
+		if _, err := PruneDeletedPrompts(ctx, r.index, r.indexPromptsEnabled()); err != nil {
+			return res, err
+		}
+	}
 	for _, k := range res.Deferred {
 		for _, sc := range scopes {
 			for _, p := range sc.files[k] {
@@ -154,6 +170,24 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 		}
 	}
 	return res, cache.Save()
+}
+
+func (r *Runner) recordLocal(ctx context.Context, sessions []session) error {
+	indexPrompts := r.indexPromptsEnabled()
+	locals := make([]index.ThreadLocal, 0, len(sessions))
+	for _, s := range sessions {
+		if s.Digest == nil || s.Session == "" {
+			continue
+		}
+		mtime := s.ModTime
+		if s.Path != "" {
+			if info, err := os.Stat(s.Path); err == nil {
+				mtime = info.ModTime()
+			}
+		}
+		locals = append(locals, BuildThreadLocal(s.Harness, s.Session, s.Path, mtime, s.Digest, indexPrompts))
+	}
+	return r.index.PutThreadLocals(ctx, locals)
 }
 
 // Report records reports as Run records what sources find, for a caller

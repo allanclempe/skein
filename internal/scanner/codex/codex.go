@@ -25,7 +25,7 @@ import (
 
 // ParserVersion is bumped whenever parsing changes what a rollout reports,
 // so the next scan re-parses every file.
-const ParserVersion = 2
+const ParserVersion = 3
 
 // unknownModel names the model of usage logged before any turn named one.
 const unknownModel = "unknown"
@@ -688,7 +688,7 @@ func (t *thread) item(it *responseItem) {
 		turn := false
 		for _, text := range it.texts("input_text") {
 			if typed(text) {
-				t.digest.SetPrompt(text)
+				t.digest.AddPrompt(text)
 				turn = true
 			}
 		}

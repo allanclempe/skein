@@ -85,8 +85,19 @@ func (ix *Index) init(ctx context.Context) error {
 		return err
 	}
 	if v != 0 {
-		_, err := ix.db.ExecContext(ctx, localSchema)
-		return err
+		ready, err := localSchemaReady(ctx, ix.db)
+		if err != nil {
+			return err
+		}
+		if ready {
+			return nil
+		}
+		return ix.inTx(ctx, func(tx *sql.Tx) error {
+			if err := initLocal(ctx, tx); err != nil {
+				return err
+			}
+			return rebuildPromptsFTS(ctx, tx)
+		})
 	}
 	return ix.inTx(ctx, func(tx *sql.Tx) error {
 		// Another process may have created it while this one waited.

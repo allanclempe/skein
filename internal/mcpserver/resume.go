@@ -5,10 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
 
-	"github.com/allanclempe/skein/internal/event"
+	"github.com/allanclempe/skein/internal/resume"
 	"github.com/allanclempe/skein/internal/task"
 )
 
@@ -108,33 +107,12 @@ func resumeThread(ctx context.Context, b *Backend, in ResumeThreadInput) (Resume
 }
 
 // ResumeCommand returns the shell command that resumes the harness's
-// session in cwd, quoted for POSIX shells:
-//
-//	claude: cd '<cwd>' && claude -r <session>
-//	codex:  codex resume -C '<cwd>' <session>
+// session in cwd, quoted for POSIX shells.
 func ResumeCommand(harness, session, cwd string) (string, error) {
-	switch harness {
-	case event.HarnessClaude:
-		return "cd " + ShellQuote(cwd) + " && claude -r " + quoteWord(session), nil
-	case event.HarnessCodex:
-		return "codex resume -C " + ShellQuote(cwd) + " " + quoteWord(session), nil
-	}
-	return "", fmt.Errorf("skein does not know how to resume a %q thread", harness)
+	return resume.Command(harness, session, cwd)
 }
 
-// ShellQuote quotes s in single quotes for a POSIX shell. A single quote
-// in s closes the quoting, is escaped with a backslash and reopens it.
+// ShellQuote quotes s in single quotes for a POSIX shell.
 func ShellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-var plainWord = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
-
-// quoteWord quotes s unless it is made only of characters a shell leaves
-// alone, as session ids are.
-func quoteWord(s string) string {
-	if plainWord.MatchString(s) {
-		return s
-	}
-	return ShellQuote(s)
+	return resume.ShellQuote(s)
 }
