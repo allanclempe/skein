@@ -213,6 +213,32 @@ func TestSearchAndPrunePrompts(t *testing.T) {
 		t.Fatalf("updated prompt missing: %+v, %v", hits, err)
 	}
 
+	// Dropping prompts_fts (e.g. an older binary rebuilding index.db) while
+	// thread_local stays populated refills prompts_fts with aligned rowids on
+	// the next Open.
+	if _, err := ix.db.Exec(`DROP TABLE prompts_fts`); err != nil {
+		t.Fatal(err)
+	}
+	ix.Close()
+	if ix, err = Open(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if hits, err := ix.SearchPrompts(ctx, "gamma", 10, true); err != nil || len(hits) != 1 || hits[0].Session != "b1" {
+		t.Fatalf("refilled prompts_fts missing b1: %+v, %v", hits, err)
+	}
+	// Updating b1 after refill deletes the old rowid cleanly (no stale duplicate).
+	if err := ix.PutThreadLocal(ctx, ThreadLocal{
+		Harness: "claude", Session: "b1", Title: "Alpha", Prompts: []string{"delta phrase"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if hits, err := ix.SearchPrompts(ctx, "gamma", 10, true); err != nil || len(hits) != 0 {
+		t.Fatalf("stale row survived post-refill update: %+v, %v", hits, err)
+	}
+	if hits, err := ix.SearchPrompts(ctx, "delta", 10, true); err != nil || len(hits) != 1 || hits[0].Session != "b1" {
+		t.Fatalf("updated row missing post-refill: %+v, %v", hits, err)
+	}
+
 	// Open on an already-migrated DB takes no write lock (succeeds even
 	// while another connection holds a BEGIN IMMEDIATE write transaction).
 	tx, err := ix.db.BeginTx(ctx, nil)

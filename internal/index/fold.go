@@ -93,7 +93,10 @@ func (ix *Index) init(ctx context.Context) error {
 			return nil
 		}
 		return ix.inTx(ctx, func(tx *sql.Tx) error {
-			return initLocal(ctx, tx)
+			if err := initLocal(ctx, tx); err != nil {
+				return err
+			}
+			return rebuildPromptsFTS(ctx, tx)
 		})
 	}
 	return ix.inTx(ctx, func(tx *sql.Tx) error {
