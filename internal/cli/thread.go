@@ -237,6 +237,16 @@ pick a turn boundary for ` + "`skein thread split`" + `.`,
 				SplitPending: pending,
 				Turns:        make([]threadTurnView, 0, len(rep.Turns)),
 			}
+			// Mirror attributed_usage retroactive adoption for turn attribution:
+			// unattached turns (before any boundary) are adopted by the thread's
+			// latest retroactive segment by HLC; post-detach turns are adopted by
+			// a later retroactive segment (both effective order and write HLC).
+			var latestRetro *index.Segment
+			for i := range segs {
+				if segs[i].Retroactive && (latestRetro == nil || segs[i].HLC > latestRetro.HLC) {
+					latestRetro = &segs[i]
+				}
+			}
 			for _, turn := range rep.Turns {
 				tv := threadTurnView{
 					Number: turn.Number,
@@ -251,11 +261,37 @@ pick a turn boundary for ` + "`skein thread split`" + `.`,
 						active = &boundaries[i]
 					}
 				}
-				if active != nil {
-					tv.Segment = active.ID
-					if active.Detached {
+				var attrSegID string
+				switch {
+				case active == nil:
+					if latestRetro != nil {
+						attrSegID = latestRetro.ID
+					}
+				case active.Detached:
+					var adopter *index.Segment
+					for i := range segs {
+						sg := &segs[i]
+						if !sg.Retroactive || sg.HLC <= active.HLC {
+							continue
+						}
+						if sg.EffectiveMs > active.EffectiveMs || (sg.EffectiveMs == active.EffectiveMs && sg.HLC > active.HLC) {
+							if adopter == nil || sg.EffectiveMs > adopter.EffectiveMs || (sg.EffectiveMs == adopter.EffectiveMs && sg.HLC > adopter.HLC) {
+								adopter = sg
+							}
+						}
+					}
+					if adopter != nil {
+						attrSegID = adopter.ID
+					} else {
+						tv.Segment = active.ID
 						tv.Detached = true
-					} else if tid := segTask[active.ID]; tid != "" {
+					}
+				default:
+					attrSegID = active.ID
+				}
+				if attrSegID != "" {
+					tv.Segment = attrSegID
+					if tid := segTask[attrSegID]; tid != "" {
 						tv.TaskID = tid
 						if t, ok := taskByID[tid]; ok {
 							tv.Task = t.ShortID
@@ -373,7 +409,9 @@ split_pending until the owning device runs ` + "`skein scan`" + ` or ` + "`skein
 				}
 				updateSplitCacheHash(ctx, d.home, d.index, th, thread.Path)
 				res.Repartitioned = true
-				res.SplitPending = false
+				if pending, perr := d.index.ThreadSplitPending(ctx, th.Harness, th.Session); perr == nil {
+					res.SplitPending = pending
+				}
 			}
 
 			if asJSON {

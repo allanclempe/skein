@@ -94,6 +94,10 @@ type Runner struct {
 	// Config supplies [tickets] and [resolve] settings for historical branch
 	// backfill during scan; nil uses defaults (no ticket prefixes).
 	Config *config.Config
+	// BackfillBranches enables reconstructing mid-session branch moves from
+	// transcript branch timelines (set only by `skein scan`, never by hooks,
+	// `thread split`, or `sync`).
+	BackfillBranches bool
 	// repoCache memoizes gitrepo.Inspect(cwd).Repo across sessions in one run.
 	repoCache map[string]string
 	// summariesOnly writes summary.written and nothing else.
@@ -477,7 +481,7 @@ func (r *Runner) sessionEvents(ctx context.Context, clock *hlc.Clock, rep Sessio
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
-	if len(rep.BranchTimeline) >= 2 {
+	if r.BackfillBranches && len(rep.BranchTimeline) >= 2 {
 		bfEvents, bfSegs, err := r.backfillBranchSegments(ctx, clock, rep, &boundaries, createdTickets)
 		if err != nil {
 			return nil, 0, 0, 0, err
@@ -527,6 +531,29 @@ func (r *Runner) sessionEvents(ctx context.Context, clock *hlc.Clock, rep Sessio
 			return nil, 0, 0, 0, err
 		}
 		usage++
+	}
+	// If a backdated split was pending (or just backfilled in this batch) and
+	// re-partitioning produced zero usage delta (e.g. split after the last
+	// assistant turn), emit one no-op refresh usage.reported so MAX(usage.hlc)
+	// advances past the split's HLC and clears split_pending across devices.
+	if usage == 0 && len(have) > 0 {
+		needRefresh := segsStarted > 0
+		if !needRefresh {
+			if pending, perr := r.index.ThreadSplitPending(ctx, rep.Harness, rep.Session); perr == nil && pending {
+				needRefresh = true
+			}
+		}
+		if needRefresh {
+			u := have[0]
+			if _, err := add("", event.UsageReportedData{
+				Harness: rep.Harness, Session: rep.Session, Segment: u.Segment, Model: u.Model,
+				Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite,
+				CacheWrite1h: u.CacheWrite1h, RuntimeMs: u.RuntimeMs, CostUSD: u.CostUSD,
+			}); err != nil {
+				return nil, 0, 0, 0, err
+			}
+			usage++
+		}
 	}
 	return events, seen, segsStarted, usage, nil
 }
@@ -587,9 +614,34 @@ func (r *Runner) backfillBranchSegments(
 			continue
 		}
 
+		// Inspect existing boundaries before resolving anchors so we skip exact
+		// duplicates and respect historical detaches (ADR 0037).
+		bs := *boundaries
+		skip := false
+		var covering *index.SegmentBoundary
+		var lastTaskBeforeDetach string
+		for i := range bs {
+			if bs[i].EffectiveMs == atMs {
+				skip = true
+				break
+			}
+			if bs[i].EffectiveMs <= atMs {
+				covering = &bs[i]
+				if !bs[i].Detached && segTask[bs[i].ID] != "" {
+					lastTaskBeforeDetach = segTask[bs[i].ID]
+				}
+			}
+		}
+		if skip {
+			continue
+		}
+		coveredByDetach := covering != nil && covering.Detached
+
 		// Resolve bc.Branch against direct anchors: PR head, ticket key, direct branch.
+		// When covered by a historical detach, skip PR and branch anchors and only
+		// allow a new ticket-key branch whose task differs from the detached-from task.
 		var taskID, via string
-		if repo != "" {
+		if !coveredByDetach && repo != "" {
 			if c, ok, err := r.index.LatestOpenTaskByPRHead(ctx, repo, bc.Branch); err != nil {
 				return nil, 0, err
 			} else if ok {
@@ -612,7 +664,10 @@ func (r *Runner) backfillBranchSegments(
 							break
 						}
 					}
-					if taskID == "" && autoCreate {
+					// Only auto-create when no task (open or closed) has ever been
+					// linked to this ticket key, so upgrading never spawns duplicate
+					// open tasks for already-closed historical tickets.
+					if taskID == "" && len(found) == 0 && autoCreate {
 						id := taskid.New()
 						if _, err := add(id, event.TaskCreatedData{Title: tk.Title()}); err != nil {
 							return nil, 0, err
@@ -624,9 +679,12 @@ func (r *Runner) backfillBranchSegments(
 						taskID, via = id, event.ViaTicket
 					}
 				}
+				if coveredByDetach && lastTaskBeforeDetach != "" && taskID == lastTaskBeforeDetach {
+					taskID, via = "", ""
+				}
 			}
 		}
-		if taskID == "" && repo != "" {
+		if taskID == "" && !coveredByDetach && repo != "" {
 			if c, ok, err := r.index.LatestOpenTaskByBranch(ctx, repo, bc.Branch); err != nil {
 				return nil, 0, err
 			} else if ok {
@@ -634,24 +692,6 @@ func (r *Runner) backfillBranchSegments(
 			}
 		}
 		if taskID == "" {
-			continue
-		}
-
-		// Idempotency: skip if a boundary already exists at this exact
-		// effective_ms or if the active boundary at atMs is already on taskID.
-		bs := *boundaries
-		skip := false
-		var covering *index.SegmentBoundary
-		for i := range bs {
-			if bs[i].EffectiveMs == atMs {
-				skip = true
-				break
-			}
-			if bs[i].EffectiveMs <= atMs {
-				covering = &bs[i]
-			}
-		}
-		if skip {
 			continue
 		}
 		if covering != nil && !covering.Detached && segTask[covering.ID] == taskID {

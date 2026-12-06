@@ -185,3 +185,104 @@ func TestPRHeadAnchorLookupAndLWW(t *testing.T) {
 		t.Fatalf("LatestOpenTaskByPRHead(merged) = %v, %v; want false", ok, err)
 	}
 }
+
+func TestBackdatedDetachNotAdoptedByEarlierRetroactiveSegment(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	s := initTestStore(t, ctx, home, "laptop")
+	ix, err := Open(ctx, Path(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	taskX := taskid.New()
+	t10 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t1030 := time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)
+
+	appendEv := func(task string, p event.Payload) event.Event {
+		t.Helper()
+		var out event.Event
+		_, err := s.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+			e, err := event.New(clock, p.EventType(), task, p)
+			out = e
+			return []event.Event{e}, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ix.Sync(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	appendEv(taskX, event.TaskCreatedData{Title: "Task X"})
+	appendEv("", event.ThreadSeenData{Harness: event.HarnessClaude, Session: "s-retro", Cwd: "/work/app", StartedAt: t10})
+	// Retroactive segment written at wall time (now, > t1030).
+	appendEv(taskX, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "s-retro", Retroactive: true, Via: event.ViaExplicit})
+	// Later, user backdates a detach at 10:30 (written AFTER the retroactive segment).
+	det := appendEv("", event.SegmentDetachedData{Harness: event.HarnessClaude, Session: "s-retro", At: &t1030})
+	appendEv("", event.UsageReportedData{
+		Harness: event.HarnessClaude, Session: "s-retro", Segment: det.ID, Model: "claude-opus-5-5",
+		Input: 300, Output: 100,
+	})
+
+	// Usage keyed to the backdated detach must stay ad-hoc (NOT adopted back into taskX).
+	rows, err := ix.UsageRows(ctx, UsageFilter{Harness: event.HarnessClaude, Session: "s-retro"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Task != "" || !rows[0].AdHoc || rows[0].Input != 300 {
+		t.Fatalf("UsageRows = %+v; want 1 ad-hoc row with Task==\"\", Input=300", rows)
+	}
+}
+
+func TestBackdatedSplitDoesNotDemoteLaterBranch(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	s := initTestStore(t, ctx, home, "laptop")
+	ix, err := Open(ctx, Path(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	repo := "github.com/acme/app"
+	taskA := taskid.New()
+	taskB := taskid.New()
+	taskC := taskid.New()
+	t10 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t1005 := time.Date(2026, 12, 1, 10, 5, 0, 0, time.UTC)
+
+	appendEv := func(task string, p event.Payload) {
+		t.Helper()
+		_, err := s.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+			e, err := event.New(clock, p.EventType(), task, p)
+			return []event.Event{e}, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ix.Sync(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	appendEv(taskA, event.TaskCreatedData{Title: "Task A"})
+	appendEv(taskB, event.TaskCreatedData{Title: "Task B"})
+	appendEv(taskC, event.TaskCreatedData{Title: "Task C"})
+	appendEv("", event.ThreadSeenData{Harness: event.HarnessClaude, Session: "s-move", Cwd: "/work/app", StartedAt: t10, Repo: repo, Branch: "branch-a"})
+	appendEv(taskA, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "s-move", Via: event.ViaExplicit})
+	appendEv("", event.ThreadSeenData{Harness: event.HarnessClaude, Session: "s-move", Cwd: "/work/app", StartedAt: t10, Repo: repo, Branch: "branch-b"})
+	appendEv(taskB, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "s-move", Via: event.ViaExplicit})
+
+	// Backdate a split to t1005 (before branch-b was ever checked out) for taskC.
+	appendEv(taskC, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "s-move", Via: event.ViaExplicit, At: &t1005})
+
+	// branch-b must still resolve to taskB (NOT demoted to shared).
+	cand, ok, err := ix.LatestOpenTaskByBranch(ctx, repo, "branch-b")
+	if err != nil || !ok || cand.ID != taskB {
+		t.Fatalf("LatestOpenTaskByBranch(branch-b) = %+v, %v, %v; want %s", cand, ok, err, taskB)
+	}
+}

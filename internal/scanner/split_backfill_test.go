@@ -244,6 +244,7 @@ func TestClaudeGitBranchTimelineBackfill(t *testing.T) {
 	runner.Config = &config.Config{
 		Tickets: config.Tickets{Prefixes: map[string]string{"BLA": "linear"}},
 	}
+	runner.BackfillBranches = true
 	res, err := runner.Run(ctx, []scanner.Source{claude.Source{}}, scanner.Options{Roots: []string{root}})
 	if err != nil {
 		t.Fatal(err)
@@ -277,5 +278,130 @@ func TestClaudeGitBranchTimelineBackfill(t *testing.T) {
 	}
 	if resFull.Events != 0 {
 		t.Fatalf("idempotent full rescan wrote %d events; want 0", resFull.Events)
+	}
+}
+
+func TestZeroDeltaSplitClearsSplitPending(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	s := initTestStore(t, ctx, home, "laptop")
+	ix, err := index.Open(ctx, index.Path(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 1, 10, 5, 0, 0, time.UTC)
+	t3 := time.Date(2026, 12, 1, 10, 15, 0, 0, time.UTC) // after last assistant usage
+
+	root := t.TempDir()
+	writeClaudeTranscript(t, root, "sess-zero", []map[string]any{
+		{
+			"type": "user", "sessionId": "sess-zero", "uuid": "u1",
+			"timestamp": t1.Format(time.RFC3339), "cwd": "/work/app", "gitBranch": "main",
+			"message": map[string]any{"content": "work"},
+		},
+		{
+			"type": "assistant", "sessionId": "sess-zero", "uuid": "a1", "requestId": "r1",
+			"timestamp": t2.Format(time.RFC3339), "cwd": "/work/app", "gitBranch": "main",
+			"message": map[string]any{
+				"id": "m1", "model": "claude-opus-5-5",
+				"usage": map[string]any{"input_tokens": 100, "output_tokens": 50},
+			},
+		},
+	})
+
+	taskA, taskB := taskid.New(), taskid.New()
+	_, err = s.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+		e1, _ := event.New(clock, event.TaskCreated, taskA, event.TaskCreatedData{Title: "A"})
+		e2, _ := event.New(clock, event.TaskCreated, taskB, event.TaskCreatedData{Title: "B"})
+		e3, _ := event.New(clock, event.SegmentStarted, taskA, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "sess-zero", Via: event.ViaExplicit, At: &t1})
+		return []event.Event{e1, e2, e3}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runner := scanner.NewRunner(s, ix, home)
+	if _, err := runner.Run(ctx, []scanner.Source{claude.Source{}}, scanner.Options{Roots: []string{root}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Split at t3 (after all usage points -> zero usage moves).
+	_, err = s.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+		e, err := event.New(clock, event.SegmentStarted, taskB, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "sess-zero", Via: event.ViaExplicit, At: &t3})
+		return []event.Event{e}, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ix.Sync(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := ix.ThreadSplitPending(ctx, event.HarnessClaude, "sess-zero"); !pending {
+		t.Fatalf("expected split_pending=true before rescan")
+	}
+
+	// Next scan detects segments_hash mismatch, emits refresh usage.reported, and clears split_pending!
+	if _, err := runner.Run(ctx, []scanner.Source{claude.Source{}}, scanner.Options{Roots: []string{root}}); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := ix.ThreadSplitPending(ctx, event.HarnessClaude, "sess-zero"); pending {
+		t.Fatalf("split_pending stayed true after zero-delta rescan")
+	}
+	// Subsequent full scan writes 0 events (idempotent).
+	resAgain, err := runner.Run(ctx, []scanner.Source{claude.Source{}}, scanner.Options{Roots: []string{root}, Full: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resAgain.Events != 0 {
+		t.Fatalf("subsequent scan wrote %d events; want 0", resAgain.Events)
+	}
+}
+
+func TestBackfillSkipsClosedTicketsAndRespectsBackfillFlag(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	s := initTestStore(t, ctx, home, "laptop")
+	ix, err := index.Open(ctx, index.Path(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	// Pre-create a CLOSED task linked to BLA-999.
+	closedID := taskid.New()
+	_, err = s.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+		e1, _ := event.New(clock, event.TaskCreated, closedID, event.TaskCreatedData{Title: "Old closed ticket"})
+		e2, _ := event.New(clock, event.TicketLinked, closedID, event.TicketLinkedData{Provider: "linear", Key: "BLA-999"})
+		e3, _ := event.New(clock, event.TaskClosed, closedID, nil)
+		return []event.Event{e1, e2, e3}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t1 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 1, 9, 5, 0, 0, time.UTC)
+	root := t.TempDir()
+	writeClaudeTranscript(t, root, "sess-closed", []map[string]any{
+		{"type": "user", "sessionId": "sess-closed", "uuid": "u1", "timestamp": t1.Format(time.RFC3339), "cwd": "/work/app", "gitBranch": "main", "message": map[string]any{"content": "a"}},
+		{"type": "user", "sessionId": "sess-closed", "uuid": "u2", "timestamp": t2.Format(time.RFC3339), "cwd": "/work/app", "gitBranch": "feat/bla-999-old", "message": map[string]any{"content": "b"}},
+	})
+
+	runner := scanner.NewRunner(s, ix, home)
+	runner.Config = &config.Config{Tickets: config.Tickets{Prefixes: map[string]string{"BLA": "linear"}}}
+	runner.BackfillBranches = true
+	res, err := runner.Run(ctx, []scanner.Source{claude.Source{}}, scanner.Options{Roots: []string{root}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Sources[0].SegmentsStarted != 0 {
+		t.Fatalf("SegmentsStarted = %d; want 0 (must not auto-create duplicate for closed ticket)", res.Sources[0].SegmentsStarted)
+	}
+	tasks, _ := ix.TasksWithTicket(ctx, "linear", "BLA-999")
+	if len(tasks) != 1 || tasks[0].ID != closedID {
+		t.Fatalf("TasksWithTicket(BLA-999) = %+v; want only closed task %s", tasks, closedID)
 	}
 }

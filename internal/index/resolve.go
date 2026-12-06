@@ -192,10 +192,17 @@ func (ix *Index) LatestOpenTaskByBranch(ctx context.Context, repo, branch string
 		FROM thread_branches tb
 		JOIN effective_segments s ON s.harness = tb.harness AND s.session = tb.session
 		WHERE tb.repo = ?1 AND tb.branch = ?2 AND s.task <> ''
-			AND tb.hlc = coalesce(
-				(SELECT MAX(x.hlc) FROM thread_branches x WHERE x.harness = s.harness AND x.session = s.session AND x.hlc <= s.hlc),
-				(SELECT MIN(x.hlc) FROM thread_branches x WHERE x.harness = s.harness AND x.session = s.session)
-			)`, repo, branch).Scan(&distinctTasks)
+			AND tb.hlc = CASE
+				WHEN s.at <> '' THEN (
+					SELECT MAX(x.hlc) FROM thread_branches x
+					WHERE x.harness = s.harness AND x.session = s.session
+						AND x.hlc <= printf('%013d.99999.', s.effective_ms)
+				)
+				ELSE coalesce(
+					(SELECT MAX(x.hlc) FROM thread_branches x WHERE x.harness = s.harness AND x.session = s.session AND x.hlc <= s.hlc),
+					(SELECT MIN(x.hlc) FROM thread_branches x WHERE x.harness = s.harness AND x.session = s.session)
+				)
+			END`, repo, branch).Scan(&distinctTasks)
 	if err != nil {
 		return Candidate{}, false, wrap("task by branch", err)
 	}

@@ -326,6 +326,7 @@ LEFT JOIN effective_segments s ON s.id = CASE
 	WHEN EXISTS (SELECT 1 FROM segment_detaches d WHERE d.id = u.segment_id) THEN (
 		SELECT r.id FROM effective_segments r
 		WHERE r.harness = u.harness AND r.session = u.session AND r.retroactive = 1
+			AND r.hlc > (SELECT d.hlc FROM segment_detaches d WHERE d.id = u.segment_id)
 			AND (
 				r.effective_ms > (SELECT d.effective_ms FROM segment_detaches d WHERE d.id = u.segment_id)
 				OR (
