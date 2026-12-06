@@ -415,3 +415,107 @@ func TestResumeCommand(t *testing.T) {
 		t.Error("ResumeCommand of an unknown harness succeeded")
 	}
 }
+
+func TestRetroactiveFirstSegmentMCP(t *testing.T) {
+	home := newHome(t, device)
+	usd := func(v float64) *float64 { return &v }
+	appendRaw(t, home,
+		seen(t, "claude", "s-start", "/w"),
+		ev(t, "", event.UsageReportedData{
+			Harness: "claude", Session: "s-start", Segment: "", Model: "claude-sonnet-4-5",
+			Input: 2000, Output: 400, RuntimeMs: 4000, CostUSD: usd(1.50),
+		}),
+		seen(t, "claude", "s-switch", "/w"),
+		ev(t, "", event.UsageReportedData{
+			Harness: "claude", Session: "s-switch", Segment: "", Model: "claude-sonnet-4-5",
+			Input: 900, Output: 100, RuntimeMs: 2000, CostUSD: usd(0.80),
+		}),
+		seen(t, "claude", "s-detached", "/w"),
+		ev(t, "", event.UsageReportedData{
+			Harness: "claude", Session: "s-detached", Segment: "", Model: "claude-sonnet-4-5",
+			Input: 500, Output: 50, RuntimeMs: 1000, CostUSD: usd(0.45),
+		}),
+		ev(t, "", event.SegmentDetachedData{Harness: "claude", Session: "s-detached"}),
+	)
+	cs := connect(t, home)
+
+	// 1. start_task on untasked thread claims pre-segment usage retroactively.
+	var taskA startOut
+	mustCall(t, cs, "start_task", map[string]any{"title": "Task A", "session": "s-start"}, &taskA)
+	if !taskA.SegmentStarted {
+		t.Fatalf("start_task = %+v", taskA)
+	}
+	var shownA ShowTaskOutput
+	mustCall(t, cs, "show_task", map[string]any{"task": taskA.ID}, &shownA)
+	if shownA.Cost.Input != 2000 || shownA.Cost.CostUSD == nil || *shownA.Cost.CostUSD != 1.50 {
+		t.Errorf("show_task A cost = %+v, want input=2000 cost=$1.50", shownA.Cost)
+	}
+
+	// 2. switch_task on untasked thread claims pre-segment usage retroactively.
+	var taskB startOut
+	mustCall(t, cs, "start_task", map[string]any{"title": "Task B"}, &taskB)
+	var sw SwitchTaskOutput
+	mustCall(t, cs, "switch_task", map[string]any{"task": taskB.ID, "session": "s-switch"}, &sw)
+	if !sw.Switched || sw.Previous != nil {
+		t.Fatalf("switch_task B = %+v", sw)
+	}
+	var shownB ShowTaskOutput
+	mustCall(t, cs, "show_task", map[string]any{"task": taskB.ID}, &shownB)
+	if shownB.Cost.Input != 900 || shownB.Cost.CostUSD == nil || *shownB.Cost.CostUSD != 0.80 {
+		t.Errorf("show_task B cost = %+v, want input=900 cost=$0.80", shownB.Cost)
+	}
+
+	// 3. Switching s-switch to task C is non-retroactive; task B keeps its usage.
+	var taskC startOut
+	mustCall(t, cs, "start_task", map[string]any{"title": "Task C"}, &taskC)
+	mustCall(t, cs, "switch_task", map[string]any{"task": taskC.ID, "session": "s-switch"}, &sw)
+	if !sw.Switched || sw.Previous == nil || sw.Previous.ID != taskB.ID {
+		t.Fatalf("switch_task C = %+v", sw)
+	}
+	var shownC ShowTaskOutput
+	mustCall(t, cs, "show_task", map[string]any{"task": taskC.ID}, &shownC)
+	if shownC.Cost.Input != 0 || shownC.Cost.CostUSD != nil {
+		t.Errorf("show_task C cost = %+v, want 0", shownC.Cost)
+	}
+
+	// 4. Explicitly detached thread calling start_task is non-retroactive.
+	var taskD startOut
+	mustCall(t, cs, "start_task", map[string]any{"title": "Task D", "session": "s-detached"}, &taskD)
+	if !taskD.SegmentStarted {
+		t.Fatalf("start_task D = %+v", taskD)
+	}
+	var shownD ShowTaskOutput
+	mustCall(t, cs, "show_task", map[string]any{"task": taskD.ID}, &shownD)
+	if shownD.Cost.Input != 0 || shownD.Cost.CostUSD != nil {
+		t.Errorf("show_task D cost = %+v, want 0 (detached usage must stay ad-hoc)", shownD.Cost)
+	}
+
+	// Verify segment flags in the index directly.
+	ix, err := index.Open(context.Background(), index.Path(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	for _, tc := range []struct {
+		session string
+		want    []bool
+	}{
+		{"s-start", []bool{true}},
+		{"s-switch", []bool{true, false}},
+		{"s-detached", []bool{false}},
+	} {
+		segs, err := ix.ThreadSegments(context.Background(), "claude", tc.session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(segs) != len(tc.want) {
+			t.Fatalf("%s: got %d segments, want %d", tc.session, len(segs), len(tc.want))
+		}
+		for i, seg := range segs {
+			if seg.Retroactive != tc.want[i] || seg.Via != event.ViaExplicit {
+				t.Errorf("%s seg[%d] = {retroactive:%v via:%q}, want {retroactive:%v via:%q}",
+					tc.session, i, seg.Retroactive, seg.Via, tc.want[i], event.ViaExplicit)
+			}
+		}
+	}
+}

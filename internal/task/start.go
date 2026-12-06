@@ -188,9 +188,11 @@ type SwitchResult struct {
 }
 
 // Switch moves the thread onto the open task ref names (as Find reads it)
-// with a segment.started, under the store lock, so its usage from now on
-// counts toward that task. The thread must be in the log. A thread on the
-// task already is left as it is.
+// with a segment.started, under the store lock, so its usage counts toward
+// that task. When the thread has never had a segment and is not explicitly
+// detached, the segment is retroactive so it claims earlier unattached usage
+// (ADR 0036). The thread must be in the log. A thread on the task already is
+// left as it is.
 func (s *Service) Switch(ctx context.Context, ref string, th ThreadRef) (SwitchResult, error) {
 	var res SwitchResult
 	_, err := s.store.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
@@ -258,12 +260,24 @@ func (s *Service) checkThread(ctx context.Context, th ThreadRef) error {
 
 // segmentEvent adds a segment.started moving th onto task, unless its
 // latest segment is on task already; started says whether it did.
+// When the thread has never had a segment and is not explicitly detached,
+// the segment is retroactive so it claims earlier unattached usage
+// (ADR 0036).
 func (s *Service) segmentEvent(ctx context.Context, task string, th ThreadRef, add func(string, event.Payload) error) (started bool, err error) {
-	cur, on, err := s.index.SessionCurrentTask(ctx, th.Harness, th.Session)
-	if err != nil || (on && cur.ID == task) {
+	st, err := s.index.SessionState(ctx, th.Harness, th.Session)
+	if err != nil || (st.HasTask && st.Task.ID == task) {
 		return false, err
 	}
-	return true, add(task, event.SegmentStartedData{Harness: th.Harness, Session: th.Session, Via: event.ViaExplicit})
+	segs, err := s.index.ThreadSegments(ctx, th.Harness, th.Session)
+	if err != nil {
+		return false, err
+	}
+	return true, add(task, event.SegmentStartedData{
+		Harness:     th.Harness,
+		Session:     th.Session,
+		Retroactive: len(segs) == 0 && !st.Detached,
+		Via:         event.ViaExplicit,
+	})
 }
 
 // SessionThreads returns the threads in the log with the session id, one
