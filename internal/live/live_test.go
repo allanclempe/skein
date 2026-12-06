@@ -73,8 +73,9 @@ func TestDeriveState(t *testing.T) {
 		t.Errorf("recent transcript = %q, want working", got)
 	}
 
-	// NeedsYou wins over transcript mtime while process is alive.
+	// NeedsYou holds while the notification is newer than the transcript.
 	s.State = StateNeedsYou
+	s.UpdatedAt = now.Add(-5 * time.Second)
 	if got := DeriveState(s, now, alive); got != StateNeedsYou {
 		t.Errorf("needs_you = %q, want needs_you", got)
 	}
@@ -90,6 +91,7 @@ func TestDeriveState(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.State = StateWorking
+	s.UpdatedAt = old
 	if got := DeriveState(s, now, alive); got != StateWaiting {
 		t.Errorf("stale working = %q, want waiting", got)
 	}
@@ -182,5 +184,65 @@ func TestFocusHint(t *testing.T) {
 	}
 	if got := FocusHint(State{PID: 42}); got != "pid 42" {
 		t.Errorf("pid = %q", got)
+	}
+}
+
+func TestDeriveStateTransitionsAndNoPID(t *testing.T) {
+	dir := t.TempDir()
+	tp := filepath.Join(dir, "transcript.jsonl")
+	if err := os.WriteFile(tp, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	alive := func(int, uint64) bool { return true }
+
+	// Stop sets StateWaiting with UpdatedAt AFTER transcript mtime -> stays waiting.
+	tBefore := now.Add(-2 * time.Second)
+	_ = os.Chtimes(tp, tBefore, tBefore)
+	st := State{PID: 100, State: StateWaiting, UpdatedAt: now.Add(-1 * time.Second), TranscriptPath: tp}
+	if got := DeriveState(st, now, alive); got != StateWaiting {
+		t.Errorf("after Stop with older transcript mtime: got %q, want waiting", got)
+	}
+
+	// Notification sets StateNeedsYou, then user approves and transcript updates after UpdatedAt -> working.
+	tAfter := now.Add(-1 * time.Second)
+	_ = os.Chtimes(tp, tAfter, tAfter)
+	st = State{PID: 100, State: StateNeedsYou, UpdatedAt: now.Add(-5 * time.Second), TranscriptPath: tp}
+	if got := DeriveState(st, now, alive); got != StateWorking {
+		t.Errorf("after NeedsYou unblocked by newer transcript: got %q, want working", got)
+	}
+
+	// PID == 0 (Windows fallback) uses StaleNoPIDWindow.
+	freshNoPID := State{PID: 0, State: StateWorking, UpdatedAt: now.Add(-5 * time.Second)}
+	if got := DeriveState(freshNoPID, now, func(int, uint64) bool { return false }); got != StateWorking {
+		t.Errorf("fresh PID=0: got %q, want working", got)
+	}
+	staleNoPID := State{PID: 0, State: StateWaiting, UpdatedAt: now.Add(-StaleNoPIDWindow - time.Second)}
+	if got := DeriveState(staleNoPID, now, func(int, uint64) bool { return false }); got != StateEnded {
+		t.Errorf("stale PID=0: got %q, want ended", got)
+	}
+}
+
+func TestPruneEnded(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	oldTime := now.Add(-PruneEndedAfter - time.Hour)
+	old := State{Harness: "claude", Session: "old-ended", State: StateEnded, UpdatedAt: oldTime}
+	if err := Write(dir, old); err != nil {
+		t.Fatal(err)
+	}
+	p := FilePath(dir, "claude", "old-ended")
+	_ = os.Chtimes(p, oldTime, oldTime)
+
+	// Writing a new live file prunes the >7d ended file.
+	fresh := State{Harness: "claude", Session: "fresh", State: StateWorking, UpdatedAt: now}
+	if err := Write(dir, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Errorf("expected old ended file %s to be pruned, err=%v", p, err)
+	}
+	if _, err := os.Stat(FilePath(dir, "claude", "fresh")); err != nil {
+		t.Errorf("fresh file should remain: %v", err)
 	}
 }

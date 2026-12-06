@@ -2,11 +2,11 @@
 
 package live
 
-import "os"
-
-// DetectHarnessProc returns the parent PID on Windows.
+// DetectHarnessProc returns an empty ProcInfo on Windows so DeriveState
+// degrades to StaleNoPIDWindow (ADR 0034) instead of checking an unsupported
+// PID liveness probe.
 func DetectHarnessProc() ProcInfo {
-	return ProcInfo{PID: os.Getppid()}
+	return ProcInfo{}
 }
 
 // IsAlive falls back to false on Windows where /proc and POSIX signals are absent.

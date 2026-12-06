@@ -45,6 +45,11 @@ const ActiveWindow = 30 * time.Second
 // alive before degrading to StateEnded.
 const StaleNoPIDWindow = 10 * time.Minute
 
+// PruneEndedAfter is how long explicitly ended live files are retained
+// before Write prunes them from LiveDir (relevant when XDG_RUNTIME_DIR
+// is unset and files live under <home>/live).
+const PruneEndedAfter = 7 * 24 * time.Hour
+
 // MaxPromptSnippetRunes caps the redacted last-prompt snippet stored in a
 // live file.
 const MaxPromptSnippetRunes = 120
@@ -200,7 +205,42 @@ func Write(dir string, s State) error {
 		os.Remove(name)
 		return fmt.Errorf("rename live state: %w", err)
 	}
+	pruneEnded(dir, time.Now().UTC(), PruneEndedAfter)
 	return nil
+}
+
+// pruneEnded removes explicitly ended runtime files whose UpdatedAt is older
+// than maxAge. Errors are ignored because pruning is best-effort housekeeping.
+func pruneEnded(dir string, now time.Time, maxAge time.Duration) {
+	if maxAge <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := now.Add(-maxAge)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var s State
+		if json.Unmarshal(data, &s) != nil {
+			continue
+		}
+		if s.State == StateEnded && !s.UpdatedAt.IsZero() && s.UpdatedAt.Before(cutoff) {
+			_ = os.Remove(p)
+		}
+	}
 }
 
 // Update reads any existing state for (harness, session), applies fn, and
@@ -257,20 +297,37 @@ func DeriveState(s State, now time.Time, alive func(pid int, startTicks uint64) 
 	} else if !s.UpdatedAt.IsZero() && now.Sub(s.UpdatedAt) > StaleNoPIDWindow {
 		return StateEnded
 	}
-	if s.State == StateNeedsYou {
-		return StateNeedsYou
-	}
+	var transcriptMod time.Time
 	if s.TranscriptPath != "" {
 		if info, err := os.Stat(s.TranscriptPath); err == nil {
-			if d := now.Sub(info.ModTime()); d >= 0 && d <= ActiveWindow {
+			transcriptMod = info.ModTime()
+		}
+	}
+	transcriptRecent := !transcriptMod.IsZero() && now.Sub(transcriptMod) >= 0 && now.Sub(transcriptMod) <= ActiveWindow
+
+	if s.State == StateNeedsYou {
+		// If the transcript was written after the notification fired, the
+		// user has unblocked the prompt and the agent is working again.
+		if transcriptRecent && (s.UpdatedAt.IsZero() || transcriptMod.After(s.UpdatedAt)) {
+			return StateWorking
+		}
+		return StateNeedsYou
+	}
+	if s.State == StateWorking {
+		if transcriptRecent {
+			return StateWorking
+		}
+		if !s.UpdatedAt.IsZero() {
+			if d := now.Sub(s.UpdatedAt); d >= 0 && d <= ActiveWindow {
 				return StateWorking
 			}
 		}
+		return StateWaiting
 	}
-	if s.State == StateWorking && !s.UpdatedAt.IsZero() {
-		if d := now.Sub(s.UpdatedAt); d >= 0 && d <= ActiveWindow {
-			return StateWorking
-		}
+	// For StateWaiting (e.g. after Stop) or unknown states, only flip back to
+	// working if the transcript was written strictly after UpdatedAt.
+	if transcriptRecent && (s.UpdatedAt.IsZero() || transcriptMod.After(s.UpdatedAt)) {
+		return StateWorking
 	}
 	return StateWaiting
 }

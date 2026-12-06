@@ -45,9 +45,59 @@ type StatusLine struct {
 	Text string `json:"text"`
 }
 
+// SummaryStatusLine computes the aggregate live-session statusline directly
+// from live runtime files without opening SQLite or reading stdin.
+func SummaryStatusLine(liveDir string, nowFn func() time.Time, isAlive func(pid int, startTicks uint64) bool) (StatusLine, error) {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
+	states, err := live.List(liveDir)
+	if err != nil {
+		return StatusLine{}, err
+	}
+	var out StatusLine
+	alive := 0
+	for _, st := range states {
+		ds := live.DeriveState(st, now, isAlive)
+		if ds == live.StateEnded {
+			continue
+		}
+		alive++
+		switch ds {
+		case live.StateWorking:
+			out.Working++
+		case live.StateNeedsYou:
+			out.NeedsYou++
+		case live.StateWaiting:
+			out.Waiting++
+		}
+	}
+	out.Found = alive > 0
+	var parts []string
+	if out.NeedsYou > 0 {
+		parts = append(parts, fmt.Sprintf("%d needs you", out.NeedsYou))
+	}
+	if out.Working > 0 {
+		parts = append(parts, fmt.Sprintf("%d working", out.Working))
+	}
+	if out.Waiting > 0 {
+		parts = append(parts, fmt.Sprintf("%d waiting", out.Waiting))
+	}
+	if len(parts) == 0 {
+		out.Text = "0 live"
+	} else {
+		out.Text = strings.Join(parts, " · ")
+	}
+	return out, nil
+}
+
 // StatusLine reads live runtime files and the local SQLite index WITHOUT
 // syncing the event log, keeping latency well under 10 ms (ADR 0034).
 func (s *Service) StatusLine(ctx context.Context, opts StatusLineOptions) (StatusLine, error) {
+	if opts.SummaryMode {
+		return SummaryStatusLine(opts.LiveDir, opts.Now, opts.IsAlive)
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -74,37 +124,6 @@ func (s *Service) StatusLine(ctx context.Context, opts StatusLineOptions) (Statu
 		if ck := firstNonEmpty(st.Worktree, st.Cwd); ck != "" {
 			checkoutCount[ck]++
 		}
-	}
-
-	if opts.SummaryMode {
-		var out StatusLine
-		for _, a := range aliveItems {
-			switch a.state {
-			case live.StateWorking:
-				out.Working++
-			case live.StateNeedsYou:
-				out.NeedsYou++
-			case live.StateWaiting:
-				out.Waiting++
-			}
-		}
-		out.Found = len(aliveItems) > 0
-		var parts []string
-		if out.NeedsYou > 0 {
-			parts = append(parts, fmt.Sprintf("%d needs you", out.NeedsYou))
-		}
-		if out.Working > 0 {
-			parts = append(parts, fmt.Sprintf("%d working", out.Working))
-		}
-		if out.Waiting > 0 {
-			parts = append(parts, fmt.Sprintf("%d waiting", out.Waiting))
-		}
-		if len(parts) == 0 {
-			out.Text = "0 live"
-		} else {
-			out.Text = strings.Join(parts, " · ")
-		}
-		return out, nil
 	}
 
 	// Pick the matching session: explicit session id > tmux pane > cwd.

@@ -37,6 +37,23 @@ skein init so status bars never display errors.`,
 			if err != nil {
 				return nil
 			}
+			so.LiveDir = live.Dir(home)
+			if so.SummaryMode {
+				// Summary mode only inspects live runtime files: never block on
+				// stdin or open SQLite/price tables.
+				sl, err := task.SummaryStatusLine(so.LiveDir, nil, nil)
+				if err != nil {
+					return nil
+				}
+				if asJSON {
+					return writeJSON(cmd.OutOrStdout(), sl)
+				}
+				if sl.Text != "" {
+					_, err = fmt.Fprintln(cmd.OutOrStdout(), sl.Text)
+					return err
+				}
+				return nil
+			}
 			cfg, err := config.Load(home)
 			if err != nil {
 				if asJSON {
@@ -57,10 +74,9 @@ skein init so status bars never display errors.`,
 			if so.TmuxPane == "" {
 				so.TmuxPane = strings.TrimSpace(os.Getenv("TMUX_PANE"))
 			}
-			if so.Cwd == "" && !so.SummaryMode {
+			if so.Cwd == "" {
 				so.Cwd, _ = os.Getwd()
 			}
-			so.LiveDir = live.Dir(home)
 
 			d, err := openData(cmd.Context(), opts)
 			if err != nil {

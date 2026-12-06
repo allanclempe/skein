@@ -137,6 +137,26 @@ func (s *Service) PS(ctx context.Context, opts PSOptions) (PSReport, error) {
 		return PSReport{}, err
 	}
 	threadCosts := sumBy(usageRows, threadKey)
+	lastUsage, err := s.index.ThreadLastUsage(ctx)
+	if err != nil {
+		return PSReport{}, err
+	}
+
+	// Precompute derived liveness and unfiltered shared-checkout counts so
+	// filters (--harness/--repo/--branch) never hide a real checkout collision.
+	derivedState := make(map[index.ThreadKey]live.TurnState, len(liveByKey))
+	checkoutLive := map[string]int{}
+	for k, ls := range liveByKey {
+		st := live.DeriveState(ls, now, opts.IsAlive)
+		derivedState[k] = st
+		if st != live.StateEnded {
+			th := threadByKey[k]
+			ck := firstNonEmpty(firstNonEmpty(ls.Worktree, th.Worktree), firstNonEmpty(ls.Cwd, th.Cwd))
+			if ck != "" {
+				checkoutLive[ck]++
+			}
+		}
+	}
 
 	// Union keys from index threads and live runtime files.
 	keys := make(map[index.ThreadKey]struct{}, len(threadByKey)+len(liveByKey))
@@ -152,15 +172,15 @@ func (s *Service) PS(ctx context.Context, opts PSOptions) (PSReport, error) {
 	for k := range keys {
 		th, hasThread := threadByKey[k]
 		ls, hasLive := liveByKey[k]
-		if hasThread && th.Dismissed && !opts.IncludeDismissed && !hasLive {
-			continue
-		}
 
 		state := live.StateEnded
 		if hasLive {
-			state = live.DeriveState(ls, now, opts.IsAlive)
+			state = derivedState[k]
 		}
 		isLive := state != live.StateEnded
+		if hasThread && th.Dismissed && !opts.IncludeDismissed && !isLive {
+			continue
+		}
 		if opts.LiveOnly && !isLive {
 			continue
 		}
@@ -201,6 +221,10 @@ func (s *Service) PS(ctx context.Context, opts PSOptions) (PSReport, error) {
 		}
 		if startedAt != nil && (lastAt == nil || startedAt.After(*lastAt)) {
 			t := *startedAt
+			lastAt = &t
+		}
+		if ut, ok := lastUsage[k]; ok && !ut.IsZero() && (lastAt == nil || ut.After(*lastAt)) {
+			t := ut
 			lastAt = &t
 		}
 
@@ -274,33 +298,22 @@ func (s *Service) PS(ctx context.Context, opts PSOptions) (PSReport, error) {
 		sessions = append(sessions, ps)
 	}
 
-	// Detect shared-checkout collisions among live sessions.
-	checkoutLive := map[string]int{}
+	// Count visible live sessions and flag shared-checkout collisions using
+	// the unfiltered checkoutLive map computed before --harness/--repo/--branch.
 	liveCount := 0
-	for _, ps := range sessions {
-		if !ps.Live {
+	collidingCheckouts := map[string]struct{}{}
+	for i := range sessions {
+		if !sessions[i].Live {
 			continue
 		}
 		liveCount++
-		ck := firstNonEmpty(ps.Worktree, ps.Cwd)
-		if ck != "" {
-			checkoutLive[ck]++
+		ck := firstNonEmpty(sessions[i].Worktree, sessions[i].Cwd)
+		if ck != "" && checkoutLive[ck] > 1 {
+			sessions[i].SharedCheckout = true
+			collidingCheckouts[ck] = struct{}{}
 		}
 	}
-	collisions := 0
-	for _, n := range checkoutLive {
-		if n > 1 {
-			collisions++
-		}
-	}
-	for i := range sessions {
-		if sessions[i].Live {
-			ck := firstNonEmpty(sessions[i].Worktree, sessions[i].Cwd)
-			if ck != "" && checkoutLive[ck] > 1 {
-				sessions[i].SharedCheckout = true
-			}
-		}
-	}
+	collisions := len(collidingCheckouts)
 
 	slices.SortFunc(sessions, comparePSSessions)
 

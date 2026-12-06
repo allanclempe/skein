@@ -550,7 +550,7 @@ func (c *Capture) SessionStart(ctx context.Context, in HookInput) (HookOutput, e
 			s.TaskID = report.Task.ID
 			s.TaskShortID = report.Task.ShortID
 			s.TaskTitle = report.Task.Title
-		} else {
+		} else if err == nil {
 			s.TaskID, s.TaskShortID, s.TaskTitle = "", "", ""
 		}
 	})
@@ -673,10 +673,13 @@ func (c *Capture) Notification(_ context.Context, in HookInput) (HookOutput, err
 	}
 	c.updateLive(in, func(s *live.State) {
 		s.Notification = in.NotificationType
-		if in.NotificationType == "idle_prompt" {
-			s.State = live.StateWaiting
-		} else {
+		switch in.NotificationType {
+		case "permission_prompt", "elicitation_dialog", "":
 			s.State = live.StateNeedsYou
+		case "idle_prompt":
+			s.State = live.StateWaiting
+		default:
+			// Informational notifications (e.g. auth_success) leave state as-is.
 		}
 	})
 	return HookOutput{}, nil
