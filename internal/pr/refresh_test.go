@@ -387,6 +387,30 @@ func TestRefreshLinkedByNumberAndScope(t *testing.T) {
 	}
 }
 
+func TestRefreshRecordsPRHeadBranch(t *testing.T) {
+	fakeGH(t, "fake-gh-token")
+	d, m := newData(t), newMock(t)
+	id := d.task("Head branch anchor", "s1", repo, "feat-head", "")
+	m.add(99, "feat-head", "open", false)
+
+	res := d.refresh(m.provider(), Options{})
+	if len(res.Linked) != 1 || len(res.Refreshed) != 1 {
+		t.Fatalf("refresh = %+v; want 1 linked, 1 refreshed", res)
+	}
+	pr, ok, err := d.ix.PullRequest(context.Background(), "github", repo, 99)
+	if err != nil || !ok || pr.Head != "feat-head" {
+		t.Fatalf("PullRequest = %+v, %v, %v; want Head=feat-head", pr, ok, err)
+	}
+	cand, ok, err := d.ix.LatestOpenTaskByPRHead(context.Background(), repo, "feat-head")
+	if err != nil || !ok || cand.ID != id {
+		t.Fatalf("LatestOpenTaskByPRHead = %+v, %v, %v; want %s", cand, ok, err, id)
+	}
+	// Second refresh with unchanged head/state/title writes nothing.
+	if res2 := d.refresh(m.provider(), Options{}); len(res2.Refreshed) != 0 {
+		t.Fatalf("second refresh wrote %+v; want none", res2)
+	}
+}
+
 func TestRefreshRepoFromWorkingDirectory(t *testing.T) {
 	fakeGH(t, "fake-gh-token")
 	d, m := newData(t), newMock(t)

@@ -136,6 +136,9 @@ func writeDetail(w io.Writer, d task.Detail) error {
 			if t.Dismissed {
 				notes = append(notes, "dismissed")
 			}
+			if t.SplitPending {
+				notes = append(notes, "split pending")
+			}
 			used := t.Cost != (task.Spend{})
 			fmt.Fprintf(tw, "  %s %s\t%s\t%s\t%s\t%s\t%s\n", t.Harness, t.Session, timeOrNone(t.StartedAt),
 				runtimeOrNone(t.Cost, used), costOrNone(t.Cost, used), orNone(t.Cwd), strings.Join(notes, ", "))

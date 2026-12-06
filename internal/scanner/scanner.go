@@ -57,6 +57,41 @@ type SessionReport struct {
 	// Digest is what the session said, for its handoff summary; nil when
 	// the source reads none. It is never written to the log as is.
 	Digest *Digest
+	// Turns lists the user prompt turns of the main transcript in time order,
+	// with redacted previews, for turn-level inspection and splitting. Never
+	// written to the event log.
+	Turns []Turn
+	// BranchTimeline records mid-session git branch changes observed in the
+	// transcript (e.g. Claude Code's per-entry gitBranch), oldest first.
+	BranchTimeline []BranchChange
+}
+
+// Turn is one user prompt turn in a session's main transcript.
+type Turn struct {
+	Number int       `json:"number"`
+	At     time.Time `json:"at"`
+	Prompt string    `json:"prompt"`
+	Branch string    `json:"branch,omitempty"`
+}
+
+// BranchChange records a point in a transcript where the session's git
+// branch was first observed or changed.
+type BranchChange struct {
+	At     time.Time
+	Branch string
+}
+
+// turnPromptRunes caps the redacted preview stored in Turn.Prompt.
+const turnPromptRunes = 200
+
+// FormatTurnPrompt redacts, normalizes whitespace, and caps a user prompt for
+// Turn.Prompt previews.
+func FormatTurnPrompt(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	return capRunes(strings.Join(strings.Fields(redact.Text(text)), " "), turnPromptRunes)
 }
 
 // Limits of what a Digest keeps, so a long session costs bounded memory.
@@ -187,9 +222,11 @@ type UsagePoint struct {
 
 // FileState is what the cache remembers about a parsed file.
 type FileState struct {
-	Size          int64 `json:"size"`
-	MtimeNs       int64 `json:"mtime_ns"`
-	ParserVersion int   `json:"parser_version"`
+	Size          int64  `json:"size"`
+	MtimeNs       int64  `json:"mtime_ns"`
+	ParserVersion int    `json:"parser_version"`
+	SegmentsHash  string `json:"segments_hash,omitempty"`
+	Session       string `json:"session,omitempty"`
 }
 
 type sourceState struct {
@@ -320,10 +357,12 @@ type Scope struct {
 	// Roots are the directories to scan.
 	Roots []string
 
-	source  string
-	full    bool
-	cache   *CursorStore
-	reports []SessionReport
+	source        string
+	full          bool
+	cache         *CursorStore
+	segHashes     map[[2]string]string
+	pathToSession map[[2]string]string
+	reports       []SessionReport
 	// files are the files each reported session was read from, by
 	// (harness, session), so a session whose summary is deferred can be
 	// read again by the next scan.
@@ -348,14 +387,36 @@ func (s *Scope) cached(path string, info fs.FileInfo, parserVersion int) bool {
 		return false
 	}
 	f, ok := s.cache.File(s.source, path)
-	return ok && f == fileState(info, parserVersion)
+	if !ok {
+		return false
+	}
+	if f.Size != info.Size() || f.MtimeNs != info.ModTime().UnixNano() || f.ParserVersion != parserVersion {
+		return false
+	}
+	sess := f.Session
+	if sess == "" && s.pathToSession != nil {
+		sess = s.pathToSession[[2]string{s.source, path}]
+	}
+	if sess != "" && s.segHashes != nil {
+		if f.SegmentsHash != s.segHashes[[2]string{s.source, sess}] {
+			return false
+		}
+	}
+	return true
 }
 
 // Parsed records that the file at path, in state info, has been parsed and
 // its sessions reported.
 func (s *Scope) Parsed(path string, info fs.FileInfo, parserVersion int) {
+	s.parsedWith(path, info, parserVersion, "", "")
+}
+
+func (s *Scope) parsedWith(path string, info fs.FileInfo, parserVersion int, session, segHash string) {
 	s.parsed++
-	s.cache.SetFile(s.source, path, fileState(info, parserVersion))
+	st := fileState(info, parserVersion)
+	st.Session = session
+	st.SegmentsHash = segHash
+	s.cache.SetFile(s.source, path, st)
 }
 
 // Cursor returns the source's cursor named key, for inputs that are not
@@ -497,8 +558,15 @@ func WalkGroups(ctx context.Context, sc *Scope, parserVersion int, group func(pa
 			sc.files[k] = append(sc.files[k], paths...)
 			sc.Report(r)
 		}
+		sess, segHash := "", ""
+		if len(reports) == 1 {
+			sess = reports[0].Session
+			if sc.segHashes != nil {
+				segHash = sc.segHashes[[2]string{reports[0].Harness, sess}]
+			}
+		}
 		for _, f := range files {
-			sc.Parsed(f.path, f.info, parserVersion)
+			sc.parsedWith(f.path, f.info, parserVersion, sess, segHash)
 		}
 	}
 	return nil

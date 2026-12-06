@@ -21,6 +21,8 @@ type Source string
 const (
 	// FromSession: the session already has a segment on an open task.
 	FromSession Source = "session"
+	// FromPR: an open linked pull request has this branch as its head.
+	FromPR Source = "pr"
 	// FromBranch: another thread on the same repo and branch is on the task.
 	FromBranch Source = "branch"
 	// FromWorktree: another thread in the same linked worktree is on it.
@@ -36,6 +38,7 @@ const (
 // implements it.
 type Index interface {
 	SessionState(ctx context.Context, harness, session string) (index.SessionState, error)
+	LatestOpenTaskByPRHead(ctx context.Context, repo, branch string) (index.Candidate, bool, error)
 	LatestOpenTaskByBranch(ctx context.Context, repo, branch string) (index.Candidate, bool, error)
 	LatestOpenTaskByWorktree(ctx context.Context, device, worktree string) (index.Candidate, bool, error)
 	TasksByTicketKey(ctx context.Context, provider, key string) ([]index.Candidate, error)
@@ -197,10 +200,24 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Resolution, error) {
 		}
 	}
 
-	// 2. The branch or linked worktree, latest activity across both.
+	// 2. Direct PR head anchor, else branch or linked worktree.
 	// Skipped for detached sessions even on FollowMove (ADR 0035, ADR 0037).
 	deferredPrimaryBranch := false
 	if res.Git != nil && !wasDetached {
+		if branch != "" {
+			c, ok, err := r.index.LatestOpenTaskByPRHead(ctx, res.Git.Repo, branch)
+			if err != nil {
+				return Resolution{}, err
+			}
+			if ok {
+				if currentTask != nil && c.ID == currentTask.ID {
+					res.Via = currentVia
+					return res.found(FromSession, *currentTask), nil
+				}
+				res.Via = segmentVia(FromPR)
+				return res.found(FromPR, c.Task), nil
+			}
+		}
 		var best index.Candidate
 		source := Unattached
 		if branch != "" {

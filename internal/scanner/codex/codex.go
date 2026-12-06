@@ -512,6 +512,7 @@ type thread struct {
 	// digest is what the thread said, for the session's digest; only the
 	// main thread's is reported.
 	digest scanner.Digest
+	turns  []scanner.Turn
 }
 
 func (t *thread) model() string { return or(t.ctxModel, t.worldModel) }
@@ -548,7 +549,7 @@ func parse(ctx context.Context, key string, paths []string, metas map[string]met
 	}
 	rep := scanner.SessionReport{
 		Harness: event.HarnessCodex, Session: key, Cwd: cwd, StartedAt: s.started,
-		Branch: main.branch, Repo: main.repo, Usage: s.usage,
+		Branch: main.branch, Repo: main.repo, Usage: s.usage, Turns: main.turns,
 	}
 	if !main.sub {
 		rep.Path = main.path
@@ -657,7 +658,7 @@ func (s *session) read(ctx context.Context, path string, m meta) (*thread, error
 		case "response_item":
 			var p responseItem
 			if json.Unmarshal(r.Payload, &p) == nil {
-				t.item(&p)
+				t.item(at, &p)
 			}
 		}
 		s.conversation = true
@@ -682,18 +683,24 @@ func (s *session) read(ctx context.Context, path string, m meta) (*thread, error
 
 // item adds a response_item to the thread's digest: the first prompt the
 // user typed, assistant texts, and the files apply_patch edits.
-func (t *thread) item(it *responseItem) {
+func (t *thread) item(at time.Time, it *responseItem) {
 	switch {
 	case it.Type == "message" && it.Role == "user":
-		turn := false
+		var typedTexts []string
 		for _, text := range it.texts("input_text") {
 			if typed(text) {
 				t.digest.AddPrompt(text)
-				turn = true
+				typedTexts = append(typedTexts, strings.TrimSpace(text))
 			}
 		}
-		if turn {
+		if len(typedTexts) > 0 {
 			t.digest.Turns++
+			t.turns = append(t.turns, scanner.Turn{
+				Number: len(t.turns) + 1,
+				At:     at.UTC(),
+				Prompt: scanner.FormatTurnPrompt(strings.Join(typedTexts, " ")),
+				Branch: t.branch,
+			})
 		}
 	case it.Type == "message" && it.Role == "assistant":
 		for _, text := range it.texts("output_text") {

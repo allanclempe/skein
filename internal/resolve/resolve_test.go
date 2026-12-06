@@ -336,3 +336,43 @@ func TestResolveGitWorktrees(t *testing.T) {
 		t.Errorf("Resolve outside a repository = %+v, %v", res, err)
 	}
 }
+
+func TestResolvePRHeadAnchor(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	prTask := f.task("Open PR task")
+	otherTask := f.task("Other task")
+	f.add(prTask, event.PRLinkedData{Provider: "github", Repo: repo, Number: 42})
+	f.add(prTask, event.PRRefreshedData{Provider: "github", Repo: repo, Number: 42, State: event.PROpen, Title: "Feature", Head: "no-ticket-branch"})
+
+	r := New(f.index, &config.Config{})
+	r.inspect = fakeGit(map[string]gitrepo.Info{
+		"/work/app": {Repo: repo, Worktree: "/work/app", Branch: "no-ticket-branch"},
+	})
+
+	// Binds directly via pr even on primary checkout with DeferPrimaryBranch=true.
+	res, err := r.Resolve(ctx, Input{
+		Harness: event.HarnessClaude, Session: "s-pr", Device: device, Cwd: "/work/app",
+		DeferPrimaryBranch: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Source != FromPR || res.Via != event.ViaPR || res.Task == nil || res.Task.ID != prTask || res.Deferred {
+		t.Fatalf("Resolve(PR head) = %+v; want FromPR(%s, via=pr, deferred=false)", res, prTask)
+	}
+
+	// FollowMove switches from otherTask to prTask via PR head anchor.
+	f.thread("s-move", "other-branch", "/work/other", otherTask)
+	res, err = r.Resolve(ctx, Input{
+		Harness: event.HarnessClaude, Session: "s-move", Device: device, Cwd: "/work/app",
+		FollowMove: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Source != FromPR || res.Via != event.ViaPR || res.Task == nil || res.Task.ID != prTask {
+		t.Fatalf("Resolve(FollowMove PR head) = %+v; want FromPR(%s)", res, prTask)
+	}
+}

@@ -326,10 +326,11 @@ func (r *Refresher) write(ctx context.Context, targets map[string]*target, answe
 					return nil, err
 				}
 				draft := p.Draft && p.State == event.PROpen
-				if folded.State == p.State && folded.Draft == draft && folded.Title == p.Title {
+				headUnchanged := p.Branch == "" || folded.Head == p.Branch
+				if folded.State == p.State && folded.Draft == draft && folded.Title == p.Title && headUnchanged {
 					continue
 				}
-				data := event.PRRefreshedData{Provider: provider, Repo: repo, Number: n, State: p.State, Draft: draft, Title: p.Title}
+				data := event.PRRefreshedData{Provider: provider, Repo: repo, Number: n, State: p.State, Draft: draft, Title: p.Title, Head: p.Branch}
 				e, err := event.New(clock, event.PRRefreshed, linkedTask(history, provider, repo, n), data)
 				if err != nil {
 					return nil, err

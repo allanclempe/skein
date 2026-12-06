@@ -411,6 +411,9 @@ const (
 	upsertPRTitle = `INSERT INTO pull_requests (provider, repo, number, title, title_hlc) VALUES (?1, ?2, ?3, ?4, ?5)
 		ON CONFLICT (provider, repo, number) DO UPDATE SET title = excluded.title, title_hlc = excluded.title_hlc
 		WHERE excluded.title_hlc > pull_requests.title_hlc`
+	upsertPRHead = `INSERT INTO pull_requests (provider, repo, number, head, head_hlc) VALUES (?1, ?2, ?3, ?4, ?5)
+		ON CONFLICT (provider, repo, number) DO UPDATE SET head = excluded.head, head_hlc = excluded.head_hlc
+		WHERE excluded.head_hlc > pull_requests.head_hlc`
 	insertTicketLink   = `INSERT OR IGNORE INTO ticket_links (id, task, provider, key, url, hlc) VALUES (?, ?, ?, ?, ?, ?)`
 	insertTicketUnlink = `INSERT OR IGNORE INTO ticket_unlinks (id, link, task, hlc) VALUES (?, ?, ?, ?)`
 	insertPRLink       = `INSERT OR IGNORE INTO pr_links (id, task, provider, repo, number, url, hlc) VALUES (?, ?, ?, ?, ?, ?, ?)`
@@ -428,20 +431,46 @@ const (
 		ON CONFLICT (harness, session) DO UPDATE SET dismissed = excluded.dismissed, dismissed_hlc = excluded.dismissed_hlc
 		WHERE excluded.dismissed_hlc > threads.dismissed_hlc`
 	insertThreadBranch        = `INSERT OR IGNORE INTO thread_branches (harness, session, repo, branch, hlc) VALUES (?, ?, ?, ?, ?)`
-	insertSegment             = `INSERT OR IGNORE INTO segments (id, task, harness, session, retroactive, via, hlc) VALUES (?, ?, ?, ?, ?, ?, ?)`
-	insertSegmentDetach       = `INSERT OR IGNORE INTO segment_detaches (id, harness, session, hlc) VALUES (?, ?, ?, ?)`
+	insertSegment             = `INSERT OR IGNORE INTO segments (id, task, harness, session, retroactive, via, at, effective_ms, hlc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	insertSegmentDetach       = `INSERT OR IGNORE INTO segment_detaches (id, harness, session, at, effective_ms, hlc) VALUES (?, ?, ?, ?, ?, ?)`
 	upsertSegmentReassignment = `INSERT INTO segment_reassignments (segment_id, task, hlc) VALUES (?1, ?2, ?3)
 		ON CONFLICT (segment_id) DO UPDATE SET task = excluded.task, hlc = excluded.hlc
 		WHERE excluded.hlc > segment_reassignments.hlc`
 	upsertUsage = `INSERT INTO usage (harness, session, segment_id, model, input_tokens, output_tokens,
-			cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, runtime_ms, cost_usd, hlc)
-		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+			cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, runtime_ms, cost_usd, hlc, reported_hlc)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
 		ON CONFLICT (harness, session, segment_id, model) DO UPDATE SET
-			input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
-			cache_read_tokens = excluded.cache_read_tokens, cache_write_tokens = excluded.cache_write_tokens,
-			cache_write_1h_tokens = excluded.cache_write_1h_tokens, runtime_ms = excluded.runtime_ms,
-			cost_usd = excluded.cost_usd, hlc = excluded.hlc
-		WHERE excluded.hlc > usage.hlc`
+			hlc = CASE
+				WHEN usage.input_tokens = excluded.input_tokens
+					AND usage.output_tokens = excluded.output_tokens
+					AND usage.cache_read_tokens = excluded.cache_read_tokens
+					AND usage.cache_write_tokens = excluded.cache_write_tokens
+					AND usage.cache_write_1h_tokens = excluded.cache_write_1h_tokens
+					AND usage.runtime_ms = excluded.runtime_ms
+					AND usage.cost_usd IS excluded.cost_usd
+				THEN min(usage.hlc, excluded.hlc)
+				WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.hlc
+				ELSE usage.hlc
+			END,
+			input_tokens = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.input_tokens ELSE usage.input_tokens END,
+			output_tokens = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.output_tokens ELSE usage.output_tokens END,
+			cache_read_tokens = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.cache_read_tokens ELSE usage.cache_read_tokens END,
+			cache_write_tokens = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.cache_write_tokens ELSE usage.cache_write_tokens END,
+			cache_write_1h_tokens = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.cache_write_1h_tokens ELSE usage.cache_write_1h_tokens END,
+			runtime_ms = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.runtime_ms ELSE usage.runtime_ms END,
+			cost_usd = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.cost_usd ELSE usage.cost_usd END,
+			reported_hlc = max(usage.reported_hlc, excluded.reported_hlc)
+		WHERE excluded.reported_hlc > usage.reported_hlc
+			OR (
+				usage.input_tokens = excluded.input_tokens
+				AND usage.output_tokens = excluded.output_tokens
+				AND usage.cache_read_tokens = excluded.cache_read_tokens
+				AND usage.cache_write_tokens = excluded.cache_write_tokens
+				AND usage.cache_write_1h_tokens = excluded.cache_write_1h_tokens
+				AND usage.runtime_ms = excluded.runtime_ms
+				AND usage.cost_usd IS excluded.cost_usd
+				AND excluded.hlc < usage.hlc
+			)`
 	upsertSummary = `INSERT INTO summaries (harness, session, text, source, hlc) VALUES (?1, ?2, ?3, ?4, ?5)
 		ON CONFLICT (harness, session) DO UPDATE SET text = excluded.text, source = excluded.source, hlc = excluded.hlc
 		WHERE excluded.hlc > summaries.hlc`
@@ -532,9 +561,14 @@ func (f *folder) apply(e event.Event) error {
 			return err
 		}
 		// Per-field last writer wins: state and draft are one field (a
-		// draft is an open pull request); an omitted title leaves it.
+		// draft is an open pull request); an omitted title or head leaves it.
 		if p.Title != "" {
 			if err := f.exec(upsertPRTitle, p.Provider, p.Repo, p.Number, p.Title, e.HLC); err != nil {
+				return err
+			}
+		}
+		if p.Head != "" {
+			if err := f.exec(upsertPRHead, p.Provider, p.Repo, p.Number, p.Head, e.HLC); err != nil {
 				return err
 			}
 		}
@@ -604,9 +638,10 @@ func (f *folder) apply(e event.Event) error {
 		if err := checkThread(p.Harness, p.Session); err != nil {
 			return err
 		}
+		atStr, effMs := effectiveStart(e, p.At)
 		f.dirty.tasks[e.Task] = true
 		f.dirty.threads[threadKey{p.Harness, p.Session}] = true
-		return f.exec(insertSegment, e.ID, e.Task, p.Harness, p.Session, p.Retroactive, p.Via, e.HLC)
+		return f.exec(insertSegment, e.ID, e.Task, p.Harness, p.Session, p.Retroactive, p.Via, atStr, effMs, e.HLC)
 	case event.SegmentDetached:
 		p, err := decode[event.SegmentDetachedData](e)
 		if err != nil {
@@ -615,8 +650,9 @@ func (f *folder) apply(e event.Event) error {
 		if err := checkThread(p.Harness, p.Session); err != nil {
 			return err
 		}
+		atStr, effMs := effectiveStart(e, p.At)
 		f.dirty.threads[threadKey{p.Harness, p.Session}] = true
-		return f.exec(insertSegmentDetach, e.ID, p.Harness, p.Session, e.HLC)
+		return f.exec(insertSegmentDetach, e.ID, p.Harness, p.Session, atStr, effMs, e.HLC)
 	case event.SegmentReassigned:
 		p, err := decode[event.SegmentReassignedData](e)
 		if err != nil {
@@ -678,6 +714,20 @@ func checkThread(harness, session string) error {
 		return reject("missing harness or session")
 	}
 	return nil
+}
+
+// effectiveStart computes the stored RFC 3339 UTC `at` string (empty when not
+// backdated) and effective Unix millisecond timestamp for a segment.started or
+// segment.detached event.
+func effectiveStart(e event.Event, at *time.Time) (atStr string, effectiveMs int64) {
+	if at != nil && !at.IsZero() {
+		u := at.UTC()
+		return u.Format(time.RFC3339Nano), u.UnixMilli()
+	}
+	if ts, err := hlc.Parse(e.HLC); err == nil {
+		return "", ts.WallMs
+	}
+	return "", 0
 }
 
 type ticketKey struct{ provider, key string }

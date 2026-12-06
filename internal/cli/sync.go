@@ -14,7 +14,11 @@ import (
 
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/hooks"
+	"github.com/allanclempe/skein/internal/index"
+	"github.com/allanclempe/skein/internal/scanner"
+	"github.com/allanclempe/skein/internal/store"
 	skeinsync "github.com/allanclempe/skein/internal/sync"
+	"github.com/allanclempe/skein/internal/task"
 )
 
 // probeClient is the HTTP client of the public-repository probe; tests
@@ -83,6 +87,9 @@ included, goes to sync.state in the data directory, which
 					return err
 				}
 			}
+			if res.Fetched && len(res.Updated) > 0 {
+				repartitionPendingAfterSync(cmd.Context(), home)
+			}
 			refreshAfterSync(cmd.Context(), home, out)
 			return nil
 		},
@@ -98,6 +105,59 @@ included, goes to sync.state in the data directory, which
 	return cmd
 }
 
+// repartitionPendingAfterSync re-partitions any local threads on this device
+// that have a backdated split awaiting re-partitioning (e.g. created on another
+// device and just fetched). Best-effort: never fails the sync.
+func repartitionPendingAfterSync(ctx context.Context, home string) {
+	s, err := store.Open(home)
+	if err != nil {
+		return
+	}
+	ix, err := index.Open(ctx, index.Path(home))
+	if err != nil {
+		return
+	}
+	defer ix.Close()
+	if _, err := ix.Sync(ctx, s); err != nil {
+		return
+	}
+	pending, err := ix.SplitPendingThreads(ctx)
+	if err != nil || len(pending) == 0 {
+		return
+	}
+	dev := s.Device()
+	var reports []scanner.SessionReport
+	var paths []struct {
+		ref  task.ThreadRef
+		path string
+	}
+	for k := range pending {
+		th, ok, err := ix.Thread(ctx, k.Harness, k.Session)
+		if err != nil || !ok || th.Device != dev {
+			continue
+		}
+		rep, err := hooks.ReadSession(ctx, k.Harness, k.Session, th.Path)
+		if err != nil {
+			continue
+		}
+		reports = append(reports, rep)
+		paths = append(paths, struct {
+			ref  task.ThreadRef
+			path string
+		}{ref: task.ThreadRef{Harness: k.Harness, Session: k.Session}, path: th.Path})
+	}
+	if len(reports) == 0 {
+		return
+	}
+	runner := scanner.NewRunner(s, ix, home)
+	if _, err := runner.Report(ctx, reports); err != nil {
+		return
+	}
+	for _, p := range paths {
+		updateSplitCacheHash(ctx, home, ix, p.ref, p.path)
+	}
+}
+
 // runBackgroundSync runs `skein sync --background`: whatever happens, it
 // prints nothing. A sync that runs records its own outcome in sync.state;
 // anything that fails before then is dropped, as nobody is there to read it.
@@ -108,6 +168,7 @@ func runBackgroundSync(ctx context.Context, opts *options) {
 		return
 	}
 	if outcome, err := skeinsync.Background(ctx, home, time.Now()); outcome == skeinsync.Synced && err == nil {
+		repartitionPendingAfterSync(ctx, home)
 		refreshAfterSync(ctx, home, nil)
 	}
 }

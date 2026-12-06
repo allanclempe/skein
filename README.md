@@ -57,6 +57,8 @@ skein show 1v6r4xna                 # status, tickets, PRs and their status, com
 skein cost                          # tokens, runtime and cost reconciled in three buckets: tasks, untasked (by repo/branch), and ad-hoc (--by thread|model, --task 4xna, --since 7d)
 skein thread detach <session>       # detach a session back to acknowledged ad-hoc (stays untasked across resumes)
 skein thread move <session> 4xna    # reassign a session's segments to another task (--untasked for ad-hoc, --segment <id> for one segment)
+skein thread turns <session>        # list a local session's turns with UTC timestamps and current task attribution
+skein thread split <session> --at 3 4xna  # backdate a segment split at a 1-based turn or RFC 3339 timestamp (--untasked for ad-hoc)
 skein rename 4xna CSV invoice export
 skein close 1v6r4xna                # and skein reopen 1v6r4xna
 skein link 4xna --ticket linear:BLA-733 --pr '#88' --commit HEAD
@@ -254,6 +256,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0035: Hardened branch attribution, detach/reassign events, and three-bucket cost reconciliation](docs/adr/0035-branch-attribution-detach-reassign-and-cost-buckets.md)
 - [ADR 0036: Retroactive first segment on explicit start and switch](docs/adr/0036-retroactive-first-segment.md)
 - [ADR 0037: Mid-session worktree and branch following, MCP detach, and `/skein` skill](docs/adr/0037-mid-session-worktree-branch-follow-and-skill.md)
+- [ADR 0038: Backdated turn-level segment splits, historical branch backfill, and PR head anchors](docs/adr/0038-backdated-segment-splits-branch-backfill-and-pr-head-anchors.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.2)](docs/spec/events.md)
 

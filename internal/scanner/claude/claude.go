@@ -23,7 +23,7 @@ import (
 
 // ParserVersion is bumped whenever parsing changes what a transcript
 // reports, so the next scan re-parses every file.
-const ParserVersion = 3
+const ParserVersion = 4
 
 // ErrNoSession is returned by ParseSession for a transcript without a
 // session in it: no user or assistant record, no working directory or no
@@ -343,6 +343,8 @@ type session struct {
 	// user, wins over the generated aiTitle.
 	digest               scanner.Digest
 	customTitle, aiTitle string
+	turns                []scanner.Turn
+	branches             []scanner.BranchChange
 }
 
 // call is one model call: its latest record's usage.
@@ -441,6 +443,9 @@ func (s *session) readMain(ctx context.Context, path string) error {
 		}
 		if r.GitBranch != "" && r.GitBranch != "HEAD" {
 			s.branch = r.GitBranch
+			if !at.IsZero() && (len(s.branches) == 0 || s.branches[len(s.branches)-1].Branch != r.GitBranch) {
+				s.branches = append(s.branches, scanner.BranchChange{At: at.UTC(), Branch: r.GitBranch})
+			}
 		}
 		s.digestOf(r)
 		switch {
@@ -487,15 +492,25 @@ func (s *session) digestOf(r *record) {
 	c := r.Message.Content
 	switch {
 	case r.prompt():
-		turn := false
+		var typedTexts []string
 		for _, t := range c.texts {
 			if typed(t) {
 				s.digest.AddPrompt(t)
-				turn = true
+				typedTexts = append(typedTexts, strings.TrimSpace(t))
 			}
 		}
-		if turn {
+		if len(typedTexts) > 0 {
 			s.digest.Turns++
+			branch := r.GitBranch
+			if branch == "" || branch == "HEAD" {
+				branch = s.branch
+			}
+			s.turns = append(s.turns, scanner.Turn{
+				Number: len(s.turns) + 1,
+				At:     r.time().UTC(),
+				Prompt: scanner.FormatTurnPrompt(strings.Join(typedTexts, " ")),
+				Branch: branch,
+			})
 		}
 	case r.Type == "assistant" && r.Message.Model != "<synthetic>":
 		for _, t := range c.texts {
@@ -549,6 +564,7 @@ func (s *session) report(transcript string) (scanner.SessionReport, error) {
 	rep := scanner.SessionReport{
 		Harness: event.HarnessClaude, Session: s.id, Cwd: cwd, StartedAt: s.started,
 		Branch: or(s.branch, s.subBranch), Path: transcript,
+		Turns: s.turns, BranchTimeline: s.branches,
 	}
 	d := s.digest
 	d.Title = or(s.customTitle, s.aiTitle)

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/allanclempe/skein/internal/hlc"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -119,6 +120,7 @@ type PRRefreshedData struct {
 	State    string `json:"state"`
 	Draft    bool   `json:"draft,omitempty"`
 	Title    string `json:"title,omitempty"`
+	Head     string `json:"head,omitempty"`
 }
 
 // CommitLinkedData is the data of commit.linked.
@@ -186,6 +188,9 @@ type SegmentStartedData struct {
 	// Via records how the segment was attributed: explicit, triage, ticket,
 	// branch or pr; omitted when unknown (legacy v0.1 events).
 	Via string `json:"via,omitempty"`
+	// At is an optional effective start timestamp (RFC 3339 UTC, <= event HLC
+	// wall time) for backdated turn-level splits and historical branch backfill.
+	At *time.Time `json:"at,omitempty"`
 }
 
 // SegmentDetachedData is the data of segment.detached: ends the thread's
@@ -193,6 +198,9 @@ type SegmentStartedData struct {
 type SegmentDetachedData struct {
 	Harness string `json:"harness"`
 	Session string `json:"session"`
+	// At is an optional effective detach timestamp (RFC 3339 UTC, <= event HLC
+	// wall time) for backdated turn-level splits to ad-hoc.
+	At *time.Time `json:"at,omitempty"`
 }
 
 // SegmentReassignedData is the data of segment.reassigned: reassigns an
@@ -270,9 +278,28 @@ func (p SegmentStartedData) check() []error {
 	if p.Via != "" && !segmentVias[p.Via] {
 		errs = append(errs, fmt.Errorf("unknown via %q", p.Via))
 	}
+	errs = append(errs, checkAt(p.At)...)
 	return errs
 }
-func (p SegmentDetachedData) check() []error { return thread(p.Harness, p.Session) }
+func (p SegmentDetachedData) check() []error {
+	return join(thread(p.Harness, p.Session), checkAt(p.At))
+}
+
+func (p SegmentStartedData) effectiveAt() *time.Time  { return p.At }
+func (p SegmentDetachedData) effectiveAt() *time.Time { return p.At }
+
+func checkAt(at *time.Time) []error {
+	if at == nil {
+		return nil
+	}
+	if at.IsZero() {
+		return []error{errors.New("at is zero")}
+	}
+	if at.Location() != time.UTC {
+		return []error{fmt.Errorf("at %s is not UTC", at.Format(time.RFC3339))}
+	}
+	return nil
+}
 func (p SegmentReassignedData) check() []error {
 	var errs []error
 	if _, err := ulid.ParseStrict(p.Segment); err != nil {
@@ -442,6 +469,14 @@ func (s typeSpec) validate(e Event) []error {
 	}
 	for _, err := range p.check() {
 		errs = append(errs, fmt.Errorf("%s data: %w", e.Type, err))
+	}
+	if ea, ok := p.(interface{ effectiveAt() *time.Time }); ok {
+		if at := ea.effectiveAt(); at != nil && !at.IsZero() && at.Location() == time.UTC {
+			if ts, err := hlc.Parse(e.HLC); err == nil && at.UnixMilli() > ts.WallMs {
+				errs = append(errs, fmt.Errorf("%s data: at %s is after event hlc wall time %s",
+					e.Type, at.Format(time.RFC3339Nano), time.UnixMilli(ts.WallMs).UTC().Format(time.RFC3339Nano)))
+			}
+		}
 	}
 	return errs
 }
