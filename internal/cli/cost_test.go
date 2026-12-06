@@ -25,13 +25,29 @@ type costJSON struct {
 }
 
 type costReportJSON struct {
-	Total costJSON `json:"total"`
+	Total   costJSON `json:"total"`
+	Buckets struct {
+		Tasks    costJSON `json:"tasks"`
+		Untasked costJSON `json:"untasked"`
+		AdHoc    costJSON `json:"ad_hoc"`
+	} `json:"buckets"`
 	Tasks []struct {
 		ID      string `json:"id"`
 		ShortID string `json:"short_id"`
 		costJSON
 	} `json:"tasks"`
+	Untasked []struct {
+		Repo    string `json:"repo"`
+		Branch  string `json:"branch"`
+		Threads int    `json:"threads"`
+		costJSON
+	} `json:"untasked"`
+	AdHoc struct {
+		Threads int `json:"threads"`
+		costJSON
+	} `json:"ad_hoc"`
 	Threads []struct {
+		Bucket  string `json:"bucket"`
 		Task    string `json:"task"`
 		Harness string `json:"harness"`
 		Session string `json:"session"`
@@ -85,9 +101,14 @@ func TestCostMixesReportedEstimatedAndUnknown(t *testing.T) {
 	if rep.Total.CostUSD == nil || *rep.Total.CostUSD != 4.75 || !rep.Total.Estimated || !rep.Total.Unknown || rep.Total.RuntimeMs != 92_000 {
 		t.Errorf("total = %+v", rep.Total)
 	}
-	if len(rep.Tasks) != 2 || rep.Tasks[0].ID != task || rep.Tasks[0].ShortID != "1v6r4xna" || *rep.Tasks[0].CostUSD != 3.75 ||
-		rep.Tasks[1].ID != "" || *rep.Tasks[1].CostUSD != 1 || !rep.Tasks[1].Estimated || rep.Tasks[1].Unknown {
+	if len(rep.Tasks) != 1 || rep.Tasks[0].ID != task || rep.Tasks[0].ShortID != "1v6r4xna" || *rep.Tasks[0].CostUSD != 3.75 {
 		t.Errorf("tasks = %+v", rep.Tasks)
+	}
+	if len(rep.Untasked) != 1 || *rep.Untasked[0].CostUSD != 1 || !rep.Untasked[0].Estimated || rep.Untasked[0].Unknown || rep.Untasked[0].Threads != 1 {
+		t.Errorf("untasked = %+v", rep.Untasked)
+	}
+	if *rep.Buckets.Tasks.CostUSD != 3.75 || *rep.Buckets.Untasked.CostUSD != 1 || rep.Buckets.AdHoc.CostUSD != nil {
+		t.Errorf("buckets = %+v", rep.Buckets)
 	}
 	if len(rep.Threads) != 3 || rep.Threads[0].Session != "s2" || rep.Threads[0].Task != task || *rep.Threads[0].CostUSD != 2.25 ||
 		!rep.Threads[0].Unknown || rep.Threads[1].Session != "s1" || rep.Threads[1].Estimated || rep.Threads[2].Session != "s3" {
@@ -99,7 +120,7 @@ func TestCostMixesReportedEstimatedAndUnknown(t *testing.T) {
 	}
 
 	out := mustRun(t, home, "cost")
-	for _, want := range []string{"TASK", "1v6r4xna", "~$3.75 + ?", "Invoice export", "(unattached)", "~$1.00", "total", "~$4.75 + ?"} {
+	for _, want := range []string{"TASK", "1v6r4xna", "~$3.75 + ?", "Invoice export", "(untasked)", "~$1.00", "BUCKET", "tasks", "untasked", "ad-hoc", "total", "~$4.75 + ?", "100%"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("cost lacks %q:\n%s", want, out)
 		}

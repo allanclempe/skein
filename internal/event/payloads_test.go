@@ -42,7 +42,10 @@ func samples() []Payload {
 		},
 		ThreadDismissedData{Harness: HarnessCodex, Session: "4f1c"},
 		ThreadRestoredData{Harness: HarnessCodex, Session: "4f1c"},
-		SegmentStartedData{Harness: HarnessClaude, Session: "4f1c", Retroactive: true},
+		SegmentStartedData{Harness: HarnessClaude, Session: "4f1c", Retroactive: true, Via: ViaTriage},
+		SegmentDetachedData{Harness: HarnessClaude, Session: "4f1c"},
+		SegmentReassignedData{Segment: testLink, To: testTask},
+		SegmentReassignedData{Segment: testLink},
 		UsageReportedData{
 			Harness: HarnessClaude, Session: "4f1c", Segment: testLink, Model: "claude-opus-5-5",
 			Input: 1200, Output: 3400, CacheRead: 50000, CacheWrite: 8000, CacheWrite1h: 2000,
@@ -137,6 +140,10 @@ func decodeAs(p Payload, e Event) (Payload, error) {
 		return DecodeData[ThreadRestoredData](e)
 	case SegmentStartedData:
 		return DecodeData[SegmentStartedData](e)
+	case SegmentDetachedData:
+		return DecodeData[SegmentDetachedData](e)
+	case SegmentReassignedData:
+		return DecodeData[SegmentReassignedData](e)
 	case UsageReportedData:
 		return DecodeData[UsageReportedData](e)
 	case SummaryWrittenData:
@@ -148,7 +155,8 @@ func decodeAs(p Payload, e Event) (Payload, error) {
 func TestOptionalFieldsAreOmitted(t *testing.T) {
 	cases := map[Payload][]string{
 		UsageReportedData{Harness: HarnessCodex, Session: "s", Model: "gpt-5"}: {"cost_usd", "cache_write_1h"},
-		SegmentStartedData{Harness: HarnessCodex, Session: "s"}:                {"retroactive"},
+		SegmentStartedData{Harness: HarnessCodex, Session: "s"}:                {"retroactive", "via"},
+		SegmentReassignedData{Segment: testLink}:                               {"to"},
 		SummaryWrittenData{Harness: HarnessCodex, Session: "s", Text: "x"}:     {"source"},
 		ThreadSeenData{Harness: HarnessCodex, Session: "s", Cwd: testCwd, StartedAt: testStarted}: {
 			"branch", "path", "repo", "worktree",
@@ -218,6 +226,11 @@ func TestInvalidPayloadsAreRejectedOnWrite(t *testing.T) {
 		"unknown harness":          ThreadDismissedData{Harness: "cursor", Session: "s"},
 		"restore without session":  ThreadRestoredData{Harness: HarnessClaude},
 		"segment unknown harness":  SegmentStartedData{Harness: "Claude", Session: "s"},
+		"segment unknown via":      SegmentStartedData{Harness: HarnessClaude, Session: "s", Via: "magic"},
+		"detach unknown harness":   SegmentDetachedData{Harness: "cursor", Session: "s"},
+		"detach missing session":   SegmentDetachedData{Harness: HarnessClaude},
+		"reassign bad segment":     SegmentReassignedData{Segment: "nope", To: testTask},
+		"reassign bad target":      SegmentReassignedData{Segment: testLink, To: "not-a-ulid"},
 		"seen relative cwd":        ThreadSeenData{Harness: HarnessClaude, Session: "s", Cwd: "work", StartedAt: testStarted},
 		"seen without started_at":  ThreadSeenData{Harness: HarnessClaude, Session: "s", Cwd: testCwd},
 		"seen non-UTC started_at":  ThreadSeenData{Harness: HarnessClaude, Session: "s", Cwd: testCwd, StartedAt: testStarted.In(plus2)},

@@ -603,6 +603,29 @@ func TestScanDropsHarnessCostAcrossSegments(t *testing.T) {
 	}
 }
 
+func TestDetachBoundarySplitsUsageToUnattached(t *testing.T) {
+	f := newFixture(t)
+	m := newMock()
+	a := taskid.New()
+	f.add(a, event.TaskCreatedData{Title: "A"})
+	segID, atA := f.add(a, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "s1", Via: event.ViaExplicit})
+	_, atDetach := f.add("", event.SegmentDetachedData{Harness: event.HarnessClaude, Session: "s1"})
+
+	// Point before detach goes to segID; point after detach goes to "".
+	m.set("/mock/s1.jsonl", report("s1",
+		point(atA.Add(time.Millisecond), "opus", 100, 0),
+		point(atDetach.Add(time.Minute), "opus", 200, 0),
+	))
+	f.scan(m, Options{})
+	u := f.usage("s1")
+	if u[segID+"/opus"].Input != 100 {
+		t.Errorf("before detach usage = %+v; want Input=100", u[segID+"/opus"])
+	}
+	if u["/opus"].Input != 200 {
+		t.Errorf("after detach usage = %+v; want Input=200", u["/opus"])
+	}
+}
+
 func (f *fixture) segments(session string) []string {
 	f.t.Helper()
 	segs, err := f.index.ThreadSegments(context.Background(), event.HarnessClaude, session)

@@ -122,6 +122,7 @@ func TestResolve(t *testing.T) {
 
 	sess := f.task("session task")
 	br := f.task("branch task")
+	brDone := f.task("done branch task")
 	onMain := f.task("main task")
 	closed := f.task("closed task")
 	tk := f.task("ticket task")
@@ -130,17 +131,18 @@ func TestResolve(t *testing.T) {
 	f.thread("s-sess", "elsewhere", "/work/app", sess)
 	f.thread("s-closed", "feat-closed", "/work/app", closed)
 	f.thread("s-br", "feat-x", "/work/app", br)
+	f.thread("s-br-done", "feat-done", "/work/app", brDone)
 	f.thread("s-main", "main", "/work/app", onMain)
 	f.thread("s-brk", "feat/bla-7-part-two", "/work/app", br)
 	f.add(closed, event.TicketLinkedData{Provider: "linear", Key: "BLA-9"})
 	f.add(closed, event.TaskClosedData{})
 	f.add(tk, event.TicketLinkedData{Provider: "linear", Key: "BLA-7"})
-	// The branch task's pull request is merged, so its derived state is
-	// done, but it is still open: it resolves as before (ADR 0027).
-	f.add(br, event.PRLinkedData{Provider: "github", Repo: repo, Number: 5})
-	f.add(br, event.PRRefreshedData{Provider: "github", Repo: repo, Number: 5, State: event.PRMerged})
-	if st, err := f.index.TaskState(ctx, br); err != nil || st != index.StateDone {
-		t.Fatalf("branch task state = %q, %v; want done", st, err)
+	// A task whose pull request is merged has derived state done: new
+	// sessions stop binding to it by branch (SKE-39 / ADR 0035).
+	f.add(brDone, event.PRLinkedData{Provider: "github", Repo: repo, Number: 5})
+	f.add(brDone, event.PRRefreshedData{Provider: "github", Repo: repo, Number: 5, State: event.PRMerged})
+	if st, err := f.index.TaskState(ctx, brDone); err != nil || st != index.StateDone {
+		t.Fatalf("done branch task state = %q, %v; want done", st, err)
 	}
 	f.thread("s-wt", "other", "/wt/app-linked", wt) // newest activity
 
@@ -176,6 +178,7 @@ func TestResolve(t *testing.T) {
 		{name: "branch", session: "new", git: primary("feat-x"), source: FromBranch, task: br},
 		{name: "branch beats ticket", session: "new", git: primary("feat/bla-7-part-two"), source: FromBranch, task: br, ticket: "BLA-7"},
 		{name: "branch of a closed task", session: "new", git: primary("feat-closed"), source: Unattached},
+		{name: "branch of a done (PR-merged) task", session: "new", git: primary("feat-done"), source: Unattached},
 		{name: "branch in another repo", session: "new", git: gitrepo.Info{Repo: "github.com/acme/other", Worktree: "/x", Branch: "feat-x"}, source: Unattached},
 		{name: "linked worktree beats ticket", session: "new", git: linked("bla-7-new"), source: FromWorktree, task: wt, ticket: "BLA-7"},
 		{name: "linked worktree, newest of branch and worktree", session: "new", git: linked("feat-x"), source: FromWorktree, task: wt},

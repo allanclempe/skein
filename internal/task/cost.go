@@ -184,38 +184,78 @@ type CostOptions struct {
 	Since time.Time
 }
 
-// CostReport is usage and cost added up per task, thread and model.
+// CostBuckets breaks Total into three mutually exclusive, collectively
+// exhaustive buckets that always reconcile to 100% of total usage.
+type CostBuckets struct {
+	Tasks    Spend `json:"tasks"`
+	Untasked Spend `json:"untasked"`
+	AdHoc    Spend `json:"ad_hoc"`
+}
+
+// UntaskedCost is unclaimed, unacknowledged usage grouped by repo and branch.
+type UntaskedCost struct {
+	Repo    string `json:"repo,omitempty"`
+	Branch  string `json:"branch,omitempty"`
+	Threads int    `json:"threads"`
+	Spend
+}
+
+// AdHocCost is acknowledged ad-hoc usage (detached + dismissed threads, plus
+// segments explicitly reassigned to untasked).
+type AdHocCost struct {
+	Threads int `json:"threads"`
+	Spend
+}
+
+// CostReport is usage and cost added up per task, untasked repo/branch,
+// acknowledged ad-hoc, thread and model, reconciling to 100% of Total.
 type CostReport struct {
-	Since *time.Time `json:"since,omitempty"`
-	Total Spend      `json:"total"`
-	// Tasks are most expensive first; usage no task claims is under a task
-	// with an empty id.
-	Tasks   []TaskCost   `json:"tasks"`
+	Since   *time.Time  `json:"since,omitempty"`
+	Total   Spend       `json:"total"`
+	Buckets CostBuckets `json:"buckets"`
+	// Tasks are most expensive first (actual tasks only).
+	Tasks []TaskCost `json:"tasks"`
+	// Untasked groups unclaimed, unacknowledged usage by repo and branch,
+	// most expensive first.
+	Untasked []UntaskedCost `json:"untasked"`
+	// AdHoc sums acknowledged ad-hoc usage (detached and dismissed).
+	AdHoc   AdHocCost    `json:"ad_hoc"`
 	Threads []ThreadCost `json:"threads"`
 	Models  []ModelUsage `json:"models"`
 }
 
 // TaskCost is one task's usage and cost.
 type TaskCost struct {
-	// ID is empty for usage no task claims.
 	ID      string `json:"id"`
 	ShortID string `json:"short_id,omitempty"`
 	Title   string `json:"title,omitempty"`
 	Spend
 }
 
-// ThreadCost is one thread's usage and cost toward one task. A thread that
-// moved between tasks has one ThreadCost per task.
+// Cost bucket names for ThreadCost.Bucket.
+const (
+	BucketTask     = "task"
+	BucketUntasked = "untasked"
+	BucketAdHoc    = "ad_hoc"
+)
+
+// ThreadCost is one thread's usage and cost toward one bucket/task. A thread
+// that moved between tasks or detached has one ThreadCost per bucket/task.
 type ThreadCost struct {
+	Bucket      string `json:"bucket"`
 	Task        string `json:"task"`
 	TaskShortID string `json:"task_short_id,omitempty"`
 	Harness     string `json:"harness"`
 	Session     string `json:"session"`
+	Repo        string `json:"repo,omitempty"`
+	Branch      string `json:"branch,omitempty"`
 	Spend
 }
 
-// Cost adds up the usage opts selects per task, thread and model, priced
-// at read time. It reads the index only; nothing is written.
+// Cost adds up the usage opts selects into three reconciling buckets (tasks,
+// untasked by repo/branch, and acknowledged ad-hoc), plus per-thread and
+// per-model views, priced at read time. It reads the index only; nothing is
+// written.
 func (s *Service) Cost(ctx context.Context, opts CostOptions) (CostReport, error) {
 	if err := s.Sync(ctx); err != nil {
 		return CostReport{}, err
@@ -228,7 +268,7 @@ func (s *Service) Cost(ctx context.Context, opts CostOptions) (CostReport, error
 		}
 		f.Task = t.ID
 	}
-	rep := CostReport{Tasks: []TaskCost{}, Threads: []ThreadCost{}}
+	rep := CostReport{Tasks: []TaskCost{}, Untasked: []UntaskedCost{}, Threads: []ThreadCost{}}
 	if !opts.Since.IsZero() {
 		since := opts.Since.UTC()
 		rep.Since = &since
@@ -246,27 +286,89 @@ func (s *Service) Cost(ctx context.Context, opts CostOptions) (CostReport, error
 	for _, t := range all {
 		titles[t.ID] = t.Title
 	}
+	allThreads, err := s.index.Threads(ctx, index.ThreadFilter{Dismissed: true})
+	if err != nil {
+		return CostReport{}, err
+	}
+	threadMeta := make(map[index.ThreadKey]index.Thread, len(allThreads))
+	for _, th := range allThreads {
+		threadMeta[index.ThreadKey{Harness: th.Harness, Session: th.Session}] = th
+	}
 
 	rep.Total = total(rows)
 	rep.Models = byModel(rows)
-	for id, sp := range sumBy(rows, func(r pricedRow) string { return r.Task }) {
+
+	taskSpend := map[string]Spend{}
+	type untaskedKey struct{ repo, branch string }
+	untaskedSpend := map[untaskedKey]Spend{}
+	untaskedThreads := map[untaskedKey]map[index.ThreadKey]bool{}
+	adHocThreads := map[index.ThreadKey]bool{}
+
+	type threadBucket struct {
+		bucket, task, harness, session string
+	}
+	threads := map[threadBucket]Spend{}
+
+	for _, r := range rows {
+		tk := index.ThreadKey{Harness: r.Harness, Session: r.Session}
+		meta := threadMeta[tk]
+		var bucket string
+		switch {
+		case r.Task != "":
+			bucket = BucketTask
+			rep.Buckets.Tasks.Add(r.Spend)
+			sp := taskSpend[r.Task]
+			sp.Add(r.Spend)
+			taskSpend[r.Task] = sp
+		case r.AdHoc:
+			bucket = BucketAdHoc
+			rep.Buckets.AdHoc.Add(r.Spend)
+			rep.AdHoc.Spend.Add(r.Spend)
+			adHocThreads[tk] = true
+		default:
+			bucket = BucketUntasked
+			rep.Buckets.Untasked.Add(r.Spend)
+			uk := untaskedKey{repo: meta.Repo, branch: meta.Branch}
+			sp := untaskedSpend[uk]
+			sp.Add(r.Spend)
+			untaskedSpend[uk] = sp
+			if untaskedThreads[uk] == nil {
+				untaskedThreads[uk] = map[index.ThreadKey]bool{}
+			}
+			untaskedThreads[uk][tk] = true
+		}
+		tb := threadBucket{bucket: bucket, task: r.Task, harness: r.Harness, session: r.Session}
+		sp := threads[tb]
+		sp.Add(r.Spend)
+		threads[tb] = sp
+	}
+	rep.AdHoc.Threads = len(adHocThreads)
+
+	for id, sp := range taskSpend {
 		rep.Tasks = append(rep.Tasks, TaskCost{ID: id, ShortID: short.short[id], Title: titles[id], Spend: sp})
 	}
 	slices.SortFunc(rep.Tasks, func(a, b TaskCost) int { return cmp.Or(byCost(a.Spend, b.Spend), strings.Compare(a.ID, b.ID)) })
-	type thread struct{ task, harness, session string }
-	threads := map[thread]Spend{}
-	for _, r := range rows {
-		k := thread{r.Task, r.Harness, r.Session}
-		sp := threads[k]
-		sp.Add(r.Spend)
-		threads[k] = sp
+
+	for uk, sp := range untaskedSpend {
+		rep.Untasked = append(rep.Untasked, UntaskedCost{
+			Repo: uk.repo, Branch: uk.branch, Threads: len(untaskedThreads[uk]), Spend: sp,
+		})
 	}
+	slices.SortFunc(rep.Untasked, func(a, b UntaskedCost) int {
+		return cmp.Or(byCost(a.Spend, b.Spend), strings.Compare(a.Repo, b.Repo), strings.Compare(a.Branch, b.Branch))
+	})
+
 	for k, sp := range threads {
-		rep.Threads = append(rep.Threads, ThreadCost{Task: k.task, TaskShortID: short.short[k.task], Harness: k.harness, Session: k.session, Spend: sp})
+		meta := threadMeta[index.ThreadKey{Harness: k.harness, Session: k.session}]
+		rep.Threads = append(rep.Threads, ThreadCost{
+			Bucket: k.bucket, Task: k.task, TaskShortID: short.short[k.task],
+			Harness: k.harness, Session: k.session, Repo: meta.Repo, Branch: meta.Branch, Spend: sp,
+		})
 	}
 	slices.SortFunc(rep.Threads, func(a, b ThreadCost) int {
 		return cmp.Or(byCost(a.Spend, b.Spend), strings.Compare(a.Task, b.Task),
-			strings.Compare(a.Harness, b.Harness), strings.Compare(a.Session, b.Session))
+			strings.Compare(a.Harness, b.Harness), strings.Compare(a.Session, b.Session),
+			strings.Compare(a.Bucket, b.Bucket))
 	})
 	return rep, nil
 }

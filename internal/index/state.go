@@ -155,7 +155,7 @@ func (ix *Index) taskStates(ctx context.Context, id string) (map[string]TaskStat
 
 	type segRow struct{ task, hlc string }
 	segs, err := query(ctx, ix.db, "task segment states",
-		`SELECT task, max(hlc) FROM segments WHERE retroactive = 0 AND (?1 = '' OR task = ?1) GROUP BY task`,
+		`SELECT task, max(hlc) FROM effective_segments WHERE task <> '' AND retroactive = 0 AND (?1 = '' OR task = ?1) GROUP BY task`,
 		[]any{id}, func(r *sql.Rows) (segRow, error) {
 			var v segRow
 			err := r.Scan(&v.task, &v.hlc)

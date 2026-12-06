@@ -12,7 +12,7 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-// Version is the envelope version written into new events. Spec v0.1 keeps it
+// Version is the envelope version written into new events. Spec v0.2 keeps it
 // at 0: new types and optional fields are absorbed by lenient reads.
 const Version = 0
 
@@ -20,32 +20,34 @@ const Version = 0
 type Type string
 
 const (
-	TaskCreated     Type = "task.created"
-	TaskRenamed     Type = "task.renamed"
-	TaskClosed      Type = "task.closed"
-	TaskReopened    Type = "task.reopened"
-	TicketLinked    Type = "ticket.linked"
-	TicketUnlinked  Type = "ticket.unlinked"
-	TicketRefreshed Type = "ticket.refreshed"
-	PRLinked        Type = "pr.linked"
-	PRUnlinked      Type = "pr.unlinked"
-	PRRefreshed     Type = "pr.refreshed"
-	CommitLinked    Type = "commit.linked"
-	CommitUnlinked  Type = "commit.unlinked"
-	ThreadSeen      Type = "thread.seen"
-	ThreadDismissed Type = "thread.dismissed"
-	ThreadRestored  Type = "thread.restored"
-	SegmentStarted  Type = "segment.started"
-	UsageReported   Type = "usage.reported"
-	SummaryWritten  Type = "summary.written"
+	TaskCreated       Type = "task.created"
+	TaskRenamed       Type = "task.renamed"
+	TaskClosed        Type = "task.closed"
+	TaskReopened      Type = "task.reopened"
+	TicketLinked      Type = "ticket.linked"
+	TicketUnlinked    Type = "ticket.unlinked"
+	TicketRefreshed   Type = "ticket.refreshed"
+	PRLinked          Type = "pr.linked"
+	PRUnlinked        Type = "pr.unlinked"
+	PRRefreshed       Type = "pr.refreshed"
+	CommitLinked      Type = "commit.linked"
+	CommitUnlinked    Type = "commit.unlinked"
+	ThreadSeen        Type = "thread.seen"
+	ThreadDismissed   Type = "thread.dismissed"
+	ThreadRestored    Type = "thread.restored"
+	SegmentStarted    Type = "segment.started"
+	SegmentDetached   Type = "segment.detached"
+	SegmentReassigned Type = "segment.reassigned"
+	UsageReported     Type = "usage.reported"
+	SummaryWritten    Type = "summary.written"
 )
 
-// Types lists every type of spec v0.1.
+// Types lists every type of spec v0.2.
 func Types() []Type {
 	return slices.Clone(typeOrder)
 }
 
-// Known reports whether t is a type of spec v0.1.
+// Known reports whether t is a type of spec v0.2.
 func (t Type) Known() bool {
 	_, ok := specs[t]
 	return ok

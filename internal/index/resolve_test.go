@@ -77,10 +77,14 @@ func TestResolutionLookups(t *testing.T) {
 	for _, tc := range []struct {
 		repo, branch, want string
 	}{
-		{gh, "feature-x", taskA}, // C is closed; A's usage is newer than B's segment
-		{gh, "feature-z", taskE}, // D is not s5's current task
+		// feature-x has 3 distinct effective tasks (A, B, C) -> auto-demoted to shared.
+		{gh, "feature-x", ""},
+		// feature-y has only task A -> binds to A.
+		{gh, "feature-y", taskA},
+		// feature-z has 2 distinct effective tasks (D, E) -> auto-demoted to shared.
+		{gh, "feature-z", ""},
 		{gh, "feature-q", ""},
-		{"github.com/acme/other", "feature-x", ""},
+		{"github.com/acme/other", "feature-y", ""},
 		{gh, "", ""},
 	} {
 		got, ok, err := ix.LatestOpenTaskByBranch(ctx, tc.repo, tc.branch)
@@ -88,7 +92,7 @@ func TestResolutionLookups(t *testing.T) {
 			t.Errorf("LatestOpenTaskByBranch(%q, %q) = %+v, %v, %v; want %q", tc.repo, tc.branch, got, ok, err, tc.want)
 		}
 	}
-	if got, _, _ := ix.LatestOpenTaskByBranch(ctx, gh, "feature-x"); got.Activity == "" || got.Title != "task A" {
+	if got, _, _ := ix.LatestOpenTaskByBranch(ctx, gh, "feature-y"); got.Activity == "" || got.Title != "task A" {
 		t.Errorf("candidate = %+v", got)
 	}
 

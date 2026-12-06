@@ -565,7 +565,7 @@ func (c *Capture) resolve(ctx context.Context, in HookInput) (resolve.Report, er
 	defer closeData()
 	ri := resolve.Input{
 		Harness: in.Harness, Session: in.SessionID, Device: d.Store.Device(),
-		Cwd: in.Cwd, Path: in.TranscriptPath,
+		Cwd: in.Cwd, Path: in.TranscriptPath, DeferPrimaryBranch: true,
 	}
 	if t, ok := transcriptsOf[in.Harness]; ok && ri.Path == "" && t.find != nil {
 		// The transcript may not exist yet; thread.seen then goes without.
@@ -721,6 +721,9 @@ func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
 		return UsageResult{}, err
 	}
 	defer closeData()
+	if in.SessionID != "" && (in.Event == EventStop || in.Event == EventSessionEnd) {
+		c.bindDeferred(ctx, d, in)
+	}
 	trigger := summary.Stop
 	if in.Event == EventSessionEnd {
 		trigger = summary.End
@@ -735,6 +738,60 @@ func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
 	p.Now = c.Now
 	decide, prepare := p.Funcs(trigger)
 	return recordUsage(ctx, d, in, decide, prepare, indexPrompts)
+}
+
+// bindDeferred resolves a session that was left unattached on SessionStart
+// (such as a primary-checkout branch match deferred until Stop) before
+// recording usage. It does nothing for sessions already on a task or
+// explicitly detached.
+func (c *Capture) bindDeferred(ctx context.Context, d *Data, in HookInput) {
+	if _, err := d.Index.Sync(ctx, d.Store); err != nil {
+		c.Log.Printf("%s %s: deferred resolve sync: %v", in.Harness, in.NativeEvent, err)
+		return
+	}
+	st, err := d.Index.SessionState(ctx, in.Harness, in.SessionID)
+	if err != nil || st.HasTask || st.Detached {
+		return
+	}
+	cwd := in.Cwd
+	if cwd == "" {
+		if th, ok, err := d.Index.Thread(ctx, in.Harness, in.SessionID); err == nil && ok {
+			cwd = th.Cwd
+		}
+	}
+	if cwd == "" {
+		return
+	}
+	cfg := c.Config
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	ri := resolve.Input{
+		Harness:     in.Harness,
+		Session:     in.SessionID,
+		Device:      d.Store.Device(),
+		Cwd:         cwd,
+		Path:        in.TranscriptPath,
+		Retroactive: true,
+	}
+	res, rec, err := resolve.NewRecorder(d.Store, d.Index, cfg).Record(ctx, ri)
+	if err != nil {
+		c.Log.Printf("%s %s: deferred resolve: %v", in.Harness, in.NativeEvent, err)
+		return
+	}
+	if !rec.SegmentStarted || res.Task == nil || c.LiveDir == "" {
+		return
+	}
+	shortID := ""
+	if t, err := d.Tasks.Resolve(ctx, res.Task.ID); err == nil {
+		shortID = t.ShortID
+	}
+	c.updateLive(in, func(s *live.State) {
+		s.TaskID = res.Task.ID
+		s.TaskShortID = shortID
+		s.TaskTitle = res.Task.Title
+		s.ResolveSource = string(res.Source)
+	})
 }
 
 // WorkerBudget bounds a detached worker. Nobody waits for it, but a stuck
