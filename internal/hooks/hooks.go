@@ -20,6 +20,7 @@ import (
 
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/index"
+	"github.com/allanclempe/skein/internal/live"
 	"github.com/allanclempe/skein/internal/resolve"
 	"github.com/allanclempe/skein/internal/store"
 	"github.com/allanclempe/skein/internal/summary"
@@ -30,6 +31,7 @@ import (
 const (
 	EventSessionStart = "session_start"
 	EventPrompt       = "prompt"
+	EventNotification = "notification"
 	EventStop         = "stop"
 	EventSessionEnd   = "session_end"
 )
@@ -51,6 +53,9 @@ type HookInput struct {
 	Prompt string `json:"prompt,omitempty"`
 	// Reason is why a session ended, on EventSessionEnd.
 	Reason string `json:"reason,omitempty"`
+	// NotificationType is why a harness notified the user, on
+	// EventNotification (e.g. permission_prompt, elicitation_dialog, idle_prompt).
+	NotificationType string `json:"notification_type,omitempty"`
 	// Raw is the harness's input as received.
 	Raw json.RawMessage `json:"-"`
 }
@@ -242,7 +247,7 @@ func Budget(event string) time.Duration {
 	switch event {
 	case EventPrompt:
 		return 2 * time.Second
-	case EventSessionEnd:
+	case EventSessionEnd, EventNotification:
 		return time.Second
 	default:
 		return 5 * time.Second
@@ -419,23 +424,98 @@ type Capture struct {
 	Now func() time.Time
 	// NudgeBudget bounds the nudge on Stop; 0 means NudgeBudget.
 	NudgeBudget time.Duration
+	// LiveDir is where runtime live-session JSON files are written
+	// (ADR 0034); empty disables live state writes.
+	LiveDir string
+	// Proc detects the ancestor harness PID/start-time/tty; nil uses
+	// live.DetectHarnessProc.
+	Proc func() live.ProcInfo
+	// Env reads terminal/multiplexer anchors; nil uses live.CaptureEnv.
+	Env func() live.EnvAnchors
 
 	once    sync.Once
 	tickets *TicketMatcher
 }
 
 // Dispatcher routes the normalized events to c's handlers: SessionStart
-// resolves and records the session, a prompt suggests the tasks of the
-// ticket keys it names, Stop nudges once to attach a substantial
-// unattached session, and Stop and SessionEnd hand the transcript to a
-// detached worker.
+// resolves and records the session, a prompt updates live state and suggests
+// tasks of ticket keys it names, Notification records needs-you state, Stop
+// nudges once to attach a substantial unattached session, and Stop and
+// SessionEnd hand the transcript to a detached worker.
 func (c *Capture) Dispatcher() *Dispatcher {
 	d := NewDispatcher()
 	d.Handle(EventSessionStart, c.SessionStart)
 	d.Handle(EventPrompt, c.Prompt)
+	d.Handle(EventNotification, c.Notification)
 	d.Handle(EventStop, c.Stop)
-	d.Handle(EventSessionEnd, c.Detach)
+	d.Handle(EventSessionEnd, c.SessionEnd)
 	return d
+}
+
+func (c *Capture) procInfo() live.ProcInfo {
+	if c.Proc != nil {
+		return c.Proc()
+	}
+	return live.DetectHarnessProc()
+}
+
+func (c *Capture) envAnchors() live.EnvAnchors {
+	if c.Env != nil {
+		return c.Env()
+	}
+	return live.CaptureEnv()
+}
+
+// updateLive updates the runtime live file for in without touching SQLite.
+// Failures are logged and never fail the hook.
+func (c *Capture) updateLive(in HookInput, fn func(*live.State)) {
+	if c.LiveDir == "" || in.Harness == "" || in.SessionID == "" {
+		return
+	}
+	err := live.Update(c.LiveDir, in.Harness, in.SessionID, func(s *live.State) {
+		p := c.procInfo()
+		if p.PID > 0 {
+			s.PID = p.PID
+			s.ProcessStartTicks = p.StartTicks
+		}
+		if p.TTY != "" {
+			s.TTY = p.TTY
+		}
+		env := c.envAnchors()
+		if env.TmuxPane != "" {
+			s.TmuxPane = env.TmuxPane
+		}
+		if env.KittyWindowID != "" {
+			s.KittyWindowID = env.KittyWindowID
+		}
+		if env.WeztermPane != "" {
+			s.WeztermPane = env.WeztermPane
+		}
+		if env.TermSessionID != "" {
+			s.TermSessionID = env.TermSessionID
+		}
+		if in.Cwd != "" && in.Cwd != s.Cwd {
+			s.Cwd = in.Cwd
+			s.GitDir = live.ResolveGitDir(in.Cwd)
+		} else if s.GitDir == "" && s.Cwd != "" {
+			s.GitDir = live.ResolveGitDir(s.Cwd)
+		}
+		if s.GitDir != "" {
+			if b := live.ReadHeadBranch(s.GitDir); b != "" {
+				s.Branch = b
+			}
+		}
+		if in.TranscriptPath != "" {
+			s.TranscriptPath = in.TranscriptPath
+		}
+		s.UpdatedAt = c.now().UTC()
+		if fn != nil {
+			fn(s)
+		}
+	})
+	if err != nil {
+		c.Log.Printf("%s %s: live state: %v", in.Harness, in.NativeEvent, err)
+	}
 }
 
 // SessionStart records the thread and resolves its task in-process, as
@@ -451,6 +531,29 @@ func (c *Capture) SessionStart(ctx context.Context, in HookInput) (HookOutput, e
 	if err != nil {
 		c.Log.Printf("%s %s: %v", in.Harness, in.NativeEvent, err)
 	}
+	c.updateLive(in, func(s *live.State) {
+		s.State = live.StateWaiting
+		s.Notification = ""
+		if report.Repo != "" {
+			s.Repo = report.Repo
+		}
+		if report.Worktree != "" {
+			s.Worktree = report.Worktree
+		}
+		if report.Branch != "" {
+			s.Branch = report.Branch
+		}
+		if report.Source != "" {
+			s.ResolveSource = string(report.Source)
+		}
+		if report.Task != nil {
+			s.TaskID = report.Task.ID
+			s.TaskShortID = report.Task.ShortID
+			s.TaskTitle = report.Task.Title
+		} else {
+			s.TaskID, s.TaskShortID, s.TaskTitle = "", "", ""
+		}
+	})
 	return HookOutput{Context: SessionContext(in.SessionID, report)}, nil
 }
 
@@ -501,6 +604,15 @@ func (c *Capture) matcher() *TicketMatcher {
 // suggests: nothing is recorded, and the prompt is never stored or
 // logged. A prompt without a key returns before opening anything.
 func (c *Capture) Prompt(ctx context.Context, in HookInput) (HookOutput, error) {
+	if in.SessionID != "" {
+		c.updateLive(in, func(s *live.State) {
+			s.State = live.StateWorking
+			s.Notification = ""
+			if sn := live.RedactedSnippet(in.Prompt, live.MaxPromptSnippetRunes); sn != "" {
+				s.LastPrompt = sn
+			}
+		})
+	}
 	keys := c.matcher().ExtractTicketKeys(in.Prompt)
 	if len(keys) == 0 || in.SessionID == "" {
 		return HookOutput{}, nil
@@ -551,6 +663,35 @@ func (c *Capture) Prompt(ctx context.Context, in HookInput) (HookOutput, error) 
 	}
 	lines = append(lines, "        "+where+"; if the work moves there, switch this session (session:"+in.SessionID+")")
 	return HookOutput{Context: strings.Join(lines, "\n")}, nil
+}
+
+// Notification updates live state when the harness asks for user attention
+// (e.g. permission_prompt or elicitation_dialog), without opening SQLite.
+func (c *Capture) Notification(_ context.Context, in HookInput) (HookOutput, error) {
+	if in.SessionID == "" {
+		return HookOutput{}, nil
+	}
+	c.updateLive(in, func(s *live.State) {
+		s.Notification = in.NotificationType
+		if in.NotificationType == "idle_prompt" {
+			s.State = live.StateWaiting
+		} else {
+			s.State = live.StateNeedsYou
+		}
+	})
+	return HookOutput{}, nil
+}
+
+// SessionEnd marks the live session ended and hands the transcript to a
+// detached worker.
+func (c *Capture) SessionEnd(ctx context.Context, in HookInput) (HookOutput, error) {
+	if in.SessionID != "" {
+		c.updateLive(in, func(s *live.State) {
+			s.State = live.StateEnded
+			s.Notification = ""
+		})
+	}
+	return c.Detach(ctx, in)
 }
 
 // Detach hands in to a detached worker, so Stop and SessionEnd return at

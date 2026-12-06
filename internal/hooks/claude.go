@@ -25,6 +25,7 @@ func init() { register(Claude{}) }
 var claudeEvents = []hookEvent{
 	{"SessionStart", "session-start", EventSessionStart, 10},
 	{"UserPromptSubmit", "user-prompt", EventPrompt, 10},
+	{"Notification", "notification", EventNotification, 5},
 	{"Stop", "stop", EventStop, 10},
 	{"SessionEnd", "session-end", EventSessionEnd, 5},
 }
@@ -130,13 +131,14 @@ func (c Claude) Status(o InstallOptions) (Status, error) {
 
 // claudeInput is Claude Code's hook input; unknown fields are ignored.
 type claudeInput struct {
-	SessionID      string `json:"session_id"`
-	TranscriptPath string `json:"transcript_path"`
-	Cwd            string `json:"cwd"`
-	HookEventName  string `json:"hook_event_name"`
-	Source         string `json:"source"`
-	Prompt         string `json:"prompt"`
-	Reason         string `json:"reason"`
+	SessionID        string `json:"session_id"`
+	TranscriptPath   string `json:"transcript_path"`
+	Cwd              string `json:"cwd"`
+	HookEventName    string `json:"hook_event_name"`
+	Source           string `json:"source"`
+	Prompt           string `json:"prompt"`
+	Reason           string `json:"reason"`
+	NotificationType string `json:"notification_type"`
 }
 
 // Decode implements Harness. The event named in the command wins over
@@ -154,16 +156,17 @@ func (c Claude) Decode(native string, raw []byte) (HookInput, error) {
 		native = e.native
 	}
 	return HookInput{
-		Harness:        c.Name(),
-		Event:          c.Normalize(native),
-		NativeEvent:    native,
-		SessionID:      ci.SessionID,
-		TranscriptPath: ci.TranscriptPath,
-		Cwd:            ci.Cwd,
-		Source:         ci.Source,
-		Prompt:         ci.Prompt,
-		Reason:         ci.Reason,
-		Raw:            raw,
+		Harness:          c.Name(),
+		Event:            c.Normalize(native),
+		NativeEvent:      native,
+		SessionID:        ci.SessionID,
+		TranscriptPath:   ci.TranscriptPath,
+		Cwd:              ci.Cwd,
+		Source:           ci.Source,
+		Prompt:           ci.Prompt,
+		Reason:           ci.Reason,
+		NotificationType: ci.NotificationType,
+		Raw:              raw,
 	}, nil
 }
 

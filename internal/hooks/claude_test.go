@@ -61,7 +61,7 @@ func TestClaudeInstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "SessionStart=added UserPromptSubmit=added Stop=added SessionEnd=added"; actions(ch) != want || !ch.Changed || ch.Path != path || ch.Scope != ScopeUser {
+	if want := "SessionStart=added UserPromptSubmit=added Notification=added Stop=added SessionEnd=added"; actions(ch) != want || !ch.Changed || ch.Path != path || ch.Scope != ScopeUser {
 		t.Errorf("change = %+v, want %s", ch, want)
 	}
 	root, err := ParseObject([]byte(read(t, path)))
@@ -72,7 +72,7 @@ func TestClaudeInstall(t *testing.T) {
 		t.Errorf("top-level keys = %s", got)
 	}
 	hooks := root.vals["hooks"].(*Object)
-	if got := strings.Join(hooks.Keys(), ","); got != "PreToolUse,Stop,SessionStart,UserPromptSubmit,SessionEnd" {
+	if got := strings.Join(hooks.Keys(), ","); got != "PreToolUse,Stop,SessionStart,UserPromptSubmit,Notification,SessionEnd" {
 		t.Errorf("events = %s", got)
 	}
 	stop := hooks.vals["Stop"].([]any)
@@ -104,7 +104,7 @@ func TestClaudeInstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ch.Changed || actions(ch) != "SessionStart=unchanged UserPromptSubmit=unchanged Stop=unchanged SessionEnd=unchanged" {
+	if ch.Changed || actions(ch) != "SessionStart=unchanged UserPromptSubmit=unchanged Notification=unchanged Stop=unchanged SessionEnd=unchanged" {
 		t.Errorf("rerun = %+v", ch)
 	}
 	if read(t, path) != before {
@@ -168,7 +168,7 @@ func TestClaudeUninstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "SessionStart=removed UserPromptSubmit=removed Stop=removed SessionEnd=removed PreToolUse=removed"; actions(ch) != want {
+	if want := "SessionStart=removed UserPromptSubmit=removed Notification=removed Stop=removed SessionEnd=removed PreToolUse=removed"; actions(ch) != want {
 		t.Errorf("change = %s, want %s", actions(ch), want)
 	}
 	want, _ := ParseObject([]byte(existing))
@@ -322,14 +322,18 @@ func TestClaudeDecode(t *testing.T) {
 			}
 		}
 	}
-	for arg, native := range map[string]string{"session-start": "SessionStart", "user-prompt": "UserPromptSubmit", "stop": "Stop", "session-end": "SessionEnd"} {
+	for arg, native := range map[string]string{"session-start": "SessionStart", "user-prompt": "UserPromptSubmit", "notification": "Notification", "stop": "Stop", "session-end": "SessionEnd"} {
 		in, err := c.Decode(arg, []byte(`{}`))
 		if err != nil || in.NativeEvent != native || in.Event != c.Normalize(native) || in.Event == "" {
 			t.Errorf("Decode(%q) = %+v, %v", arg, in, err)
 		}
 	}
-	if in, err := c.Decode("Notification", []byte(`{}`)); err != nil || in.Event != "" {
+	if in, err := c.Decode("PreCompact", []byte(`{}`)); err != nil || in.Event != "" {
 		t.Errorf("unknown event = %+v, %v", in, err)
+	}
+	if in, err := c.Decode("notification", []byte(`{"session_id":"s1","notification_type":"permission_prompt"}`)); err != nil ||
+		in.Event != EventNotification || in.NativeEvent != "Notification" || in.NotificationType != "permission_prompt" {
+		t.Errorf("notification decode = %+v, %v", in, err)
 	}
 	if _, err := c.Decode("Stop", []byte(`nope`)); err == nil {
 		t.Error("invalid input decoded")
