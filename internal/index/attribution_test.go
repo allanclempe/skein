@@ -72,6 +72,17 @@ func TestBranchAttributionHardening(t *testing.T) {
 			t.Fatalf("wip with 2 tasks should be demoted, got %+v, %v, %v", got, ok, err)
 		}
 
+		// Moving s2 to main must NOT un-demote wip (permanent auto-demotion).
+		cMove := &corpus{t: t}
+		cMove.add(laptop, 35, event.ThreadSeen, "", event.ThreadSeenData{
+			Harness: "claude", Session: "s2", Cwd: "/work/app", StartedAt: started,
+			Branch: "main", Repo: gh, Worktree: "/work/app",
+		})
+		applyEvents(t, ix, cMove.events)
+		if got, ok, err := ix.LatestOpenTaskByBranch(ctx, gh, "wip"); err != nil || ok {
+			t.Fatalf("wip should remain permanently demoted after s2 moved to main, got %+v, %v, %v", got, ok, err)
+		}
+
 		// Reassigning seg2 from taskB to taskA leaves only 1 distinct effective task -> branch binds again.
 		c2 := &corpus{t: t}
 		c2.add(laptop, 40, event.SegmentReassigned, "", event.SegmentReassignedData{Segment: seg2.ID, To: taskA})
@@ -173,11 +184,16 @@ func TestSegmentDetachedAndReassignedFold(t *testing.T) {
 		Branch: "feat-b", Repo: "github.com/acme/app", Worktree: "/work/app",
 	})
 	seg2 := c4.add(laptop, 85, event.SegmentStarted, taskA, event.SegmentStartedData{
-		Harness: "claude", Session: "s2", Via: event.ViaExplicit,
+		Harness: "claude", Session: "s2", Retroactive: true, Via: event.ViaBranch,
 	})
-	c4.add(laptop, 90, event.SegmentDetached, "", event.SegmentDetachedData{Harness: "claude", Session: "s2"})
+	det2 := c4.add(laptop, 90, event.SegmentDetached, "", event.SegmentDetachedData{Harness: "claude", Session: "s2"})
+	// Pre-attach usage (segment: "") stays adopted by seg2 on taskA.
+	c4.add(laptop, 92, event.UsageReported, "", event.UsageReportedData{
+		Harness: "claude", Session: "s2", Segment: "", Model: "claude-opus-5-5", Input: 300,
+	})
+	// Post-detach usage (segment: det2.ID) lands in AdHoc, NOT adopted by seg2!
 	c4.add(laptop, 95, event.UsageReported, "", event.UsageReportedData{
-		Harness: "claude", Session: "s2", Segment: "", Model: "claude-opus-5-5", Input: 500,
+		Harness: "claude", Session: "s2", Segment: det2.ID, Model: "claude-opus-5-5", Input: 500,
 	})
 	applyEvents(t, ix, c4.events)
 
@@ -186,11 +202,41 @@ func TestSegmentDetachedAndReassignedFold(t *testing.T) {
 		t.Fatalf("SessionState(s2) after detach = %+v, %v", st2, err)
 	}
 	bounds, err := ix.ThreadSegmentBoundaries(ctx, "claude", "s2")
-	if err != nil || len(bounds) != 2 || bounds[0].ID != seg2.ID || bounds[1].ID != "" {
+	if err != nil || len(bounds) != 2 || bounds[0].ID != seg2.ID || bounds[1].ID != det2.ID {
 		t.Fatalf("ThreadSegmentBoundaries(s2) = %+v, %v", bounds, err)
 	}
 	rows2, err := ix.UsageRows(ctx, UsageFilter{Harness: "claude", Session: "s2"})
-	if err != nil || len(rows2) != 1 || rows2[0].Task != "" || !rows2[0].AdHoc {
-		t.Fatalf("UsageRows(s2) = %+v, %v; want AdHoc=true", rows2, err)
+	if err != nil || len(rows2) != 2 {
+		t.Fatalf("UsageRows(s2) = %+v, %v; want 2 rows (ad-hoc + taskA)", rows2, err)
+	}
+	if rows2[0].Task != "" || !rows2[0].AdHoc || rows2[0].Input != 500 {
+		t.Fatalf("post-detach row = %+v; want Task='', AdHoc=true, Input=500", rows2[0])
+	}
+	if rows2[1].Task != taskA || rows2[1].AdHoc || rows2[1].Input != 300 {
+		t.Fatalf("pre-attach retroactive row = %+v; want Task=%s, AdHoc=false, Input=300", rows2[1], taskA)
+	}
+
+	// Reassigning a retroactive segment to "" (--segment --untasked without detach)
+	// must classify its adopted "" usage as AdHoc (not untasked or older task).
+	c5 := &corpus{t: t}
+	c5.add(laptop, 100, event.ThreadSeen, "", event.ThreadSeenData{
+		Harness: "claude", Session: "s3", Cwd: "/work/app", StartedAt: started,
+		Branch: "feat-c", Repo: "github.com/acme/app", Worktree: "/work/app",
+	})
+	c5.add(laptop, 105, event.SegmentStarted, taskA, event.SegmentStartedData{
+		Harness: "claude", Session: "s3", Retroactive: true, Via: event.ViaTriage,
+	})
+	seg3b := c5.add(laptop, 110, event.SegmentStarted, taskB, event.SegmentStartedData{
+		Harness: "claude", Session: "s3", Retroactive: true, Via: event.ViaTriage,
+	})
+	c5.add(laptop, 115, event.UsageReported, "", event.UsageReportedData{
+		Harness: "claude", Session: "s3", Segment: "", Model: "claude-opus-5-5", Input: 700,
+	})
+	c5.add(laptop, 120, event.SegmentReassigned, "", event.SegmentReassignedData{Segment: seg3b.ID, To: ""})
+	applyEvents(t, ix, c5.events)
+
+	rows3, err := ix.UsageRows(ctx, UsageFilter{Harness: "claude", Session: "s3"})
+	if err != nil || len(rows3) != 1 || rows3[0].Task != "" || !rows3[0].AdHoc || rows3[0].Input != 700 {
+		t.Fatalf("UsageRows(s3) after retroactive segment reassigned to '' = %+v, %v; want AdHoc=true", rows3, err)
 	}
 }

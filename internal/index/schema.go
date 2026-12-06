@@ -202,6 +202,18 @@ CREATE INDEX segment_reassignments_task ON segment_reassignments (task);
 CREATE INDEX threads_repo_branch ON threads (repo, branch);
 CREATE INDEX threads_worktree ON threads (device, worktree);
 
+-- Every (repo, branch) a thread has ever been seen on, derived from
+-- thread.seen. Append-only so branch auto-demotion stays permanent even
+-- after a thread moves to another branch.
+CREATE TABLE thread_branches (
+	harness TEXT NOT NULL,
+	session TEXT NOT NULL,
+	repo    TEXT NOT NULL,
+	branch  TEXT NOT NULL,
+	PRIMARY KEY (harness, session, repo, branch)
+);
+CREATE INDEX thread_branches_repo_branch ON thread_branches (repo, branch);
+
 CREATE TABLE usage (
 	harness               TEXT NOT NULL,
 	session               TEXT NOT NULL,
@@ -278,10 +290,11 @@ WHERE s.task <> ''
 
 -- Usage with the segment and effective task it counts toward. Unattached
 -- usage (segment_id = '') is adopted by the thread's latest retroactive
--- segment with a non-empty effective task; usage rows themselves are never
--- rewritten. attributed_segment and task are NULL while nothing claims the
--- usage; reassigned_untasked is 1 when the usage's segment was explicitly
--- reassigned to '' (acknowledged ad-hoc).
+-- segment (even if reassigned to '', so it is classified as ad-hoc rather
+-- than untasked or falling back to an older retroactive segment); usage
+-- rows themselves are never rewritten. Post-detach usage carries the
+-- segment.detached event id as segment_id so it is never adopted by an
+-- earlier retroactive segment.
 CREATE VIEW attributed_usage AS
 SELECT u.harness, u.session, u.segment_id, u.model,
 	s.id AS attributed_segment, NULLIF(s.task, '') AS task,
@@ -292,7 +305,7 @@ FROM usage u
 LEFT JOIN effective_segments s ON s.id = CASE
 	WHEN u.segment_id <> '' THEN u.segment_id
 	ELSE (SELECT r.id FROM effective_segments r
-		WHERE r.harness = u.harness AND r.session = u.session AND r.retroactive = 1 AND r.task <> ''
+		WHERE r.harness = u.harness AND r.session = u.session AND r.retroactive = 1
 		ORDER BY r.hlc DESC LIMIT 1)
 END;
 `

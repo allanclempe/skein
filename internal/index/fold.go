@@ -427,6 +427,7 @@ const (
 	upsertThreadDismissed = `INSERT INTO threads (harness, session, dismissed, dismissed_hlc) VALUES (?1, ?2, ?3, ?4)
 		ON CONFLICT (harness, session) DO UPDATE SET dismissed = excluded.dismissed, dismissed_hlc = excluded.dismissed_hlc
 		WHERE excluded.dismissed_hlc > threads.dismissed_hlc`
+	insertThreadBranch        = `INSERT OR IGNORE INTO thread_branches (harness, session, repo, branch) VALUES (?, ?, ?, ?)`
 	insertSegment             = `INSERT OR IGNORE INTO segments (id, task, harness, session, retroactive, via, hlc) VALUES (?, ?, ?, ?, ?, ?, ?)`
 	insertSegmentDetach       = `INSERT OR IGNORE INTO segment_detaches (id, harness, session, hlc) VALUES (?, ?, ?, ?)`
 	upsertSegmentReassignment = `INSERT INTO segment_reassignments (segment_id, task, hlc) VALUES (?1, ?2, ?3)
@@ -569,6 +570,11 @@ func (f *folder) apply(e event.Event) error {
 		started := ""
 		if !p.StartedAt.IsZero() {
 			started = p.StartedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if p.Repo != "" && p.Branch != "" {
+			if err := f.exec(insertThreadBranch, p.Harness, p.Session, p.Repo, p.Branch); err != nil {
+				return err
+			}
 		}
 		return f.exec(upsertThreadSeen, p.Harness, p.Session, p.Cwd, started, p.Branch, p.Path, p.Repo, p.Worktree, e.Device, e.HLC)
 	case event.ThreadDismissed:

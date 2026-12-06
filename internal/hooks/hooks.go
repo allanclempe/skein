@@ -721,7 +721,7 @@ func (c *Capture) Work(ctx context.Context, in HookInput) (UsageResult, error) {
 		return UsageResult{}, err
 	}
 	defer closeData()
-	if in.SessionID != "" && (in.Event == EventStop || in.Event == EventSessionEnd) {
+	if in.SessionID != "" && in.Event == EventStop {
 		c.bindDeferred(ctx, d, in)
 	}
 	trigger := summary.Stop
@@ -753,11 +753,13 @@ func (c *Capture) bindDeferred(ctx context.Context, d *Data, in HookInput) {
 	if err != nil || st.HasTask || st.Detached {
 		return
 	}
+	th, seen, err := d.Index.Thread(ctx, in.Harness, in.SessionID)
+	if err != nil || (seen && th.Dismissed) {
+		return
+	}
 	cwd := in.Cwd
-	if cwd == "" {
-		if th, ok, err := d.Index.Thread(ctx, in.Harness, in.SessionID); err == nil && ok {
-			cwd = th.Cwd
-		}
+	if cwd == "" && seen {
+		cwd = th.Cwd
 	}
 	if cwd == "" {
 		return

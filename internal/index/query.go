@@ -462,12 +462,14 @@ type SegmentBoundary struct {
 }
 
 // ThreadSegmentBoundaries returns the thread's segment.started and
-// segment.detached boundaries, oldest first by HLC.
+// segment.detached boundaries, oldest first by HLC. Each boundary carries
+// its event ULID so post-detach usage is keyed by the detach event id and
+// never collides with pre-segment "" usage or triggers retroactive adoption.
 func (ix *Index) ThreadSegmentBoundaries(ctx context.Context, harness, session string) ([]SegmentBoundary, error) {
 	return query(ctx, ix.db, "thread segment boundaries",
 		`SELECT id, hlc FROM segments WHERE harness = ?1 AND session = ?2
 		UNION ALL
-		SELECT '', hlc FROM segment_detaches WHERE harness = ?1 AND session = ?2
+		SELECT id, hlc FROM segment_detaches WHERE harness = ?1 AND session = ?2
 		ORDER BY hlc`,
 		[]any{harness, session}, func(r *sql.Rows) (SegmentBoundary, error) {
 			var b SegmentBoundary
@@ -586,7 +588,8 @@ func (ix *Index) UsageRows(ctx context.Context, f UsageFilter) ([]UsageRow, erro
 			CASE WHEN u.task IS NULL AND (
 				u.reassigned_untasked = 1
 				OR coalesce(th.dismissed, 0) = 1
-				OR EXISTS (SELECT 1 FROM segment_detaches d WHERE d.harness = u.harness AND d.session = u.session)
+				OR EXISTS (SELECT 1 FROM segment_detaches d WHERE d.id = u.segment_id)
+				OR (u.segment_id = '' AND EXISTS (SELECT 1 FROM segment_detaches d WHERE d.harness = u.harness AND d.session = u.session))
 			) THEN 1 ELSE 0 END AS ad_hoc
 		FROM attributed_usage u
 		LEFT JOIN threads th ON th.harness = u.harness AND th.session = u.session

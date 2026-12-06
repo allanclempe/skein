@@ -609,9 +609,9 @@ func TestDetachBoundarySplitsUsageToUnattached(t *testing.T) {
 	a := taskid.New()
 	f.add(a, event.TaskCreatedData{Title: "A"})
 	segID, atA := f.add(a, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "s1", Via: event.ViaExplicit})
-	_, atDetach := f.add("", event.SegmentDetachedData{Harness: event.HarnessClaude, Session: "s1"})
+	detachID, atDetach := f.add("", event.SegmentDetachedData{Harness: event.HarnessClaude, Session: "s1"})
 
-	// Point before detach goes to segID; point after detach goes to "".
+	// Point before detach goes to segID; point after detach goes to detachID.
 	m.set("/mock/s1.jsonl", report("s1",
 		point(atA.Add(time.Millisecond), "opus", 100, 0),
 		point(atDetach.Add(time.Minute), "opus", 200, 0),
@@ -621,8 +621,8 @@ func TestDetachBoundarySplitsUsageToUnattached(t *testing.T) {
 	if u[segID+"/opus"].Input != 100 {
 		t.Errorf("before detach usage = %+v; want Input=100", u[segID+"/opus"])
 	}
-	if u["/opus"].Input != 200 {
-		t.Errorf("after detach usage = %+v; want Input=200", u["/opus"])
+	if u[detachID+"/opus"].Input != 200 {
+		t.Errorf("after detach usage = %+v; want Input=200", u[detachID+"/opus"])
 	}
 }
 

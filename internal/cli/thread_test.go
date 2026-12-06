@@ -145,4 +145,15 @@ func TestThreadDetachAndMoveAndThreeBucketCost(t *testing.T) {
 			t.Errorf("cost output lacks %q:\n%s", want, out)
 		}
 	}
+
+	// 5. Re-attaching a detached thread via `skein inbox attach` to a task whose
+	//    previous segment was retroactive must write a new segment (not no-op).
+	mustRun(t, home, "inbox", "attach", "s-untasked", taskA)
+	mustRun(t, home, "thread", "detach", "s-untasked")
+	reattach := decodeJSON[struct {
+		Changed bool `json:"changed"`
+	}](t, mustRun(t, home, "inbox", "attach", "s-untasked", taskA, "--json"))
+	if !reattach.Changed {
+		t.Fatalf("inbox attach after detach no-oped; want Changed=true")
+	}
 }

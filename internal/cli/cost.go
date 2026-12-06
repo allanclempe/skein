@@ -138,11 +138,12 @@ func writeCost(w io.Writer, rep task.CostReport, by string, singleTask bool) err
 		}
 		if !singleTask {
 			fmt.Fprintln(w)
+			shares := bucketShares(rep.Buckets, rep.Total)
 			bw := newTable(w)
 			fmt.Fprintln(bw, "BUCKET\t"+usageColumns+"\tSHARE")
-			fmt.Fprintln(bw, "tasks\t"+bucketUsageCells(rep.Buckets.Tasks)+"\t"+bucketShare(rep.Buckets.Tasks, rep.Total))
-			fmt.Fprintln(bw, "untasked\t"+bucketUsageCells(rep.Buckets.Untasked)+"\t"+bucketShare(rep.Buckets.Untasked, rep.Total))
-			fmt.Fprintln(bw, "ad-hoc\t"+bucketUsageCells(rep.Buckets.AdHoc)+"\t"+bucketShare(rep.Buckets.AdHoc, rep.Total))
+			fmt.Fprintln(bw, "tasks\t"+bucketUsageCells(rep.Buckets.Tasks)+"\t"+shares[0])
+			fmt.Fprintln(bw, "untasked\t"+bucketUsageCells(rep.Buckets.Untasked)+"\t"+shares[1])
+			fmt.Fprintln(bw, "ad-hoc\t"+bucketUsageCells(rep.Buckets.AdHoc)+"\t"+shares[2])
 			fmt.Fprintln(bw, "total\t"+usageCells(rep.Total)+"\t100%")
 			return bw.Flush()
 		}
@@ -199,20 +200,54 @@ func untaskedLabel(u task.UntaskedCost) string {
 	return fmt.Sprintf("%s (%d %s)", base, u.Threads, plural(u.Threads, "thread", "threads"))
 }
 
-// bucketShare returns part's share of total as a percentage string, using
-// cost_usd when total has a non-zero cost, else total tokens.
-func bucketShare(part, tot task.Spend) string {
-	if tot.CostUSD != nil && *tot.CostUSD > 0 {
-		var p float64
-		if part.CostUSD != nil {
-			p = *part.CostUSD
+// bucketShares computes integer percentage shares for [tasks, untasked, ad-hoc]
+// using largest-remainder rounding so the displayed percentages always sum to
+// 100%. Uses cost_usd when total has no unknown-cost usage and cost > 0, else
+// total tokens.
+func bucketShares(b task.CostBuckets, tot task.Spend) [3]string {
+	parts := [3]task.Spend{b.Tasks, b.Untasked, b.AdHoc}
+	var vals [3]float64
+	var sum float64
+	if !tot.Unknown && tot.CostUSD != nil && *tot.CostUSD > 0 {
+		sum = *tot.CostUSD
+		for i, p := range parts {
+			if p.CostUSD != nil {
+				vals[i] = *p.CostUSD
+			}
 		}
-		return fmt.Sprintf("%.0f%%", (p / *tot.CostUSD)*100)
+	} else {
+		totTok := tot.Input + tot.Output + tot.CacheRead + tot.CacheWrite
+		sum = float64(totTok)
+		for i, p := range parts {
+			vals[i] = float64(p.Input + p.Output + p.CacheRead + p.CacheWrite)
+		}
 	}
-	totTok := tot.Input + tot.Output + tot.CacheRead + tot.CacheWrite
-	if totTok > 0 {
-		partTok := part.Input + part.Output + part.CacheRead + part.CacheWrite
-		return fmt.Sprintf("%.0f%%", (float64(partTok)/float64(totTok))*100)
+	if sum <= 0 {
+		return [3]string{"0%", "0%", "0%"}
 	}
-	return "0%"
+	var floors [3]int
+	var rems [3]float64
+	rem := 100
+	for i, v := range vals {
+		exact := (v / sum) * 100
+		floors[i] = int(exact)
+		rems[i] = exact - float64(floors[i])
+		rem -= floors[i]
+	}
+	for rem > 0 {
+		best := 0
+		for i := 1; i < 3; i++ {
+			if rems[i] > rems[best] {
+				best = i
+			}
+		}
+		floors[best]++
+		rems[best] = -1
+		rem--
+	}
+	return [3]string{
+		fmt.Sprintf("%d%%", floors[0]),
+		fmt.Sprintf("%d%%", floors[1]),
+		fmt.Sprintf("%d%%", floors[2]),
+	}
 }

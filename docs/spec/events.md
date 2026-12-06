@@ -64,7 +64,7 @@ v0.2 extends v0.1 with segment provenance (`via?` on `segment.started`), `segmen
 - **`state`** (in `pr.refreshed`): `open`, `merged` or `closed` (closed without being merged). **`draft`** is `true` only for an open pull request that is a draft; omitted, it is `false`.
 - **`started_at`:** RFC 3339 timestamp in UTC (`Z` suffix), when the harness session started.
 - **`cwd`**, **`path`**, **`worktree`:** absolute paths on the writing device: the session's working directory, its transcript file, and the root of the git worktree it runs in.
-- **`segment`:** id of the `segment.started` event the usage belongs to, or `""` while the thread has no segment (unattached usage).
+- **`segment`:** id of the `segment.started` event (or `segment.detached` event for post-detach ad-hoc usage) the usage belongs to, or `""` while the thread has no segment yet (unattached usage).
 - **`via`** (in `segment.started`): provenance of how the segment was attributed: `explicit`, `triage`, `ticket`, `branch`, or `pr`; omitted when unknown (legacy v0.1 events).
 - **`to`** (in `segment.reassigned`): ULID of the target task, or omitted/`""` to reassign the segment to acknowledged ad-hoc.
 

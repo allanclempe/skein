@@ -155,6 +155,52 @@ func TestPrimaryCheckoutBranchBindingDeferredUntilStop(t *testing.T) {
 	if err != nil || st.HasTask || !st.Detached {
 		t.Fatalf("after resume+Stop, detached session state = %+v, %v; want Detached=true", st, err)
 	}
+
+	// 5. SessionEnd alone (zero-turn abandoned session) must NOT bind deferred branch.
+	abandonedPath := filepath.Join(t.TempDir(), "s-abandoned.jsonl")
+	writeMinimalTranscript(t, abandonedPath, "s-abandoned", f.repo, time.Now().UTC())
+	if _, err := f.capture.SessionStart(ctx, HookInput{
+		Harness: "claude", Event: EventSessionStart, NativeEvent: "SessionStart",
+		SessionID: "s-abandoned", Cwd: f.repo, TranscriptPath: abandonedPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.capture.Work(ctx, HookInput{
+		Harness: "claude", Event: EventSessionEnd, NativeEvent: "SessionEnd",
+		SessionID: "s-abandoned", Cwd: f.repo, TranscriptPath: abandonedPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, on, err := f.index.SessionCurrentTask(ctx, "claude", "s-abandoned"); err != nil || on {
+		t.Fatalf("SessionEnd bound abandoned session: on=%v, err=%v", on, err)
+	}
+
+	// 6. Dismissed thread in primary checkout must NOT be bound at Stop.
+	dismissedPath := filepath.Join(t.TempDir(), "s-dismissed.jsonl")
+	writeMinimalTranscript(t, dismissedPath, "s-dismissed", f.repo, time.Now().UTC())
+	if _, err := f.capture.SessionStart(ctx, HookInput{
+		Harness: "claude", Event: EventSessionStart, NativeEvent: "SessionStart",
+		SessionID: "s-dismissed", Cwd: f.repo, TranscriptPath: dismissedPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+		e, err := event.New(clock, event.ThreadDismissed, "", event.ThreadDismissedData{
+			Harness: "claude", Session: "s-dismissed",
+		})
+		return []event.Event{e}, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.capture.Work(ctx, HookInput{
+		Harness: "claude", Event: EventStop, NativeEvent: "Stop",
+		SessionID: "s-dismissed", Cwd: f.repo, TranscriptPath: dismissedPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, on, err := f.index.SessionCurrentTask(ctx, "claude", "s-dismissed"); err != nil || on {
+		t.Fatalf("Stop bound dismissed session: on=%v, err=%v", on, err)
+	}
 }
 
 func writeMinimalTranscript(t *testing.T, path, session, cwd string, at time.Time) {

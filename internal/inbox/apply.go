@@ -343,11 +343,15 @@ func (s *Service) Attach(ctx context.Context, harness, session, ref string) (Att
 			}
 			return nil, err
 		}
+		st, err := s.index.SessionState(ctx, th.Harness, th.Session)
+		if err != nil {
+			return nil, err
+		}
 		segs, err := s.index.ThreadSegments(ctx, th.Harness, th.Session)
 		if err != nil {
 			return nil, err
 		}
-		if n := len(segs); n > 0 && segs[n-1].Task == t.ID && segs[n-1].Retroactive {
+		if n := len(segs); !st.Detached && n > 0 && segs[n-1].Task == t.ID && segs[n-1].Retroactive {
 			return nil, nil
 		}
 		b := batch{clock: clock}
