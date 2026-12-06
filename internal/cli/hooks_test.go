@@ -119,7 +119,7 @@ func TestHooksInstallStatusUninstall(t *testing.T) {
 	if err := json.Unmarshal([]byte(r.stdout), &chs); err != nil || len(chs) != 1 {
 		t.Fatalf("install --json = %s, %v", r.stdout, err)
 	}
-	if ch := chs[0]; !ch.Changed || ch.Path != path || len(ch.Events) != 4 || ch.Events[0].Action != hooks.ActionAdded {
+	if ch := chs[0]; !ch.Changed || ch.Path != path || len(ch.Events) != 5 || ch.Events[0].Action != hooks.ActionAdded {
 		t.Errorf("install change = %+v", ch)
 	}
 
@@ -129,7 +129,7 @@ func TestHooksInstallStatusUninstall(t *testing.T) {
 	}
 
 	r = run(t, home, "hooks", "status", "--scope", "user")
-	if r.code != 0 || strings.Count(r.stdout, "installed") != 4 || strings.Contains(r.stdout, "missing") {
+	if r.code != 0 || strings.Count(r.stdout, "installed") != 5 || strings.Contains(r.stdout, "missing") {
 		t.Errorf("status = %+v", r)
 	}
 	r = run(t, home, "hooks", "status", "--json")

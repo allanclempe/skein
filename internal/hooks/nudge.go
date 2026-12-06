@@ -10,6 +10,7 @@ import (
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/inbox"
+	"github.com/allanclempe/skein/internal/live"
 	"github.com/allanclempe/skein/internal/task"
 )
 
@@ -24,11 +25,18 @@ const NudgeBudget = 15 * time.Millisecond
 // and its threads are never marked as asked.
 var nudgeHarnesses = map[string]bool{event.HarnessClaude: true}
 
-// Stop is the handler of Stop: it nudges the user once to attach a
-// substantial unattached session (Nudge), then hands the transcript to a
-// detached worker (Detach). A failed nudge or spawn is logged and never
-// keeps the other from happening; a nudge past its budget is not logged.
+// Stop is the handler of Stop: it updates live state to waiting, nudges the
+// user once to attach a substantial unattached session (Nudge), then hands
+// the transcript to a detached worker (Detach). A failed nudge or spawn is
+// logged and never keeps the other from happening; a nudge past its budget
+// is not logged.
 func (c *Capture) Stop(ctx context.Context, in HookInput) (HookOutput, error) {
+	if in.SessionID != "" {
+		c.updateLive(in, func(s *live.State) {
+			s.State = live.StateWaiting
+			s.Notification = ""
+		})
+	}
 	msg, err := c.Nudge(ctx, in)
 	// Running past its own budget is how the nudge degrades on a slow
 	// disk: silently, to try again on a later Stop.

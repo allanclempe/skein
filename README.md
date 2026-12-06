@@ -50,6 +50,9 @@ Work with tasks:
 skein new Export invoices as CSV   # prints the task's short id, e.g. 1v6r4xna
 skein list                          # open tasks, newest first, with status, cost and runtime (--all, --closed, --state in-review, --ticket BLA-733, -q "invoice timezone", --limit 10)
 skein find invoice timezone         # search tasks, unattached threads and local prompts, with resume commands (--threads, --tasks, --unattached, --harness, --repo, --branch)
+skein ps                            # live and recent sessions grouped by repo/worktree/branch with state, focus anchor or resume command, and shared-checkout warnings (--live, --all, --since 7d)
+skein statusline                    # fast (<10 ms) one-line readout for Claude Code statusLine, tmux or shell prompts (--summary for live counts)
+skein log --since yesterday         # standup-style rollup grouped by task plus untasked sessions
 skein show 1v6r4xna                 # status, tickets, PRs and their status, commits, threads with resume commands, tokens, runtime and cost per model and thread
 skein cost                          # tokens, runtime and cost per task (--by thread|model, --task 4xna, --since 7d)
 skein rename 4xna CSV invoice export
@@ -243,6 +246,7 @@ Task ──< TicketRef      (linear:BLA-733, jira:OPS-12, github:#88 …)
 - [ADR 0030: Global git hooks for every repository](docs/adr/0030-global-git-hooks.md)
 - [ADR 0031: An interactive TUI for inbox triage](docs/adr/0031-inbox-tui.md)
 - [ADR 0033: Unified search, local prompt indexing, resume commands, and ignore-branch globs](docs/adr/0033-unified-search-and-resume.md)
+- [ADR 0034: Live session tracking, `skein ps`, `skein statusline`, and `skein log`](docs/adr/0034-live-sessions-ps-statusline-log.md)
 - [MCP server](docs/mcp.md)
 - [Event log spec (v0.1)](docs/spec/events.md)
 

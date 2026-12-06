@@ -539,6 +539,45 @@ func (ix *Index) UsageRows(ctx context.Context, f UsageFilter) ([]UsageRow, erro
 		})
 }
 
+// ThreadLastUsage returns the latest usage report UTC timestamp (from the
+// 13-digit millisecond wall-clock prefix of HLC) for every thread that has
+// recorded usage.
+func (ix *Index) ThreadLastUsage(ctx context.Context) (map[ThreadKey]time.Time, error) {
+	type row struct {
+		k   ThreadKey
+		hlc string
+	}
+	rows, err := query(ctx, ix.db, "thread last usage",
+		`SELECT harness, session, max(hlc) FROM attributed_usage GROUP BY harness, session`,
+		nil, func(r *sql.Rows) (row, error) {
+			var v row
+			err := r.Scan(&v.k.Harness, &v.k.Session, &v.hlc)
+			return v, err
+		})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[ThreadKey]time.Time, len(rows))
+	for _, v := range rows {
+		if len(v.hlc) < 13 {
+			continue
+		}
+		var ms int64
+		for i := 0; i < 13; i++ {
+			c := v.hlc[i]
+			if c < '0' || c > '9' {
+				ms = -1
+				break
+			}
+			ms = ms*10 + int64(c-'0')
+		}
+		if ms >= 0 {
+			out[v.k] = time.UnixMilli(ms).UTC()
+		}
+	}
+	return out, nil
+}
+
 // PRLinkKey is the natural key of a pull request link.
 type PRLinkKey struct {
 	Task     string
