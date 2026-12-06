@@ -141,3 +141,31 @@ func TestTaskStateConverges(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskStateExplicitRetroactiveSegmentReopensMergedTask(t *testing.T) {
+	const gh = "github.com/acme/portal"
+	c := &corpus{t: t}
+
+	// Task A: merged PR, then a retroactive triage attach -> stays done.
+	c.add(laptop, 100, event.TaskCreated, taskA, event.TaskCreatedData{Title: "A"})
+	c.add(laptop, 110, event.PRLinked, taskA, event.PRLinkedData{Provider: "github", Repo: gh, Number: 1})
+	c.add(laptop, 200, event.PRRefreshed, taskA, event.PRRefreshedData{Provider: "github", Repo: gh, Number: 1, State: event.PRMerged})
+	c.add(laptop, 300, event.SegmentStarted, taskA, event.SegmentStartedData{Harness: "claude", Session: "s-triage", Retroactive: true, Via: event.ViaTriage})
+
+	// Task B: merged PR, then an explicit retroactive first segment (ADR 0036) -> active.
+	c.add(laptop, 100, event.TaskCreated, taskB, event.TaskCreatedData{Title: "B"})
+	c.add(laptop, 110, event.PRLinked, taskB, event.PRLinkedData{Provider: "github", Repo: gh, Number: 2})
+	c.add(laptop, 200, event.PRRefreshed, taskB, event.PRRefreshedData{Provider: "github", Repo: gh, Number: 2, State: event.PRMerged})
+	c.add(laptop, 300, event.SegmentStarted, taskB, event.SegmentStartedData{Harness: "claude", Session: "s-explicit", Retroactive: true, Via: event.ViaExplicit})
+
+	ix := openTemp(t)
+	applyEvents(t, ix, c.events)
+	ctx := context.Background()
+
+	if got, err := ix.TaskState(ctx, taskA); err != nil || got != StateDone {
+		t.Errorf("task A (retroactive triage after merge) = %q, %v; want %q", got, err, StateDone)
+	}
+	if got, err := ix.TaskState(ctx, taskB); err != nil || got != StateActive {
+		t.Errorf("task B (retroactive explicit after merge) = %q, %v; want %q", got, err, StateActive)
+	}
+}

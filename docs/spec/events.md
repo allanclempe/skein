@@ -114,7 +114,7 @@ A task's status is computed when read, from the fold alone, and never written in
 
 1. `done` when the task is closed (`task.closed` is the latest of `task.closed` and `task.reopened`);
 2. `in review` when any pull request it has an active link to is `open`;
-3. `done` when at least one is `merged`, none is `open` or `draft`, and neither its latest `task.reopened` nor its latest `segment.started` without `retroactive` has an `hlc` after the latest `pr.refreshed` that set a linked pull request to `merged`;
+3. `done` when at least one is `merged`, none is `open` or `draft`, and neither its latest `task.reopened` nor its latest `segment.started` (that is non-retroactive or `via: explicit`, [ADR 0036](../adr/0036-retroactive-first-segment.md)) has an `hlc` after the latest `pr.refreshed` that set a linked pull request to `merged`;
 4. `active` otherwise, a pull request linked but never refreshed included.
 
 The derived status is for display and queries only: it never writes `task.closed`, and whether a task is open (for task resolution, [ADR 0009](../adr/0009-task-resolution.md)) still depends on `task.closed` / `task.reopened` alone.

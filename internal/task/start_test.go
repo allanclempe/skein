@@ -411,3 +411,46 @@ func TestSwitchPastNonRetroactiveSegmentDoesNotClaimOrphaned(t *testing.T) {
 		t.Errorf("task B cost = %+v, want 0 (orphaned pre-segment usage must not be claimed)", detailB.Cost)
 	}
 }
+
+func TestSwitchUntaskedThreadReopensMergedTaskState(t *testing.T) {
+	s, _ := newService(t)
+	ctx := context.Background()
+	a, err := s.Create(ctx, "merged task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	th := ThreadRef{Harness: "claude", Session: "s-followup"}
+	if err := s.append(ctx,
+		mustEvent(t, a.ID, event.PRLinkedData{Provider: "github", Repo: "github.com/acme/app", Number: 42}),
+		mustEvent(t, a.ID, event.PRRefreshedData{Provider: "github", Repo: "github.com/acme/app", Number: 42, State: event.PRMerged}),
+		mustEvent(t, "", event.ThreadSeenData{Harness: th.Harness, Session: th.Session, Cwd: "/w", StartedAt: time.Now().UTC().Truncate(time.Second)}),
+		mustEvent(t, "", event.UsageReportedData{
+			Harness: th.Harness, Session: th.Session, Segment: "", Model: "claude-sonnet-4-5",
+			Input: 300, Output: 50, RuntimeMs: 1000, CostUSD: usdPtr(0.35),
+		}),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := s.Show(ctx, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Status != "done" {
+		t.Fatalf("status before switch = %q, want done", before.Status)
+	}
+
+	if res, err := s.Switch(ctx, a.ID, th); err != nil || !res.Switched {
+		t.Fatalf("Switch = %+v, %v", res, err)
+	}
+	after, err := s.Show(ctx, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != "active" {
+		t.Errorf("status after explicit retroactive switch = %q, want active", after.Status)
+	}
+	if after.Cost.Input != 300 || after.Cost.CostUSD == nil || *after.Cost.CostUSD != 0.35 {
+		t.Errorf("cost after switch = %+v, want input=300 cost=$0.35", after.Cost)
+	}
+}

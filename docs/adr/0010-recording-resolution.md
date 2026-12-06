@@ -13,7 +13,7 @@ Hooks call `skein resolve` on every session start, prompt and commit ([ADR 0009]
 - **What is written**, in one batch, only what is missing:
   - `task.created` (the auto-create title) and `ticket.linked` (the key with its prefix's tracker) when resolution asks to create a task;
   - `thread.seen` when the thread is unknown or its `cwd` or `branch` changed, keeping its `started_at` (the first time skein saw it) and `path`;
-  - `segment.started`, not retroactive, when the thread's current segment is not on the task: usage counts toward it from now on, earlier unattached usage stays unattached until triage.
+  - `segment.started`, not retroactive, when the thread's current segment is not on the task: usage counts toward it from now on, earlier unattached usage stays unattached until triage. Amended by [ADR 0036](0036-retroactive-first-segment.md) for explicit `start_task` / `switch_task` first segments on unattached, non-detached threads.
   Without `--harness` and `--session` (a git hook) only the task is created. An unattached session gets its `thread.seen` and nothing else.
 - **`--read-only`** syncs the index, resolves and writes no event; a task to create is reported as `create` with its title.
 - **Output.** `--format json` (default) prints `source`, `task` (id, short id, title, tickets, pull requests, `earlier_threads`, `last_summary`, `cost_usd`), `ticket`, `create`, `repo`, `branch`, `worktree`, `recorded` and `context`. `--format context` prints only the context, nothing when unattached. Both exit `0` when unattached.

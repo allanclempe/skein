@@ -17,7 +17,9 @@ When `task.Service.Start` or `task.Service.Switch` moves a thread onto a task (`
 2. **Subsequent switches stay non-retroactive.** If the thread already has at least one segment (whether currently on another task, or previously on a task whose segment was reassigned), emit `segment.started` with `retroactive: false` and `via: explicit`. Earlier tasks keep their usage, and any pre-existing orphaned `""` usage on past multi-segment threads is left untouched.
 3. **Explicitly detached threads stay non-retroactive.** If the thread was explicitly detached via `segment.detached` ([ADR 0035](0035-branch-attribution-detach-reassign-and-cost-buckets.md)), emit `segment.started` with `retroactive: false` and `via: explicit`, so intentionally detached ad-hoc work is not pulled into the next task.
 
-This amends the "not retroactive" rule of [ADR 0010](0010-recording-resolution.md) for explicit `start_task` / `switch_task` first segments only. Fold rules, `attributed_usage`, and the event log schema are unchanged.
+4. **Derived task state treats explicit retroactive segments as new work.** Under [ADR 0027](0027-derived-task-state.md), retroactive segments did not reopen a merged (`done`) task because triage attaches threads that already ran. Because an explicit `start_task` or `switch_task` starts new work now, `index.taskStates` counts `segment.started` when `retroactive = 0 OR via = 'explicit'`, keeping triage (`via: triage`) and legacy (`via: ""`) retroactive attaches excluded.
+
+This amends the "not retroactive" rule of [ADR 0010](0010-recording-resolution.md) for explicit `start_task` / `switch_task` first segments and clarifies [ADR 0027](0027-derived-task-state.md)'s retroactive exclusion in `docs/spec/events.md`. Event log schema and `attributed_usage` fold rules are unchanged.
 
 ## Consequences
 
