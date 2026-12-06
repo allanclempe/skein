@@ -37,6 +37,13 @@ skein init so status bars never display errors.`,
 			if err != nil {
 				return nil
 			}
+			cfg, err := config.Load(home)
+			if err != nil {
+				if asJSON {
+					return writeJSON(cmd.OutOrStdout(), task.StatusLine{})
+				}
+				return nil
+			}
 			so.LiveDir = live.Dir(home)
 			if so.SummaryMode {
 				// Summary mode only inspects live runtime files: never block on
@@ -51,13 +58,6 @@ skein init so status bars never display errors.`,
 				if sl.Text != "" {
 					_, err = fmt.Fprintln(cmd.OutOrStdout(), sl.Text)
 					return err
-				}
-				return nil
-			}
-			cfg, err := config.Load(home)
-			if err != nil {
-				if asJSON {
-					return writeJSON(cmd.OutOrStdout(), task.StatusLine{})
 				}
 				return nil
 			}

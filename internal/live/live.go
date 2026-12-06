@@ -237,7 +237,7 @@ func pruneEnded(dir string, now time.Time, maxAge time.Duration) {
 		if json.Unmarshal(data, &s) != nil {
 			continue
 		}
-		if s.State == StateEnded && !s.UpdatedAt.IsZero() && s.UpdatedAt.Before(cutoff) {
+		if (s.State == StateEnded || DeriveState(s, now, nil) == StateEnded) && !s.UpdatedAt.IsZero() && s.UpdatedAt.Before(cutoff) {
 			_ = os.Remove(p)
 		}
 	}
@@ -305,10 +305,15 @@ func DeriveState(s State, now time.Time, alive func(pid int, startTicks uint64) 
 	}
 	transcriptRecent := !transcriptMod.IsZero() && now.Sub(transcriptMod) >= 0 && now.Sub(transcriptMod) <= ActiveWindow
 
+	// Require transcript writes to be at least 2s after UpdatedAt so
+	// immediate post-hook transcript entries (e.g. stop-hook summaries)
+	// do not bounce a Waiting or NeedsYou session back to Working.
+	transcriptAfterHook := transcriptRecent && (s.UpdatedAt.IsZero() || transcriptMod.After(s.UpdatedAt.Add(2*time.Second)))
+
 	if s.State == StateNeedsYou {
 		// If the transcript was written after the notification fired, the
 		// user has unblocked the prompt and the agent is working again.
-		if transcriptRecent && (s.UpdatedAt.IsZero() || transcriptMod.After(s.UpdatedAt)) {
+		if transcriptAfterHook {
 			return StateWorking
 		}
 		return StateNeedsYou
@@ -325,8 +330,8 @@ func DeriveState(s State, now time.Time, alive func(pid int, startTicks uint64) 
 		return StateWaiting
 	}
 	// For StateWaiting (e.g. after Stop) or unknown states, only flip back to
-	// working if the transcript was written strictly after UpdatedAt.
-	if transcriptRecent && (s.UpdatedAt.IsZero() || transcriptMod.After(s.UpdatedAt)) {
+	// working if the transcript was written meaningfully after UpdatedAt.
+	if transcriptAfterHook {
 		return StateWorking
 	}
 	return StateWaiting

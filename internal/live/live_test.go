@@ -234,13 +234,24 @@ func TestPruneEnded(t *testing.T) {
 	p := FilePath(dir, "claude", "old-ended")
 	_ = os.Chtimes(p, oldTime, oldTime)
 
-	// Writing a new live file prunes the >7d ended file.
+	// Stale crashed/Windows session (StateWaiting, PID=0) is also pruned via DeriveState.
+	crashed := State{Harness: "claude", Session: "old-crashed", State: StateWaiting, PID: 0, UpdatedAt: oldTime}
+	if err := Write(dir, crashed); err != nil {
+		t.Fatal(err)
+	}
+	pc := FilePath(dir, "claude", "old-crashed")
+	_ = os.Chtimes(pc, oldTime, oldTime)
+
+	// Writing a new live file prunes both stale ended files.
 	fresh := State{Harness: "claude", Session: "fresh", State: StateWorking, UpdatedAt: now}
 	if err := Write(dir, fresh); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Errorf("expected old ended file %s to be pruned, err=%v", p, err)
+	}
+	if _, err := os.Stat(pc); !os.IsNotExist(err) {
+		t.Errorf("expected old crashed file %s to be pruned, err=%v", pc, err)
 	}
 	if _, err := os.Stat(FilePath(dir, "claude", "fresh")); err != nil {
 		t.Errorf("fresh file should remain: %v", err)
