@@ -118,7 +118,7 @@ func groupResult(rep scanner.SessionReport, err error, read, known bool) ([]scan
 		return nil, nil
 	case err != nil:
 		return nil, err
-	case !read:
+	case !read || !known:
 		return []scanner.SessionReport{rep}, scanner.ErrNotYet
 	}
 	return []scanner.SessionReport{rep}, nil
@@ -214,6 +214,14 @@ func parseSession(ctx context.Context, path string, strict bool) (scanner.Sessio
 // conversation of the transcript at path, in lexical order.
 func SessionFiles(ctx context.Context, path string) ([]string, error) {
 	_, paths, _, err := sessionGroup(ctx, path, true)
+	return paths, err
+}
+
+// TranscriptFiles is SessionFiles for lenient callers (such as turns and
+// split inspection) that read transcripts even when agy's database cannot
+// be read.
+func TranscriptFiles(ctx context.Context, path string) ([]string, error) {
+	_, paths, _, err := sessionGroup(ctx, path, false)
 	return paths, err
 }
 

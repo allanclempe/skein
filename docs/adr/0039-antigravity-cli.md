@@ -36,10 +36,10 @@ Work done in Google's Antigravity CLI (`agy`) needs the same end-to-end support 
 - **Hooks (`hooks.Agy`) and live sessions:**
   - `skein hooks install/uninstall/status` manages the `"skein"` entry in `~/.gemini/config/hooks.json` or `.agents/hooks.json` with `SessionStart`, `PreInvocation`, and `Stop` (10s timeout), preserving `"enabled"` (warning when `false`) and any user handlers.
   - `SessionStart` resolves and records the thread, writes live runtime state (`waiting`), and outputs `injectSteps`.
-  - `PreInvocation` with `invocationNum == 0` (or absent) normalizes to `EventPrompt` (unwrapping `<USER_REQUEST>`), updates live state (`working`, `LastPrompt`, `cwd`/`.git/HEAD`) with zero SQLite opens on the fast path, and participates in mid-session worktree/branch following and auto-detach ([ADR 0037](0037-mid-session-worktree-branch-follow-and-skill.md)), returning notices in `injectSteps`. Subsequent calls in the same turn (`invocationNum > 0`) decode to no event and return immediately.
+  - `PreInvocation` with `invocationNum == 0` (or absent) normalizes to `EventPrompt` (unwrapping `<USER_REQUEST>`), updates live state (`working`, `LastPrompt`, `cwd`/`.git/HEAD`) with zero SQLite opens on the fast path, and participates in mid-session worktree/branch following and auto-detach ([ADR 0037](0037-mid-session-worktree-branch-follow-and-skill.md)), returning notices in `injectSteps`. Subsequent calls in the same turn (`invocationNum > 0`) normalize to `EventHeartbeat`, refreshing `StateWorking` and `UpdatedAt` in `internal/live` with zero SQLite opens so multi-step turns longer than 30s stay `working`.
   - `Stop` updates live state to `waiting` and spawns the detached worker, which waits 3 seconds (`settle`) for agy to flush the transcript before running `followStopMove` and `RecordUsage`. Because agy has no `SessionEnd` hook, live state transitions to `ended` automatically once the ancestor `agy` PID exits (`live.IsAlive`).
-- **Statusline & skill:**
-  - `skein statusline` also checks `AGY_CONVERSATION_ID` and camelCase `conversationId` in piped JSON, and `skein statusline --summary` includes live `agy` sessions.
+- **Statusline, git hooks & skill:**
+  - `skein statusline` and `skein hook git commit-msg` also check `AGY_CONVERSATION_ID` (and `statusline` accepts camelCase `conversationId` in piped JSON), and `skein statusline --summary` includes live `agy` sessions.
   - `skein skill install/uninstall/status` supports `agy` at `~/.gemini/config/skills/skein/SKILL.md` (user) and `.agents/skills/skein/SKILL.md` (project).
 
 ## Consequences

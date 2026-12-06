@@ -26,10 +26,12 @@ const (
 	// EnvSession and EnvHarness name the harness session committing.
 	EnvSession = "SKEIN_SESSION"
 	EnvHarness = "SKEIN_HARNESS"
-	// EnvClaudeSession and EnvCodexThread are the session ids Claude Code
-	// and Codex give the commands their agents run.
-	EnvClaudeSession = "CLAUDE_CODE_SESSION_ID"
-	EnvCodexThread   = "CODEX_THREAD_ID"
+	// EnvClaudeSession, EnvCodexThread, and EnvAgyConversation are the
+	// session ids Claude Code, Codex, and Antigravity CLI give commands
+	// their agents run.
+	EnvClaudeSession   = "CLAUDE_CODE_SESSION_ID"
+	EnvCodexThread     = "CODEX_THREAD_ID"
+	EnvAgyConversation = "AGY_CONVERSATION_ID"
 )
 
 // ConfigTrailers is the git config key that turns trailers off for a
@@ -214,6 +216,9 @@ func session(getenv func(string) string) (harness, id string) {
 	}
 	if s := getenv(EnvCodexThread); s != "" {
 		return event.HarnessCodex, s
+	}
+	if s := getenv(EnvAgyConversation); s != "" {
+		return event.HarnessAgy, s
 	}
 	return "", ""
 }

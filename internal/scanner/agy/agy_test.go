@@ -386,6 +386,7 @@ func TestGroupResult(t *testing.T) {
 		wantErr     error
 	}{
 		{"reported", nil, true, true, 1, nil},
+		{"reported from history, not in database yet: read again", nil, true, false, 1, scanner.ErrNotYet},
 		{"reported from history, database unreadable: read again", nil, false, false, 1, scanner.ErrNotYet},
 		{"not placed yet: read again", none, true, false, 0, scanner.ErrNotYet},
 		{"database unreadable: read again", none, false, true, 0, scanner.ErrNotYet},

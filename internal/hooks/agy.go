@@ -541,7 +541,7 @@ func (a Agy) Decode(native string, raw []byte) (HookInput, error) {
 	}
 	if in.Event == EventPrompt {
 		if ai.InvocationNum != nil && *ai.InvocationNum > 0 {
-			in.Event = ""
+			in.Event = EventHeartbeat
 		} else {
 			in.Prompt = agy.UserRequest(ai.LastUserInput)
 		}

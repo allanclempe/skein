@@ -23,6 +23,10 @@ type transcripts struct {
 	version int
 	files   func(ctx context.Context, path string) ([]string, error)
 	parse   func(ctx context.Context, path string) (scanner.SessionReport, error)
+	// filesLenient and parseLenient, when non-nil, are used by ReadSession
+	// for read-only callers (such as turns/split) that do not cache results.
+	filesLenient func(ctx context.Context, path string) ([]string, error)
+	parseLenient func(ctx context.Context, path string) (scanner.SessionReport, error)
 	// noSession is the parse error of a transcript with nothing to record
 	// yet.
 	noSession error
@@ -51,11 +55,13 @@ var transcriptsOf = map[string]transcripts{
 	},
 	event.HarnessAgy: {
 		source: agy.Source{}.Name(), version: agy.ParserVersion,
-		files:     agy.SessionFiles,
-		parse:     agy.ParseSession,
-		noSession: agy.ErrNoSession,
-		find:      func(session string) (string, error) { return agy.FindTranscript(session, nil) },
-		settle:    3 * time.Second,
+		files:        agy.SessionFiles,
+		parse:        agy.ParseSession,
+		filesLenient: agy.TranscriptFiles,
+		parseLenient: agy.ParseTranscript,
+		noSession:    agy.ErrNoSession,
+		find:         func(session string) (string, error) { return agy.FindTranscript(session, nil) },
+		settle:       3 * time.Second,
 	},
 }
 
@@ -255,11 +261,19 @@ func ReadSession(ctx context.Context, harness, session, path string) (scanner.Se
 			return scanner.SessionReport{}, err
 		}
 	}
-	paths, err := t.files(ctx, path)
+	filesFn := t.files
+	if t.filesLenient != nil {
+		filesFn = t.filesLenient
+	}
+	parseFn := t.parse
+	if t.parseLenient != nil {
+		parseFn = t.parseLenient
+	}
+	paths, err := filesFn(ctx, path)
 	if err != nil {
 		return scanner.SessionReport{}, err
 	}
-	rep, err := t.parse(ctx, path)
+	rep, err := parseFn(ctx, path)
 	if err != nil {
 		return rep, err
 	}

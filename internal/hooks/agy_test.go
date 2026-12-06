@@ -290,12 +290,12 @@ func TestAgyDecode(t *testing.T) {
 	if in.Event != EventPrompt || in.NativeEvent != "PreInvocation" || in.Prompt != "work on BLA-12" || in.Cwd != filepath.FromSlash("/w/my app") {
 		t.Errorf("first invocation = %+v", in)
 	}
-	// Later calls of the turn are no event.
+	// Later calls of the turn normalize to a lightweight heartbeat.
 	in, err = a.Decode("pre-invocation", []byte(`{"conversationId":"c1","invocationNum":2,"lastUserInput":"work on BLA-12"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if in.Event != "" || in.Prompt != "" || in.NativeEvent != "PreInvocation" {
+	if in.Event != EventHeartbeat || in.Prompt != "" || in.NativeEvent != "PreInvocation" {
 		t.Errorf("later invocation = %+v", in)
 	}
 	in, err = a.Decode("stop", []byte(`{"conversationId":"c1","transcriptPath":"/t.jsonl","executionNum":0,"terminationReason":"NO_TOOL_CALL","fullyIdle":true}`))
@@ -413,7 +413,10 @@ func TestAgyLiveFastPathAndBranchMove(t *testing.T) {
 		t.Fatalf("live after PreInvocation = %+v, ok=%v", st, ok)
 	}
 
-	// 3. PreInvocation (invocationNum 1): no-op, never opens SQLite.
+	// 3. PreInvocation (invocationNum 1): lightweight heartbeat — refreshes
+	// UpdatedAt and StateWorking, keeps LastPrompt, never opens SQLite.
+	prevUpdated := st.UpdatedAt
+	f.capture.Now = func() time.Time { return prevUpdated.Add(45 * time.Second) }
 	out = runHook("pre-invocation", map[string]any{
 		"conversationId": "agy-s1",
 		"cwd":            f.repo,
@@ -423,6 +426,10 @@ func TestAgyLiveFastPathAndBranchMove(t *testing.T) {
 	})
 	if out != "" || f.opened != opensBefore {
 		t.Errorf("invocationNum=1 out=%q opens=%d (want empty, %d)", out, f.opened, opensBefore)
+	}
+	st, _ = live.Read(liveDir, event.HarnessAgy, "agy-s1")
+	if st.State != live.StateWorking || st.LastPrompt != "check the build" || !st.UpdatedAt.After(prevUpdated) {
+		t.Errorf("live after heartbeat = %+v, want working, LastPrompt preserved, UpdatedAt > %v", st, prevUpdated)
 	}
 
 	// 4. Stop updates live state to waiting, spawns detached worker, writes nothing.
@@ -458,5 +465,34 @@ func TestAgyLiveFastPathAndBranchMove(t *testing.T) {
 	st, _ = live.Read(liveDir, event.HarnessAgy, "agy-s1")
 	if st.Branch != "ske-43-agy" || st.TaskID == "" {
 		t.Errorf("live after branch move = %+v, want branch ske-43-agy and TaskID", st)
+	}
+}
+
+func TestAgyReadSessionLenientWithCorruptSummaries(t *testing.T) {
+	app := t.TempDir()
+	logs := filepath.Join(app, "brain", "c1", ".system_generated", "logs")
+	if err := os.MkdirAll(logs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(logs, "transcript_full.jsonl")
+	if err := os.WriteFile(transcript, []byte(
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-05T10:00:00Z","content":"<USER_REQUEST>\nhello world\n</USER_REQUEST>"}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "history.jsonl"), []byte(
+		`{"conversationId":"c1","workspace":"/work/app"}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "conversation_summaries.db"), []byte("corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := ReadSession(context.Background(), event.HarnessAgy, "c1", transcript)
+	if err != nil {
+		t.Fatalf("ReadSession with corrupt summaries.db failed: %v", err)
+	}
+	if len(rep.Turns) != 1 || rep.Turns[0].Prompt != "hello world" {
+		t.Errorf("turns = %+v, want 1 turn 'hello world'", rep.Turns)
 	}
 }
