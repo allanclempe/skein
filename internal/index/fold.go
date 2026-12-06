@@ -448,14 +448,29 @@ const (
 					AND usage.cache_write_1h_tokens = excluded.cache_write_1h_tokens
 					AND usage.runtime_ms = excluded.runtime_ms
 					AND usage.cost_usd IS excluded.cost_usd
-				THEN usage.hlc
-				ELSE excluded.hlc
+				THEN min(usage.hlc, excluded.hlc)
+				WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.hlc
+				ELSE usage.hlc
 			END,
-			input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
-			cache_read_tokens = excluded.cache_read_tokens, cache_write_tokens = excluded.cache_write_tokens,
-			cache_write_1h_tokens = excluded.cache_write_1h_tokens, runtime_ms = excluded.runtime_ms,
-			cost_usd = excluded.cost_usd, reported_hlc = excluded.reported_hlc
-		WHERE excluded.reported_hlc > usage.reported_hlc`
+			input_tokens = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.input_tokens ELSE usage.input_tokens END,
+			output_tokens = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.output_tokens ELSE usage.output_tokens END,
+			cache_read_tokens = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.cache_read_tokens ELSE usage.cache_read_tokens END,
+			cache_write_tokens = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.cache_write_tokens ELSE usage.cache_write_tokens END,
+			cache_write_1h_tokens = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.cache_write_1h_tokens ELSE usage.cache_write_1h_tokens END,
+			runtime_ms = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.runtime_ms ELSE usage.runtime_ms END,
+			cost_usd = CASE WHEN excluded.reported_hlc > usage.reported_hlc THEN excluded.cost_usd ELSE usage.cost_usd END,
+			reported_hlc = max(usage.reported_hlc, excluded.reported_hlc)
+		WHERE excluded.reported_hlc > usage.reported_hlc
+			OR (
+				usage.input_tokens = excluded.input_tokens
+				AND usage.output_tokens = excluded.output_tokens
+				AND usage.cache_read_tokens = excluded.cache_read_tokens
+				AND usage.cache_write_tokens = excluded.cache_write_tokens
+				AND usage.cache_write_1h_tokens = excluded.cache_write_1h_tokens
+				AND usage.runtime_ms = excluded.runtime_ms
+				AND usage.cost_usd IS excluded.cost_usd
+				AND excluded.hlc < usage.hlc
+			)`
 	upsertSummary = `INSERT INTO summaries (harness, session, text, source, hlc) VALUES (?1, ?2, ?3, ?4, ?5)
 		ON CONFLICT (harness, session) DO UPDATE SET text = excluded.text, source = excluded.source, hlc = excluded.hlc
 		WHERE excluded.hlc > summaries.hlc`

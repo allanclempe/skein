@@ -286,3 +286,33 @@ func TestBackdatedSplitDoesNotDemoteLaterBranch(t *testing.T) {
 		t.Fatalf("LatestOpenTaskByBranch(branch-b) = %+v, %v, %v; want %s", cand, ok, err, taskB)
 	}
 }
+
+func TestUsageRefreshFoldIsCommutative(t *testing.T) {
+	ctx := context.Background()
+	c := &corpus{t: t}
+	c.add(laptop, 100, event.UsageReported, "", event.UsageReportedData{
+		Harness: event.HarnessClaude, Session: "s-comm", Segment: "", Model: "claude-opus-5-5",
+		Input: 1000, Output: 500, RuntimeMs: 2000,
+	})
+	c.add(desktop, 200, event.UsageReported, "", event.UsageReportedData{
+		Harness: event.HarnessClaude, Session: "s-comm", Segment: "", Model: "claude-opus-5-5",
+		Input: 1000, Output: 500, RuntimeMs: 2000,
+	})
+
+	ixInOrder := openTemp(t)
+	applyEvents(t, ixInOrder, c.events)
+
+	ixReversed := openTemp(t)
+	applyEvents(t, ixReversed, []event.Event{c.events[1], c.events[0]})
+
+	var hlc1, rep1, hlc2, rep2 string
+	if err := ixInOrder.db.QueryRowContext(ctx, `SELECT hlc, reported_hlc FROM usage WHERE session = 's-comm'`).Scan(&hlc1, &rep1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ixReversed.db.QueryRowContext(ctx, `SELECT hlc, reported_hlc FROM usage WHERE session = 's-comm'`).Scan(&hlc2, &rep2); err != nil {
+		t.Fatal(err)
+	}
+	if hlc1 != hlc2 || rep1 != rep2 || hlc1 != c.events[0].HLC || rep1 != c.events[1].HLC {
+		t.Fatalf("in-order=(%s, %s), reversed=(%s, %s); want (%s, %s)", hlc1, rep1, hlc2, rep2, c.events[0].HLC, c.events[1].HLC)
+	}
+}
