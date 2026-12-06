@@ -329,8 +329,10 @@ func TestZeroDeltaSplitClearsSplitPending(t *testing.T) {
 	}
 
 	// Split at t3 (after all usage points -> zero usage moves).
+	var splitHLC string
 	_, err = s.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
 		e, err := event.New(clock, event.SegmentStarted, taskB, event.SegmentStartedData{Harness: event.HarnessClaude, Session: "sess-zero", Via: event.ViaExplicit, At: &t3})
+		splitHLC = e.HLC
 		return []event.Event{e}, err
 	})
 	if err != nil {
@@ -349,6 +351,11 @@ func TestZeroDeltaSplitClearsSplitPending(t *testing.T) {
 	}
 	if pending, _ := ix.ThreadSplitPending(ctx, event.HarnessClaude, "sess-zero"); pending {
 		t.Fatalf("split_pending stayed true after zero-delta rescan")
+	}
+	// The unchanged usage row must keep its original HLC so --since / log queries are never skewed.
+	recentRows, err := ix.UsageRows(ctx, index.UsageFilter{Harness: event.HarnessClaude, Session: "sess-zero", SinceHLC: splitHLC})
+	if err != nil || len(recentRows) != 0 {
+		t.Fatalf("UsageRows(SinceHLC=splitHLC) = %+v, %v; want empty (refresh must not bump usage.hlc)", recentRows, err)
 	}
 	// Subsequent full scan writes 0 events (idempotent).
 	resAgain, err := runner.Run(ctx, []scanner.Source{claude.Source{}}, scanner.Options{Roots: []string{root}, Full: true})

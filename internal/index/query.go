@@ -454,24 +454,25 @@ func query[T any](ctx context.Context, q queryer, what, sqlText string, args []a
 // Segment is one segment.started of a thread, with its effective task
 // (after any segment.reassigned).
 type Segment struct {
-	ID          string // id of the segment.started event
-	Task        string // effective task id; "" when reassigned to untasked
-	Retroactive bool
-	Via         string
-	At          *time.Time // non-nil when backdated
-	EffectiveMs int64      // effective start in Unix milliseconds (At or HLC wall time)
-	HLC         string
+	ID           string // id of the segment.started event
+	Task         string // effective task id; "" when reassigned to untasked
+	OriginalTask string // task id from the segment.started envelope
+	Retroactive  bool
+	Via          string
+	At           *time.Time // non-nil when backdated
+	EffectiveMs  int64      // effective start in Unix milliseconds (At or HLC wall time)
+	HLC          string
 }
 
 // ThreadSegments returns every segment of the thread (harness, session),
 // oldest first by (effective_ms, hlc).
 func (ix *Index) ThreadSegments(ctx context.Context, harness, session string) ([]Segment, error) {
 	return query(ctx, ix.db, "thread segments",
-		`SELECT id, task, retroactive, via, at, effective_ms, hlc FROM effective_segments WHERE harness = ? AND session = ? ORDER BY effective_ms, hlc`,
+		`SELECT id, task, original_task, retroactive, via, at, effective_ms, hlc FROM effective_segments WHERE harness = ? AND session = ? ORDER BY effective_ms, hlc`,
 		[]any{harness, session}, func(r *sql.Rows) (Segment, error) {
 			var s Segment
 			var atStr string
-			err := r.Scan(&s.ID, &s.Task, &s.Retroactive, &s.Via, &atStr, &s.EffectiveMs, &s.HLC)
+			err := r.Scan(&s.ID, &s.Task, &s.OriginalTask, &s.Retroactive, &s.Via, &atStr, &s.EffectiveMs, &s.HLC)
 			if err == nil && atStr != "" {
 				if parsed, perr := time.Parse(time.RFC3339Nano, atStr); perr == nil {
 					s.At = &parsed
@@ -581,7 +582,7 @@ func (ix *Index) ThreadSplitPending(ctx context.Context, harness, session string
 				UNION ALL
 				SELECT hlc FROM segment_detaches WHERE harness = ?1 AND session = ?2 AND at <> ''
 			)
-		), '') > coalesce((SELECT MAX(hlc) FROM usage WHERE harness = ?1 AND session = ?2), '')
+		), '') > coalesce((SELECT MAX(reported_hlc) FROM usage WHERE harness = ?1 AND session = ?2), '')
 	)`, harness, session).Scan(&pending)
 	if err != nil {
 		return false, wrap("thread split pending", err)
@@ -602,7 +603,7 @@ func (ix *Index) SplitPendingThreads(ctx context.Context) (map[ThreadKey]bool, e
 			) GROUP BY harness, session
 		) b
 		JOIN (
-			SELECT harness, session, MAX(hlc) AS max_usage_hlc
+			SELECT harness, session, MAX(reported_hlc) AS max_usage_hlc
 			FROM usage GROUP BY harness, session
 		) u ON u.harness = b.harness AND u.session = b.session
 		WHERE b.max_split_hlc > u.max_usage_hlc`,

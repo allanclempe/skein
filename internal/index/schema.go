@@ -235,6 +235,7 @@ CREATE TABLE usage (
 	runtime_ms            INTEGER NOT NULL,
 	cost_usd              REAL,
 	hlc                   TEXT NOT NULL,
+	reported_hlc          TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (harness, session, segment_id, model)
 );
 

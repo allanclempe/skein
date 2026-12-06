@@ -582,8 +582,10 @@ func (r *Runner) backfillBranchSegments(
 		return nil, 0, err
 	}
 	segTask := map[string]string{}
+	segOrigTask := map[string]string{}
 	for _, s := range existingSegs {
 		segTask[s.ID] = s.Task
+		segOrigTask[s.ID] = s.OriginalTask
 	}
 
 	cfg := r.Config
@@ -627,15 +629,19 @@ func (r *Runner) backfillBranchSegments(
 			}
 			if bs[i].EffectiveMs <= atMs {
 				covering = &bs[i]
-				if !bs[i].Detached && segTask[bs[i].ID] != "" {
-					lastTaskBeforeDetach = segTask[bs[i].ID]
+				if !bs[i].Detached {
+					if tid := segTask[bs[i].ID]; tid != "" {
+						lastTaskBeforeDetach = tid
+					} else if orig := segOrigTask[bs[i].ID]; orig != "" {
+						lastTaskBeforeDetach = orig
+					}
 				}
 			}
 		}
 		if skip {
 			continue
 		}
-		coveredByDetach := covering != nil && covering.Detached
+		coveredByDetach := covering != nil && (covering.Detached || segTask[covering.ID] == "")
 
 		// Resolve bc.Branch against direct anchors: PR head, ticket key, direct branch.
 		// When covered by a historical detach, skip PR and branch anchors and only

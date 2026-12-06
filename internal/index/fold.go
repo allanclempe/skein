@@ -437,14 +437,25 @@ const (
 		ON CONFLICT (segment_id) DO UPDATE SET task = excluded.task, hlc = excluded.hlc
 		WHERE excluded.hlc > segment_reassignments.hlc`
 	upsertUsage = `INSERT INTO usage (harness, session, segment_id, model, input_tokens, output_tokens,
-			cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, runtime_ms, cost_usd, hlc)
-		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+			cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, runtime_ms, cost_usd, hlc, reported_hlc)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
 		ON CONFLICT (harness, session, segment_id, model) DO UPDATE SET
+			hlc = CASE
+				WHEN usage.input_tokens = excluded.input_tokens
+					AND usage.output_tokens = excluded.output_tokens
+					AND usage.cache_read_tokens = excluded.cache_read_tokens
+					AND usage.cache_write_tokens = excluded.cache_write_tokens
+					AND usage.cache_write_1h_tokens = excluded.cache_write_1h_tokens
+					AND usage.runtime_ms = excluded.runtime_ms
+					AND usage.cost_usd IS excluded.cost_usd
+				THEN usage.hlc
+				ELSE excluded.hlc
+			END,
 			input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
 			cache_read_tokens = excluded.cache_read_tokens, cache_write_tokens = excluded.cache_write_tokens,
 			cache_write_1h_tokens = excluded.cache_write_1h_tokens, runtime_ms = excluded.runtime_ms,
-			cost_usd = excluded.cost_usd, hlc = excluded.hlc
-		WHERE excluded.hlc > usage.hlc`
+			cost_usd = excluded.cost_usd, reported_hlc = excluded.reported_hlc
+		WHERE excluded.reported_hlc > usage.reported_hlc`
 	upsertSummary = `INSERT INTO summaries (harness, session, text, source, hlc) VALUES (?1, ?2, ?3, ?4, ?5)
 		ON CONFLICT (harness, session) DO UPDATE SET text = excluded.text, source = excluded.source, hlc = excluded.hlc
 		WHERE excluded.hlc > summaries.hlc`
