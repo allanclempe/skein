@@ -79,18 +79,27 @@ func (ix *Index) SessionState(ctx context.Context, harness, session string) (Ses
 		return SessionState{}, wrap("session state", err)
 	}
 	// Not currently on a task: check if explicitly detached (a segment.detached
-	// after the latest segment.started, or latest segment reassigned to "").
+	// after the latest segment.started by (effective_ms, hlc), or latest
+	// segment reassigned to "").
 	var detached int
 	err = ix.db.QueryRowContext(ctx, `SELECT (
 		EXISTS (
 			SELECT 1 FROM segment_detaches d
 			WHERE d.harness = ?1 AND d.session = ?2
-				AND d.hlc > coalesce((SELECT MAX(x.hlc) FROM segments x WHERE x.harness = ?1 AND x.session = ?2), '')
+				AND NOT EXISTS (
+					SELECT 1 FROM segments x
+					WHERE x.harness = ?1 AND x.session = ?2
+						AND (x.effective_ms > d.effective_ms OR (x.effective_ms = d.effective_ms AND x.hlc > d.hlc))
+				)
 		)
 		OR EXISTS (
 			SELECT 1 FROM effective_segments es
 			WHERE es.harness = ?1 AND es.session = ?2 AND es.task = ''
-				AND es.hlc = (SELECT MAX(x.hlc) FROM segments x WHERE x.harness = ?1 AND x.session = ?2)
+				AND es.id = (
+					SELECT x.id FROM segments x
+					WHERE x.harness = ?1 AND x.session = ?2
+					ORDER BY x.effective_ms DESC, x.hlc DESC LIMIT 1
+				)
 		)
 	)`, harness, session).Scan(&detached)
 	if err != nil {
@@ -100,7 +109,7 @@ func (ix *Index) SessionState(ctx context.Context, harness, session string) (Ses
 	if st.Detached {
 		var lastTask string
 		err = ix.db.QueryRowContext(ctx,
-			`SELECT coalesce(nullif(task, ''), original_task, '') FROM effective_segments WHERE harness = ? AND session = ? ORDER BY hlc DESC LIMIT 1`,
+			`SELECT coalesce(nullif(task, ''), original_task, '') FROM effective_segments WHERE harness = ? AND session = ? ORDER BY effective_ms DESC, hlc DESC LIMIT 1`,
 			harness, session).Scan(&lastTask)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return SessionState{}, wrap("session state", err)
@@ -131,6 +140,33 @@ func (ix *Index) latestOpen(ctx context.Context, what, where string, args ...any
 		args, scanCandidate)
 	if err != nil || len(found) == 0 {
 		return Candidate{}, false, err
+	}
+	return found[0], true, nil
+}
+
+// LatestOpenTaskByPRHead returns the open, non-done task, latest activity
+// first, that has an active link to an open pull request in repo whose head
+// branch (from pr.refreshed) is branch. ok is false for an empty repo or
+// branch, or when no such task exists.
+func (ix *Index) LatestOpenTaskByPRHead(ctx context.Context, repo, branch string) (Candidate, bool, error) {
+	if repo == "" || branch == "" {
+		return Candidate{}, false, nil
+	}
+	found, err := query(ctx, ix.db, "task by pr head", candidateSelect(`SELECT DISTINCT l.task AS id
+		FROM active_pr_links l
+		JOIN pull_requests p ON p.provider = l.provider AND p.repo = l.repo AND p.number = l.number
+		WHERE p.repo = ? AND p.head = ? AND p.state = 'open'`)+
+		`WHERE coalesce(t.closed, 0) = 0 ORDER BY activity DESC, c.id DESC LIMIT 1`,
+		[]any{repo, branch}, scanCandidate)
+	if err != nil || len(found) == 0 {
+		return Candidate{}, false, err
+	}
+	st, err := ix.TaskState(ctx, found[0].ID)
+	if err != nil {
+		return Candidate{}, false, err
+	}
+	if st == StateDone {
+		return Candidate{}, false, nil
 	}
 	return found[0], true, nil
 }

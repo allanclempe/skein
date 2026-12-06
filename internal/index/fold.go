@@ -411,6 +411,9 @@ const (
 	upsertPRTitle = `INSERT INTO pull_requests (provider, repo, number, title, title_hlc) VALUES (?1, ?2, ?3, ?4, ?5)
 		ON CONFLICT (provider, repo, number) DO UPDATE SET title = excluded.title, title_hlc = excluded.title_hlc
 		WHERE excluded.title_hlc > pull_requests.title_hlc`
+	upsertPRHead = `INSERT INTO pull_requests (provider, repo, number, head, head_hlc) VALUES (?1, ?2, ?3, ?4, ?5)
+		ON CONFLICT (provider, repo, number) DO UPDATE SET head = excluded.head, head_hlc = excluded.head_hlc
+		WHERE excluded.head_hlc > pull_requests.head_hlc`
 	insertTicketLink   = `INSERT OR IGNORE INTO ticket_links (id, task, provider, key, url, hlc) VALUES (?, ?, ?, ?, ?, ?)`
 	insertTicketUnlink = `INSERT OR IGNORE INTO ticket_unlinks (id, link, task, hlc) VALUES (?, ?, ?, ?)`
 	insertPRLink       = `INSERT OR IGNORE INTO pr_links (id, task, provider, repo, number, url, hlc) VALUES (?, ?, ?, ?, ?, ?, ?)`
@@ -428,8 +431,8 @@ const (
 		ON CONFLICT (harness, session) DO UPDATE SET dismissed = excluded.dismissed, dismissed_hlc = excluded.dismissed_hlc
 		WHERE excluded.dismissed_hlc > threads.dismissed_hlc`
 	insertThreadBranch        = `INSERT OR IGNORE INTO thread_branches (harness, session, repo, branch, hlc) VALUES (?, ?, ?, ?, ?)`
-	insertSegment             = `INSERT OR IGNORE INTO segments (id, task, harness, session, retroactive, via, hlc) VALUES (?, ?, ?, ?, ?, ?, ?)`
-	insertSegmentDetach       = `INSERT OR IGNORE INTO segment_detaches (id, harness, session, hlc) VALUES (?, ?, ?, ?)`
+	insertSegment             = `INSERT OR IGNORE INTO segments (id, task, harness, session, retroactive, via, at, effective_ms, hlc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	insertSegmentDetach       = `INSERT OR IGNORE INTO segment_detaches (id, harness, session, at, effective_ms, hlc) VALUES (?, ?, ?, ?, ?, ?)`
 	upsertSegmentReassignment = `INSERT INTO segment_reassignments (segment_id, task, hlc) VALUES (?1, ?2, ?3)
 		ON CONFLICT (segment_id) DO UPDATE SET task = excluded.task, hlc = excluded.hlc
 		WHERE excluded.hlc > segment_reassignments.hlc`
@@ -532,9 +535,14 @@ func (f *folder) apply(e event.Event) error {
 			return err
 		}
 		// Per-field last writer wins: state and draft are one field (a
-		// draft is an open pull request); an omitted title leaves it.
+		// draft is an open pull request); an omitted title or head leaves it.
 		if p.Title != "" {
 			if err := f.exec(upsertPRTitle, p.Provider, p.Repo, p.Number, p.Title, e.HLC); err != nil {
+				return err
+			}
+		}
+		if p.Head != "" {
+			if err := f.exec(upsertPRHead, p.Provider, p.Repo, p.Number, p.Head, e.HLC); err != nil {
 				return err
 			}
 		}
@@ -604,9 +612,10 @@ func (f *folder) apply(e event.Event) error {
 		if err := checkThread(p.Harness, p.Session); err != nil {
 			return err
 		}
+		atStr, effMs := effectiveStart(e, p.At)
 		f.dirty.tasks[e.Task] = true
 		f.dirty.threads[threadKey{p.Harness, p.Session}] = true
-		return f.exec(insertSegment, e.ID, e.Task, p.Harness, p.Session, p.Retroactive, p.Via, e.HLC)
+		return f.exec(insertSegment, e.ID, e.Task, p.Harness, p.Session, p.Retroactive, p.Via, atStr, effMs, e.HLC)
 	case event.SegmentDetached:
 		p, err := decode[event.SegmentDetachedData](e)
 		if err != nil {
@@ -615,8 +624,9 @@ func (f *folder) apply(e event.Event) error {
 		if err := checkThread(p.Harness, p.Session); err != nil {
 			return err
 		}
+		atStr, effMs := effectiveStart(e, p.At)
 		f.dirty.threads[threadKey{p.Harness, p.Session}] = true
-		return f.exec(insertSegmentDetach, e.ID, p.Harness, p.Session, e.HLC)
+		return f.exec(insertSegmentDetach, e.ID, p.Harness, p.Session, atStr, effMs, e.HLC)
 	case event.SegmentReassigned:
 		p, err := decode[event.SegmentReassignedData](e)
 		if err != nil {
@@ -678,6 +688,20 @@ func checkThread(harness, session string) error {
 		return reject("missing harness or session")
 	}
 	return nil
+}
+
+// effectiveStart computes the stored RFC 3339 UTC `at` string (empty when not
+// backdated) and effective Unix millisecond timestamp for a segment.started or
+// segment.detached event.
+func effectiveStart(e event.Event, at *time.Time) (atStr string, effectiveMs int64) {
+	if at != nil && !at.IsZero() {
+		u := at.UTC()
+		return u.Format(time.RFC3339Nano), u.UnixMilli()
+	}
+	if ts, err := hlc.Parse(e.HLC); err == nil {
+		return "", ts.WallMs
+	}
+	return "", 0
 }
 
 type ticketKey struct{ provider, key string }

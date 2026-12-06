@@ -121,14 +121,23 @@ func recordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 	}
 	// Stat before parsing: a file growing in between is parsed further
 	// than its recorded state, so the next run parses it again rather than
-	// skipping what it missed.
+	// skipping what it missed. Also compare segments_hash so a backdated
+	// split re-partitions even when the transcript file itself is unchanged.
+	segHash := ""
+	if in.SessionID != "" {
+		if _, err := d.Index.Sync(ctx, d.Store); err == nil {
+			segHash, _ = d.Index.ThreadSegmentsHash(ctx, in.Harness, in.SessionID)
+		}
+	}
 	states := make([]scanner.FileState, len(paths))
 	unchanged := true
 	for i, p := range paths {
 		if states[i], err = scanner.StatFile(p, version); err != nil {
 			return UsageResult{}, err
 		}
-		if f, ok := cache.File(source, p); !ok || f != states[i] {
+		states[i].Session = in.SessionID
+		states[i].SegmentsHash = segHash
+		if f, ok := cache.File(source, p); !ok || f.Size != states[i].Size || f.MtimeNs != states[i].MtimeNs || f.ParserVersion != states[i].ParserVersion || f.SegmentsHash != segHash {
 			unchanged = false
 		}
 	}
@@ -179,6 +188,14 @@ func recordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 		return out, nil
 	}
 
+	if rep.Session != "" {
+		if h, err := d.Index.ThreadSegmentsHash(ctx, in.Harness, rep.Session); err == nil {
+			for i := range states {
+				states[i].Session = rep.Session
+				states[i].SegmentsHash = h
+			}
+		}
+	}
 	// Reload the cache so what other workers or a scan saved meanwhile is
 	// kept; losing a race only costs a re-parse.
 	if cache, err = scanner.LoadCursorStore(cachePath); err != nil {

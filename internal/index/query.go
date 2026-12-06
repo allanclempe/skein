@@ -2,9 +2,12 @@ package index
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -46,6 +49,7 @@ type PRLink struct {
 	State string
 	Draft bool
 	Title string
+	Head  string
 }
 
 // Status is the pull request's PRStatus: open, draft, merged or closed.
@@ -170,13 +174,13 @@ func (ix *Index) TicketLinks(ctx context.Context, task string) ([]TicketLink, er
 func (ix *Index) PRLinks(ctx context.Context, task string) ([]PRLink, error) {
 	return query(ctx, ix.db, "pr links",
 		`SELECT l.id, l.task, l.provider, l.repo, l.number, l.url, coalesce(p.state, ''),
-			coalesce(p.draft, 0), coalesce(p.title, '')
+			coalesce(p.draft, 0), coalesce(p.title, ''), coalesce(p.head, '')
 		FROM active_pr_links l
 		LEFT JOIN pull_requests p ON p.provider = l.provider AND p.repo = l.repo AND p.number = l.number
 		WHERE l.task = ? ORDER BY l.hlc`,
 		[]any{task}, func(r *sql.Rows) (PRLink, error) {
 			var l PRLink
-			err := r.Scan(&l.LinkID, &l.Task, &l.Provider, &l.Repo, &l.Number, &l.URL, &l.State, &l.Draft, &l.Title)
+			err := r.Scan(&l.LinkID, &l.Task, &l.Provider, &l.Repo, &l.Number, &l.URL, &l.State, &l.Draft, &l.Title, &l.Head)
 			return l, err
 		})
 }
@@ -229,12 +233,20 @@ const threadDetachedExpr = `(
 	EXISTS (
 		SELECT 1 FROM segment_detaches d
 		WHERE d.harness = t.harness AND d.session = t.session
-			AND d.hlc > coalesce((SELECT MAX(x.hlc) FROM segments x WHERE x.harness = t.harness AND x.session = t.session), '')
+			AND NOT EXISTS (
+				SELECT 1 FROM segments x
+				WHERE x.harness = t.harness AND x.session = t.session
+					AND (x.effective_ms > d.effective_ms OR (x.effective_ms = d.effective_ms AND x.hlc > d.hlc))
+			)
 	)
 	OR EXISTS (
 		SELECT 1 FROM effective_segments es
 		WHERE es.harness = t.harness AND es.session = t.session AND es.task = ''
-			AND es.hlc = (SELECT MAX(x.hlc) FROM segments x WHERE x.harness = t.harness AND x.session = t.session)
+			AND es.id = (
+				SELECT x.id FROM segments x
+				WHERE x.harness = t.harness AND x.session = t.session
+				ORDER BY x.effective_ms DESC, x.hlc DESC LIMIT 1
+			)
 	)
 )`
 
@@ -285,12 +297,20 @@ func (ix *Index) TaskThreads(ctx context.Context, task string) ([]Thread, error)
 				EXISTS (
 					SELECT 1 FROM segment_detaches d
 					WHERE d.harness = k.harness AND d.session = k.session
-						AND d.hlc > coalesce((SELECT MAX(x.hlc) FROM segments x WHERE x.harness = k.harness AND x.session = k.session), '')
+						AND NOT EXISTS (
+							SELECT 1 FROM segments x
+							WHERE x.harness = k.harness AND x.session = k.session
+								AND (x.effective_ms > d.effective_ms OR (x.effective_ms = d.effective_ms AND x.hlc > d.hlc))
+						)
 				)
 				OR EXISTS (
 					SELECT 1 FROM effective_segments es
 					WHERE es.harness = k.harness AND es.session = k.session AND es.task = ''
-						AND es.hlc = (SELECT MAX(x.hlc) FROM segments x WHERE x.harness = k.harness AND x.session = k.session)
+						AND es.id = (
+							SELECT x.id FROM segments x
+							WHERE x.harness = k.harness AND x.session = k.session
+							ORDER BY x.effective_ms DESC, x.hlc DESC LIMIT 1
+						)
 				)
 			),
 			coalesce(s.id, ''), coalesce(s.task, '')
@@ -438,44 +458,191 @@ type Segment struct {
 	Task        string // effective task id; "" when reassigned to untasked
 	Retroactive bool
 	Via         string
+	At          *time.Time // non-nil when backdated
+	EffectiveMs int64      // effective start in Unix milliseconds (At or HLC wall time)
 	HLC         string
 }
 
 // ThreadSegments returns every segment of the thread (harness, session),
-// oldest first by HLC.
+// oldest first by (effective_ms, hlc).
 func (ix *Index) ThreadSegments(ctx context.Context, harness, session string) ([]Segment, error) {
 	return query(ctx, ix.db, "thread segments",
-		`SELECT id, task, retroactive, via, hlc FROM effective_segments WHERE harness = ? AND session = ? ORDER BY hlc`,
+		`SELECT id, task, retroactive, via, at, effective_ms, hlc FROM effective_segments WHERE harness = ? AND session = ? ORDER BY effective_ms, hlc`,
 		[]any{harness, session}, func(r *sql.Rows) (Segment, error) {
 			var s Segment
-			err := r.Scan(&s.ID, &s.Task, &s.Retroactive, &s.Via, &s.HLC)
+			var atStr string
+			err := r.Scan(&s.ID, &s.Task, &s.Retroactive, &s.Via, &atStr, &s.EffectiveMs, &s.HLC)
+			if err == nil && atStr != "" {
+				if parsed, perr := time.Parse(time.RFC3339Nano, atStr); perr == nil {
+					s.At = &parsed
+				}
+			}
 			return s, err
 		})
 }
 
 // SegmentBoundary is a point in a thread's segment timeline used to
-// partition transcript usage: a segment.started (ID is its ULID) or a
-// segment.detached (ID is "", ending the active segment).
+// partition transcript usage: a segment.started or a segment.detached.
 type SegmentBoundary struct {
-	ID  string
-	HLC string
+	ID          string
+	HLC         string
+	EffectiveMs int64
+	At          string
+	Detached    bool
 }
 
 // ThreadSegmentBoundaries returns the thread's segment.started and
-// segment.detached boundaries, oldest first by HLC. Each boundary carries
-// its event ULID so post-detach usage is keyed by the detach event id and
-// never collides with pre-segment "" usage or triggers retroactive adoption.
+// segment.detached boundaries, oldest first by (effective_ms, hlc). Each
+// boundary carries its event ULID so post-detach usage is keyed by the
+// detach event id and never collides with pre-segment "" usage or triggers
+// retroactive adoption.
 func (ix *Index) ThreadSegmentBoundaries(ctx context.Context, harness, session string) ([]SegmentBoundary, error) {
 	return query(ctx, ix.db, "thread segment boundaries",
-		`SELECT id, hlc FROM segments WHERE harness = ?1 AND session = ?2
+		`SELECT id, hlc, effective_ms, at, 0 AS detached FROM segments WHERE harness = ?1 AND session = ?2
 		UNION ALL
-		SELECT id, hlc FROM segment_detaches WHERE harness = ?1 AND session = ?2
-		ORDER BY hlc`,
+		SELECT id, hlc, effective_ms, at, 1 AS detached FROM segment_detaches WHERE harness = ?1 AND session = ?2
+		ORDER BY effective_ms, hlc`,
 		[]any{harness, session}, func(r *sql.Rows) (SegmentBoundary, error) {
 			var b SegmentBoundary
-			err := r.Scan(&b.ID, &b.HLC)
+			err := r.Scan(&b.ID, &b.HLC, &b.EffectiveMs, &b.At, &b.Detached)
 			return b, err
 		})
+}
+
+// SegmentsHash returns a deterministic fingerprint of a thread's ordered
+// segment boundaries, or "" when the thread has no boundaries.
+func SegmentsHash(boundaries []SegmentBoundary) string {
+	if len(boundaries) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, b := range boundaries {
+		h.Write([]byte(b.ID))
+		h.Write([]byte{':'})
+		h.Write([]byte(strconv.FormatInt(b.EffectiveMs, 10)))
+		h.Write([]byte{':'})
+		h.Write([]byte(b.HLC))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// ThreadSegmentsHash returns the SegmentsHash of (harness, session).
+func (ix *Index) ThreadSegmentsHash(ctx context.Context, harness, session string) (string, error) {
+	boundaries, err := ix.ThreadSegmentBoundaries(ctx, harness, session)
+	if err != nil {
+		return "", err
+	}
+	return SegmentsHash(boundaries), nil
+}
+
+// AllThreadSegmentHashes returns SegmentsHash for every thread that has at
+// least one segment or detach boundary.
+func (ix *Index) AllThreadSegmentHashes(ctx context.Context) (map[ThreadKey]string, error) {
+	type row struct {
+		k ThreadKey
+		b SegmentBoundary
+	}
+	rows, err := query(ctx, ix.db, "all thread segment hashes",
+		`SELECT harness, session, id, hlc, effective_ms, at, 0 AS detached FROM segments
+		UNION ALL
+		SELECT harness, session, id, hlc, effective_ms, at, 1 AS detached FROM segment_detaches
+		ORDER BY harness, session, effective_ms, hlc`,
+		nil, func(r *sql.Rows) (row, error) {
+			var v row
+			err := r.Scan(&v.k.Harness, &v.k.Session, &v.b.ID, &v.b.HLC, &v.b.EffectiveMs, &v.b.At, &v.b.Detached)
+			return v, err
+		})
+	if err != nil {
+		return nil, err
+	}
+	grouped := map[ThreadKey][]SegmentBoundary{}
+	for _, v := range rows {
+		grouped[v.k] = append(grouped[v.k], v.b)
+	}
+	out := make(map[ThreadKey]string, len(grouped))
+	for k, bs := range grouped {
+		out[k] = SegmentsHash(bs)
+	}
+	return out, nil
+}
+
+// ThreadSplitPending reports whether (harness, session) has a backdated
+// segment or detach boundary (at <> ”) whose event HLC is newer than the
+// thread's latest usage.reported HLC, indicating its transcript has not yet
+// been re-partitioned since the split.
+func (ix *Index) ThreadSplitPending(ctx context.Context, harness, session string) (bool, error) {
+	var pending int
+	err := ix.db.QueryRowContext(ctx, `SELECT (
+		EXISTS (SELECT 1 FROM usage u WHERE u.harness = ?1 AND u.session = ?2)
+		AND coalesce((
+			SELECT MAX(hlc) FROM (
+				SELECT hlc FROM segments WHERE harness = ?1 AND session = ?2 AND at <> ''
+				UNION ALL
+				SELECT hlc FROM segment_detaches WHERE harness = ?1 AND session = ?2 AND at <> ''
+			)
+		), '') > coalesce((SELECT MAX(hlc) FROM usage WHERE harness = ?1 AND session = ?2), '')
+	)`, harness, session).Scan(&pending)
+	if err != nil {
+		return false, wrap("thread split pending", err)
+	}
+	return pending != 0, nil
+}
+
+// SplitPendingThreads returns the set of threads that currently have a
+// backdated split awaiting transcript re-partitioning.
+func (ix *Index) SplitPendingThreads(ctx context.Context) (map[ThreadKey]bool, error) {
+	rows, err := query(ctx, ix.db, "split pending threads",
+		`SELECT b.harness, b.session
+		FROM (
+			SELECT harness, session, MAX(hlc) AS max_split_hlc FROM (
+				SELECT harness, session, hlc FROM segments WHERE at <> ''
+				UNION ALL
+				SELECT harness, session, hlc FROM segment_detaches WHERE at <> ''
+			) GROUP BY harness, session
+		) b
+		JOIN (
+			SELECT harness, session, MAX(hlc) AS max_usage_hlc
+			FROM usage GROUP BY harness, session
+		) u ON u.harness = b.harness AND u.session = b.session
+		WHERE b.max_split_hlc > u.max_usage_hlc`,
+		nil, func(r *sql.Rows) (ThreadKey, error) {
+			var k ThreadKey
+			err := r.Scan(&k.Harness, &k.Session)
+			return k, err
+		})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[ThreadKey]bool, len(rows))
+	for _, k := range rows {
+		out[k] = true
+	}
+	return out, nil
+}
+
+// ThreadPathsByHarness returns a map of [harness, transcript_path] -> session
+// for threads that have a recorded path, used to look up session ids for
+// legacy scan-state.json entries.
+func (ix *Index) ThreadPathsByHarness(ctx context.Context) (map[[2]string]string, error) {
+	type row struct {
+		harness, path, session string
+	}
+	rows, err := query(ctx, ix.db, "thread paths",
+		`SELECT harness, path, session FROM threads WHERE path <> ''`,
+		nil, func(r *sql.Rows) (row, error) {
+			var v row
+			err := r.Scan(&v.harness, &v.path, &v.session)
+			return v, err
+		})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[[2]string]string, len(rows))
+	for _, v := range rows {
+		out[[2]string{v.harness, v.path}] = v.session
+	}
+	return out, nil
 }
 
 // SegmentTasks returns, for every thread that has at least one effective
@@ -688,16 +855,17 @@ type PullRequest struct {
 	State string // open, merged or closed; empty until refreshed
 	Draft bool
 	Title string
+	Head  string
 }
 
 // PullRequest returns the folded state of a pull request; ok is false when
 // no pr.refreshed for it has been folded.
 func (ix *Index) PullRequest(ctx context.Context, provider, repo string, number int) (p PullRequest, ok bool, err error) {
 	rows, err := query(ctx, ix.db, "pull request",
-		`SELECT state, draft, title FROM pull_requests WHERE provider = ? AND repo = ? AND number = ?`,
+		`SELECT state, draft, title, head FROM pull_requests WHERE provider = ? AND repo = ? AND number = ?`,
 		[]any{provider, repo, number}, func(r *sql.Rows) (PullRequest, error) {
 			var p PullRequest
-			err := r.Scan(&p.State, &p.Draft, &p.Title)
+			err := r.Scan(&p.State, &p.Draft, &p.Title, &p.Head)
 			return p, err
 		})
 	if err != nil || len(rows) == 0 {

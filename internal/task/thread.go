@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/hlc"
@@ -33,6 +34,116 @@ type MoveOptions struct {
 	Untasked bool
 	// Segment, when non-empty, reassigns only that segment id.
 	Segment string
+}
+
+// SplitOptions configures SplitThread.
+type SplitOptions struct {
+	Thread ThreadRef
+	// Task names the target task (id, short id, or ticket key). Empty when
+	// Untasked is true.
+	Task string
+	// Untasked writes a backdated segment.detached instead of segment.started.
+	Untasked bool
+	// At is the effective split timestamp (converted to UTC; must be <= now).
+	At time.Time
+}
+
+// SplitResult is what SplitThread wrote.
+type SplitResult struct {
+	Thread ThreadRef `json:"thread"`
+	// Task is the target task; nil when split to untasked / ad-hoc.
+	Task *Task `json:"task,omitempty"`
+	// Untasked is true when the split wrote segment.detached.
+	Untasked bool `json:"untasked,omitempty"`
+	// Segment is the ULID of the new segment.started or segment.detached event.
+	Segment string `json:"segment"`
+	// At is the effective split timestamp (RFC 3339 UTC).
+	At time.Time `json:"at"`
+	// Device is the device that owns the thread's transcript (from thread.seen).
+	Device string `json:"device,omitempty"`
+	// Local is true when the thread belongs to this device.
+	Local bool `json:"local"`
+	// Repartitioned is true when the local transcript was immediately
+	// re-partitioned after writing the split.
+	Repartitioned bool `json:"repartitioned"`
+	// SplitPending is true when the split has not yet been re-partitioned
+	// against the owning device's transcript.
+	SplitPending bool `json:"split_pending"`
+}
+
+// SplitThread writes a backdated segment.started (with via: explicit, at: At)
+// or segment.detached (with at: At) for opts.Thread. The caller (CLI) may then
+// re-partition a local transcript straight away; for remote threads,
+// SplitPending stays true until the owning device runs skein scan / sync.
+func (s *Service) SplitThread(ctx context.Context, opts SplitOptions) (SplitResult, error) {
+	if opts.Untasked && strings.TrimSpace(opts.Task) != "" {
+		return SplitResult{}, errors.New("give a target task or --untasked, not both")
+	}
+	if !opts.Untasked && strings.TrimSpace(opts.Task) == "" {
+		return SplitResult{}, errors.New("target task or --untasked is required")
+	}
+	if opts.At.IsZero() {
+		return SplitResult{}, errors.New("--at timestamp is required")
+	}
+	atUTC := opts.At.UTC()
+	dev := s.store.Device()
+	var res SplitResult
+	_, err := s.store.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+		res = SplitResult{Thread: opts.Thread, Untasked: opts.Untasked, At: atUTC}
+		if _, err := s.index.SyncLocked(ctx, s.store, clock); err != nil {
+			return nil, err
+		}
+		if err := s.checkThread(ctx, opts.Thread); err != nil {
+			return nil, err
+		}
+		if th, ok, err := s.index.Thread(ctx, opts.Thread.Harness, opts.Thread.Session); err != nil {
+			return nil, err
+		} else if ok {
+			res.Device = th.Device
+			res.Local = th.Device != "" && th.Device == dev
+		}
+		var e event.Event
+		if opts.Untasked {
+			var err error
+			e, err = event.New(clock, event.SegmentDetached, "", event.SegmentDetachedData{
+				Harness: opts.Thread.Harness,
+				Session: opts.Thread.Session,
+				At:      &atUTC,
+			})
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			t, err := s.find(ctx, strings.TrimSpace(opts.Task))
+			if err != nil {
+				return nil, err
+			}
+			res.Task = &t
+			e, err = event.New(clock, event.SegmentStarted, t.ID, event.SegmentStartedData{
+				Harness: opts.Thread.Harness,
+				Session: opts.Thread.Session,
+				Via:     event.ViaExplicit,
+				At:      &atUTC,
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		res.Segment = e.ID
+		return []event.Event{e}, nil
+	})
+	if err != nil {
+		return SplitResult{}, err
+	}
+	if err := s.Sync(ctx); err != nil {
+		return res, fmt.Errorf("event written, but the index was not updated (run skein reindex): %w", err)
+	}
+	pending, err := s.index.ThreadSplitPending(ctx, opts.Thread.Harness, opts.Thread.Session)
+	if err != nil {
+		return res, err
+	}
+	res.SplitPending = pending
+	return res, nil
 }
 
 // MoveResult is what MoveThread did.

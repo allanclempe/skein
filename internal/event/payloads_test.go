@@ -32,7 +32,7 @@ func samples() []Payload {
 		PRLinkedData{Provider: "github", Repo: "github.com/acme/portal", Number: 88, URL: "https://github.com/acme/portal/pull/88"},
 		PRUnlinkedData{Link: testLink},
 		PRRefreshedData{Provider: "github", Repo: "github.com/acme/portal", Number: 88, State: "merged"},
-		PRRefreshedData{Provider: "github", Repo: "github.com/acme/portal", Number: 89, State: "open", Draft: true, Title: "Export"},
+		PRRefreshedData{Provider: "github", Repo: "github.com/acme/portal", Number: 89, State: "open", Draft: true, Title: "Export", Head: "feat/export"},
 		CommitLinkedData{Repo: "local:0123456789ab/portal", SHA: "62d39d9a0c1b2e3f4a5b6c7d8e9f0a1b2c3d4e5f"},
 		CommitUnlinkedData{Link: testLink},
 		ThreadSeenData{
@@ -43,7 +43,9 @@ func samples() []Payload {
 		ThreadDismissedData{Harness: HarnessCodex, Session: "4f1c"},
 		ThreadRestoredData{Harness: HarnessCodex, Session: "4f1c"},
 		SegmentStartedData{Harness: HarnessClaude, Session: "4f1c", Retroactive: true, Via: ViaTriage},
+		SegmentStartedData{Harness: HarnessClaude, Session: "4f1c", Via: ViaExplicit, At: &testStarted},
 		SegmentDetachedData{Harness: HarnessClaude, Session: "4f1c"},
+		SegmentDetachedData{Harness: HarnessClaude, Session: "4f1c", At: &testStarted},
 		SegmentReassignedData{Segment: testLink, To: testTask},
 		SegmentReassignedData{Segment: testLink},
 		UsageReportedData{
@@ -211,6 +213,9 @@ func TestDecodeDataRejectsOtherTypes(t *testing.T) {
 func TestInvalidPayloadsAreRejectedOnWrite(t *testing.T) {
 	plus2 := time.FixedZone("+02", 2*60*60)
 	negative := -1.0
+	zeroTime := time.Time{}
+	nonUTC := testStarted.In(plus2)
+	future := time.Now().UTC().Add(time.Hour)
 	cases := map[string]Payload{
 		"ticket without key":       TicketLinkedData{Provider: "linear"},
 		"ticket blank provider":    TicketLinkedData{Provider: " ", Key: "BLA-1"},
@@ -229,6 +234,12 @@ func TestInvalidPayloadsAreRejectedOnWrite(t *testing.T) {
 		"segment unknown via":      SegmentStartedData{Harness: HarnessClaude, Session: "s", Via: "magic"},
 		"detach unknown harness":   SegmentDetachedData{Harness: "cursor", Session: "s"},
 		"detach missing session":   SegmentDetachedData{Harness: HarnessClaude},
+		"segment zero at":          SegmentStartedData{Harness: HarnessClaude, Session: "s", At: &zeroTime},
+		"segment non-UTC at":       SegmentStartedData{Harness: HarnessClaude, Session: "s", At: &nonUTC},
+		"segment future at":        SegmentStartedData{Harness: HarnessClaude, Session: "s", At: &future},
+		"detach zero at":           SegmentDetachedData{Harness: HarnessClaude, Session: "s", At: &zeroTime},
+		"detach non-UTC at":        SegmentDetachedData{Harness: HarnessClaude, Session: "s", At: &nonUTC},
+		"detach future at":         SegmentDetachedData{Harness: HarnessClaude, Session: "s", At: &future},
 		"reassign bad segment":     SegmentReassignedData{Segment: "nope", To: testTask},
 		"reassign bad target":      SegmentReassignedData{Segment: testLink, To: "not-a-ulid"},
 		"seen relative cwd":        ThreadSeenData{Harness: HarnessClaude, Session: "s", Cwd: "work", StartedAt: testStarted},

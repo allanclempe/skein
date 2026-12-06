@@ -77,8 +77,11 @@ type Thread struct {
 	Dismissed     bool   `json:"dismissed"`
 	// Current is true when the thread's latest segment is on this task;
 	// false when it has moved on to another task since.
-	Current bool   `json:"current"`
-	Summary string `json:"summary,omitempty"`
+	Current bool `json:"current"`
+	// SplitPending is true when a backdated segment split is newer than the
+	// thread's latest usage.reported and awaits transcript re-partitioning.
+	SplitPending bool   `json:"split_pending,omitempty"`
+	Summary      string `json:"summary,omitempty"`
 	// Cost is the thread's usage counting toward this task.
 	Cost Spend `json:"cost"`
 }
@@ -152,6 +155,10 @@ func (s *Service) threads(ctx context.Context, id string, n int) ([]Thread, erro
 	if err != nil {
 		return nil, err
 	}
+	splitPending, err := s.index.SplitPendingThreads(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := []Thread{}
 	for _, th := range threads {
 		if n > 0 && len(out) == n {
@@ -169,7 +176,9 @@ func (s *Service) threads(ctx context.Context, id string, n int) ([]Thread, erro
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, s.buildThread(th, id, sumText, local))
+		built := s.buildThread(th, id, sumText, local)
+		built.SplitPending = splitPending[index.ThreadKey{Harness: th.Harness, Session: th.Session}]
+		out = append(out, built)
 	}
 	return out, nil
 }

@@ -2,11 +2,15 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/allanclempe/skein/internal/event"
+	"github.com/allanclempe/skein/internal/hlc"
 	"github.com/allanclempe/skein/internal/store"
 )
 
@@ -155,5 +159,186 @@ func TestThreadDetachAndMoveAndThreeBucketCost(t *testing.T) {
 	}](t, mustRun(t, home, "inbox", "attach", "s-untasked", taskA, "--json"))
 	if !reattach.Changed {
 		t.Fatalf("inbox attach after detach no-oped; want Changed=true")
+	}
+}
+
+func TestThreadTurnsAndSplitLocalAndRemote(t *testing.T) {
+	home := initHome(t)
+	const (
+		taskA = "01JDW8H2C5E9QK7M3T1V6R4XNA"
+		taskB = "01JDW8H2C5E9QK7M3T1V6R4XNB"
+	)
+
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 1, 10, 5, 0, 0, time.UTC)
+	t3 := time.Date(2026, 12, 1, 10, 15, 0, 0, time.UTC)
+	t4 := time.Date(2026, 12, 1, 10, 20, 0, 0, time.UTC)
+	t5 := time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)
+	t6 := time.Date(2026, 12, 1, 10, 35, 0, 0, time.UTC)
+
+	transcriptDir := filepath.Join(t.TempDir(), "projects", "-work-app")
+	if err := os.MkdirAll(transcriptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcriptPath := filepath.Join(transcriptDir, "sess-local.jsonl")
+	records := []map[string]any{
+		{
+			"type": "user", "sessionId": "sess-local", "uuid": "u1",
+			"timestamp": t1.Format(time.RFC3339), "cwd": "/work/app", "gitBranch": "feat-a",
+			"message": map[string]any{"content": "start task alpha"},
+		},
+		{
+			"type": "assistant", "sessionId": "sess-local", "uuid": "a1", "requestId": "r1",
+			"timestamp": t2.Format(time.RFC3339), "cwd": "/work/app", "gitBranch": "feat-a",
+			"message": map[string]any{
+				"id": "m1", "model": "claude-opus-5-5",
+				"usage": map[string]any{"input_tokens": 100, "output_tokens": 50},
+			},
+		},
+		{
+			"type": "user", "sessionId": "sess-local", "uuid": "u2",
+			"timestamp": t3.Format(time.RFC3339), "cwd": "/work/app", "gitBranch": "feat-b",
+			"message": map[string]any{"content": "switch to task beta"},
+		},
+		{
+			"type": "assistant", "sessionId": "sess-local", "uuid": "a2", "requestId": "r2",
+			"timestamp": t4.Format(time.RFC3339), "cwd": "/work/app", "gitBranch": "feat-b",
+			"message": map[string]any{
+				"id": "m2", "model": "claude-opus-5-5",
+				"usage": map[string]any{"input_tokens": 250, "output_tokens": 120},
+			},
+		},
+		{
+			"type": "user", "sessionId": "sess-local", "uuid": "u3",
+			"timestamp": t5.Format(time.RFC3339), "cwd": "/work/app", "gitBranch": "main",
+			"message": map[string]any{"content": "quick ad-hoc question"},
+		},
+		{
+			"type": "assistant", "sessionId": "sess-local", "uuid": "a3", "requestId": "r3",
+			"timestamp": t6.Format(time.RFC3339), "cwd": "/work/app", "gitBranch": "main",
+			"message": map[string]any{
+				"id": "m3", "model": "claude-opus-5-5",
+				"usage": map[string]any{"input_tokens": 40, "output_tokens": 20},
+			},
+		},
+	}
+	var raw []byte
+	for _, rec := range records {
+		b, _ := json.Marshal(rec)
+		raw = append(raw, b...)
+		raw = append(raw, '\n')
+	}
+	if err := os.WriteFile(transcriptPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	segA := newEvent(t, taskA, event.SegmentStartedData{
+		Harness: event.HarnessClaude, Session: "sess-local", Via: event.ViaExplicit, At: &t1,
+	})
+	appendEvents(t, home,
+		newEvent(t, taskA, event.TaskCreatedData{Title: "Task Alpha"}),
+		newEvent(t, taskB, event.TaskCreatedData{Title: "Task Beta"}),
+		newEvent(t, "", event.ThreadSeenData{
+			Harness: event.HarnessClaude, Session: "sess-local", Cwd: "/work/app",
+			StartedAt: t1, Branch: "feat-a", Path: transcriptPath, Repo: "github.com/acme/app",
+		}),
+		segA,
+		newEvent(t, "", event.UsageReportedData{
+			Harness: event.HarnessClaude, Session: "sess-local", Segment: segA.ID,
+			Model: "claude-opus-5-5", Input: 390, Output: 190,
+		}),
+	)
+
+	// 1. `skein thread turns sess-local --json` lists all 3 turns with timestamps.
+	turnsOut := decodeJSON[struct {
+		SplitPending bool `json:"split_pending"`
+		Turns        []struct {
+			Number int       `json:"number"`
+			At     time.Time `json:"at"`
+			TaskID string    `json:"task_id"`
+			Branch string    `json:"branch"`
+			Prompt string    `json:"prompt"`
+		} `json:"turns"`
+	}](t, mustRun(t, home, "thread", "turns", "sess-local", "--json"))
+	if turnsOut.SplitPending || len(turnsOut.Turns) != 3 {
+		t.Fatalf("turns = %+v; want 3 turns, split_pending=false", turnsOut)
+	}
+	if turnsOut.Turns[0].Prompt != "start task alpha" || turnsOut.Turns[1].Branch != "feat-b" || turnsOut.Turns[0].TaskID != taskA {
+		t.Fatalf("unexpected turns content: %+v", turnsOut.Turns)
+	}
+
+	// 2. Local turn-based split at turn 2 -> taskB immediately re-partitions usage.
+	splitLocal := decodeJSON[struct {
+		Repartitioned bool `json:"repartitioned"`
+		SplitPending  bool `json:"split_pending"`
+		Task          *struct {
+			ID string `json:"id"`
+		} `json:"task"`
+	}](t, mustRun(t, home, "thread", "split", "sess-local", "--at", "2", taskB, "--json"))
+	if !splitLocal.Repartitioned || splitLocal.SplitPending || splitLocal.Task == nil || splitLocal.Task.ID != taskB {
+		t.Fatalf("local split = %+v", splitLocal)
+	}
+
+	// 3. Local timestamp-based split at t5 -> --untasked moves turn 3 to ad-hoc.
+	splitDetach := decodeJSON[struct {
+		Untasked      bool `json:"untasked"`
+		Repartitioned bool `json:"repartitioned"`
+		SplitPending  bool `json:"split_pending"`
+	}](t, mustRun(t, home, "thread", "split", "sess-local", "--at", t5.Format(time.RFC3339), "--untasked", "--json"))
+	if !splitDetach.Untasked || !splitDetach.Repartitioned || splitDetach.SplitPending {
+		t.Fatalf("local detach split = %+v", splitDetach)
+	}
+
+	// Verify Task Alpha now has 100 input tokens, Task Beta has 250 input tokens.
+	showA := decodeJSON[struct {
+		Usage []struct {
+			Input int64 `json:"input"`
+		} `json:"usage"`
+	}](t, mustRun(t, home, "show", taskA, "--json"))
+	showB := decodeJSON[struct {
+		Usage []struct {
+			Input int64 `json:"input"`
+		} `json:"usage"`
+	}](t, mustRun(t, home, "show", taskB, "--json"))
+	if len(showA.Usage) != 1 || showA.Usage[0].Input != 100 {
+		t.Fatalf("Task Alpha usage after split = %+v; want Input=100", showA.Usage)
+	}
+	if len(showB.Usage) != 1 || showB.Usage[0].Input != 250 {
+		t.Fatalf("Task Beta usage after split = %+v; want Input=250", showB.Usage)
+	}
+
+	// 4. Remote thread (transcript owned by another device, not on disk here):
+	//    timestamp split marks split_pending=true and shows in `skein show`.
+	s, err := store.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteClock := hlc.New("desktop-remote")
+	segR, _ := event.New(remoteClock, event.SegmentStarted, taskA, event.SegmentStartedData{
+		Harness: event.HarnessClaude, Session: "sess-remote", Via: event.ViaExplicit, At: &t1,
+	})
+	seenR, _ := event.New(remoteClock, event.ThreadSeen, "", event.ThreadSeenData{
+		Harness: event.HarnessClaude, Session: "sess-remote", Cwd: "/remote/app",
+		StartedAt: t1, Path: "/nonexistent/remote/sess-remote.jsonl",
+	})
+	usageR, _ := event.New(remoteClock, event.UsageReported, "", event.UsageReportedData{
+		Harness: event.HarnessClaude, Session: "sess-remote", Segment: segR.ID,
+		Model: "claude-opus-5-5", Input: 500, Output: 200,
+	})
+	if _, err := s.AppendEvents(context.Background(), []event.Event{seenR, segR, usageR}); err != nil {
+		t.Fatal(err)
+	}
+
+	splitRemote := decodeJSON[struct {
+		Repartitioned bool   `json:"repartitioned"`
+		SplitPending  bool   `json:"split_pending"`
+		Device        string `json:"device"`
+	}](t, mustRun(t, home, "thread", "split", "sess-remote", "--at", t3.Format(time.RFC3339), taskB, "--json"))
+	if splitRemote.Repartitioned || !splitRemote.SplitPending {
+		t.Fatalf("remote split = %+v; want repartitioned=false, split_pending=true", splitRemote)
+	}
+	showRemoteText := mustRun(t, home, "show", taskB)
+	if !strings.Contains(showRemoteText, "split pending") {
+		t.Errorf("skein show output lacks 'split pending':\n%s", showRemoteText)
 	}
 }

@@ -24,7 +24,7 @@ const FileName = "index.db"
 // SchemaVersion is the version of the schema below. Bump it whenever the
 // schema or the fold changes: an index of another version is rebuilt from
 // the log on the next Sync rather than migrated.
-const SchemaVersion = 6
+const SchemaVersion = 7
 
 // Path returns the index's path in the data directory home.
 func Path(home string) string {
@@ -94,8 +94,11 @@ CREATE TABLE pull_requests (
 	state_hlc TEXT NOT NULL DEFAULT '',
 	title     TEXT NOT NULL DEFAULT '',
 	title_hlc TEXT NOT NULL DEFAULT '',
+	head      TEXT NOT NULL DEFAULT '',
+	head_hlc  TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (provider, repo, number)
 );
+CREATE INDEX pull_requests_repo_head ON pull_requests (repo, head);
 
 CREATE TABLE ticket_links (
 	id       TEXT PRIMARY KEY,
@@ -173,24 +176,28 @@ CREATE INDEX threads_branch ON threads (branch);
 CREATE INDEX threads_cwd ON threads (cwd);
 
 CREATE TABLE segments (
-	id          TEXT PRIMARY KEY,
-	task        TEXT NOT NULL,
-	harness     TEXT NOT NULL,
-	session     TEXT NOT NULL,
-	retroactive INTEGER NOT NULL DEFAULT 0,
-	via         TEXT NOT NULL DEFAULT '',
-	hlc         TEXT NOT NULL
+	id           TEXT PRIMARY KEY,
+	task         TEXT NOT NULL,
+	harness      TEXT NOT NULL,
+	session      TEXT NOT NULL,
+	retroactive  INTEGER NOT NULL DEFAULT 0,
+	via          TEXT NOT NULL DEFAULT '',
+	at           TEXT NOT NULL DEFAULT '',
+	effective_ms INTEGER NOT NULL DEFAULT 0,
+	hlc          TEXT NOT NULL
 );
-CREATE INDEX segments_thread ON segments (harness, session, hlc);
+CREATE INDEX segments_thread ON segments (harness, session, effective_ms, hlc);
 CREATE INDEX segments_task ON segments (task);
 
 CREATE TABLE segment_detaches (
-	id      TEXT PRIMARY KEY,
-	harness TEXT NOT NULL,
-	session TEXT NOT NULL,
-	hlc     TEXT NOT NULL
+	id           TEXT PRIMARY KEY,
+	harness      TEXT NOT NULL,
+	session      TEXT NOT NULL,
+	at           TEXT NOT NULL DEFAULT '',
+	effective_ms INTEGER NOT NULL DEFAULT 0,
+	hlc          TEXT NOT NULL
 );
-CREATE INDEX segment_detaches_thread ON segment_detaches (harness, session, hlc);
+CREATE INDEX segment_detaches_thread ON segment_detaches (harness, session, effective_ms, hlc);
 
 CREATE TABLE segment_reassignments (
 	segment_id TEXT PRIMARY KEY,
@@ -272,21 +279,26 @@ WHERE NOT EXISTS (SELECT 1 FROM commit_unlinks u WHERE u.link = l.id);
 -- task is '' when a segment was reassigned to untasked / ad-hoc.
 CREATE VIEW effective_segments AS
 SELECT s.id, COALESCE(r.task, s.task) AS task, s.task AS original_task,
-	s.harness, s.session, s.retroactive, s.via, s.hlc,
+	s.harness, s.session, s.retroactive, s.via, s.at, s.effective_ms, s.hlc,
 	(r.segment_id IS NOT NULL) AS reassigned
 FROM segments s
 LEFT JOIN segment_reassignments r ON r.segment_id = s.id;
 
--- A thread's active segment: its latest segment.started by HLC, provided no
--- later segment.detached ended it and its effective task is non-empty.
+-- A thread's active segment: its latest segment.started by (effective_ms, hlc),
+-- provided no later segment.detached ended it and its effective task is non-empty.
 CREATE VIEW thread_segments AS
-SELECT s.id, s.task, s.harness, s.session, s.retroactive, s.via, s.hlc, s.reassigned
+SELECT s.id, s.task, s.harness, s.session, s.retroactive, s.via, s.at, s.effective_ms, s.hlc, s.reassigned
 FROM effective_segments s
 WHERE s.task <> ''
-	AND s.hlc = (SELECT MAX(x.hlc) FROM segments x WHERE x.harness = s.harness AND x.session = s.session)
+	AND s.id = (
+		SELECT x.id FROM segments x
+		WHERE x.harness = s.harness AND x.session = s.session
+		ORDER BY x.effective_ms DESC, x.hlc DESC LIMIT 1
+	)
 	AND NOT EXISTS (
 		SELECT 1 FROM segment_detaches d
-		WHERE d.harness = s.harness AND d.session = s.session AND d.hlc > s.hlc
+		WHERE d.harness = s.harness AND d.session = s.session
+			AND (d.effective_ms > s.effective_ms OR (d.effective_ms = s.effective_ms AND d.hlc > s.hlc))
 	);
 
 -- Usage with the segment and effective task it counts toward. Unattached
@@ -295,9 +307,9 @@ WHERE s.task <> ''
 -- than untasked or falling back to an older retroactive segment); usage
 -- rows themselves are never rewritten. Post-detach usage carries the
 -- segment.detached event id as segment_id so it is never adopted by an
--- earlier retroactive segment, while a later retroactive segment (hlc >
--- detach hlc, e.g. from skein thread move or skein inbox attach) does
--- adopt it.
+-- earlier retroactive segment, while a later retroactive segment (after the
+-- detach in (effective_ms, hlc) order, e.g. from skein thread move or
+-- skein inbox attach) does adopt it.
 CREATE VIEW attributed_usage AS
 SELECT u.harness, u.session, u.segment_id, u.model,
 	s.id AS attributed_segment, NULLIF(s.task, '') AS task,
@@ -314,8 +326,14 @@ LEFT JOIN effective_segments s ON s.id = CASE
 	WHEN EXISTS (SELECT 1 FROM segment_detaches d WHERE d.id = u.segment_id) THEN (
 		SELECT r.id FROM effective_segments r
 		WHERE r.harness = u.harness AND r.session = u.session AND r.retroactive = 1
-			AND r.hlc > (SELECT d.hlc FROM segment_detaches d WHERE d.id = u.segment_id)
-		ORDER BY r.hlc DESC LIMIT 1
+			AND (
+				r.effective_ms > (SELECT d.effective_ms FROM segment_detaches d WHERE d.id = u.segment_id)
+				OR (
+					r.effective_ms = (SELECT d.effective_ms FROM segment_detaches d WHERE d.id = u.segment_id)
+					AND r.hlc > (SELECT d.hlc FROM segment_detaches d WHERE d.id = u.segment_id)
+				)
+			)
+		ORDER BY r.effective_ms DESC, r.hlc DESC LIMIT 1
 	)
 	ELSE u.segment_id
 END;

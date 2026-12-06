@@ -7,11 +7,17 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"time"
 
+	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/event"
+	"github.com/allanclempe/skein/internal/gitrepo"
 	"github.com/allanclempe/skein/internal/hlc"
 	"github.com/allanclempe/skein/internal/index"
+	"github.com/allanclempe/skein/internal/resolve"
 	"github.com/allanclempe/skein/internal/store"
+	"github.com/allanclempe/skein/internal/taskid"
 )
 
 // Options tune one run.
@@ -27,14 +33,15 @@ type Options struct {
 
 // SourceResult is what a run did for one source.
 type SourceResult struct {
-	Source         string   `json:"source"`
-	Roots          []string `json:"roots"`
-	FilesParsed    int      `json:"files_parsed"`
-	FilesUnchanged int      `json:"files_unchanged"`
-	Sessions       int      `json:"sessions"`
-	ThreadsSeen    int      `json:"thread_seen"`
-	UsageReported  int      `json:"usage_reported"`
-	SummaryWritten int      `json:"summary_written"`
+	Source          string   `json:"source"`
+	Roots           []string `json:"roots"`
+	FilesParsed     int      `json:"files_parsed"`
+	FilesUnchanged  int      `json:"files_unchanged"`
+	Sessions        int      `json:"sessions"`
+	ThreadsSeen     int      `json:"thread_seen"`
+	SegmentsStarted int      `json:"segment_started,omitempty"`
+	UsageReported   int      `json:"usage_reported"`
+	SummaryWritten  int      `json:"summary_written"`
 }
 
 // Result is what a run did.
@@ -84,6 +91,11 @@ type Runner struct {
 	// IndexPrompts controls whether scanned transcripts' redacted prompts
 	// are written to the local prompt index (ADR 0033); nil means true.
 	IndexPrompts *bool
+	// Config supplies [tickets] and [resolve] settings for historical branch
+	// backfill during scan; nil uses defaults (no ticket prefixes).
+	Config *config.Config
+	// repoCache memoizes gitrepo.Inspect(cwd).Repo across sessions in one run.
+	repoCache map[string]string
 	// summariesOnly writes summary.written and nothing else.
 	summariesOnly bool
 }
@@ -118,6 +130,21 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 	if err != nil {
 		return res, err
 	}
+	if _, err := r.index.Sync(ctx, r.store); err != nil {
+		return res, err
+	}
+	rawHashes, err := r.index.AllThreadSegmentHashes(ctx)
+	if err != nil {
+		return res, err
+	}
+	segHashes := make(map[[2]string]string, len(rawHashes))
+	for k, h := range rawHashes {
+		segHashes[[2]string{k.Harness, k.Session}] = h
+	}
+	pathToSession, err := r.index.ThreadPathsByHarness(ctx)
+	if err != nil {
+		return res, err
+	}
 
 	var sessions []session
 	var scopes []*Scope
@@ -127,7 +154,10 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 		if len(roots) == 0 {
 			roots = src.DefaultRoots()
 		}
-		sc := &Scope{Roots: roots, source: src.Name(), full: opts.Full, cache: cache}
+		sc := &Scope{
+			Roots: roots, source: src.Name(), full: opts.Full, cache: cache,
+			segHashes: segHashes, pathToSession: pathToSession,
+		}
 		scopes = append(scopes, sc)
 		if err := src.Scan(ctx, sc); err != nil {
 			return res, fmt.Errorf("scan %s: %w", src.Name(), err)
@@ -160,6 +190,22 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 		}
 		if _, err := PruneDeletedPrompts(ctx, r.index, r.indexPromptsEnabled()); err != nil {
 			return res, err
+		}
+	}
+	// Refresh cached segments_hash after recording (in case branch backfill
+	// added segments in this scan) so the next scan skips unchanged files.
+	if postHashes, err := r.index.AllThreadSegmentHashes(ctx); err == nil {
+		for _, sc := range scopes {
+			for k, paths := range sc.files {
+				h := postHashes[index.ThreadKey{Harness: k[0], Session: k[1]}]
+				for _, p := range paths {
+					if f, ok := cache.File(sc.source, p); ok {
+						f.Session = k[1]
+						f.SegmentsHash = h
+						cache.SetFile(sc.source, p, f)
+					}
+				}
+			}
 		}
 	}
 	for _, k := range res.Deferred {
@@ -261,18 +307,20 @@ func (r *Runner) prepare(ctx context.Context, sessions []session) error {
 func (r *Runner) record(ctx context.Context, sessions []session, res *Result) error {
 	build := func(clock *hlc.Clock) ([]event.Event, error) {
 		for i := range res.Sources {
-			res.Sources[i].ThreadsSeen, res.Sources[i].UsageReported, res.Sources[i].SummaryWritten = 0, 0, 0
+			res.Sources[i].ThreadsSeen, res.Sources[i].SegmentsStarted, res.Sources[i].UsageReported, res.Sources[i].SummaryWritten = 0, 0, 0, 0
 		}
 		res.Deferred = nil
+		createdTickets := map[string]string{} // "provider:KEY" -> taskID created in this batch
 		var events []event.Event
 		for _, s := range sessions {
 			if !r.summariesOnly {
-				evs, seen, usage, err := r.sessionEvents(ctx, clock, s.SessionReport)
+				evs, seen, segs, usage, err := r.sessionEvents(ctx, clock, s.SessionReport, createdTickets)
 				if err != nil {
 					return nil, err
 				}
 				events = append(events, evs...)
 				res.Sources[s.source].ThreadsSeen += seen
+				res.Sources[s.source].SegmentsStarted += segs
 				res.Sources[s.source].UsageReported += usage
 			}
 			sum, deferred, err := r.summaryEvent(ctx, clock, s.SessionReport)
@@ -389,6 +437,12 @@ func merge(a, b SessionReport) SessionReport {
 	if b.Digest != nil {
 		a.Digest = b.Digest
 	}
+	if len(b.Turns) > 0 {
+		a.Turns = b.Turns
+	}
+	if len(b.BranchTimeline) > 0 {
+		a.BranchTimeline = b.BranchTimeline
+	}
 	return a
 }
 
@@ -400,36 +454,44 @@ func or(a, b string) string {
 }
 
 // sessionEvents builds the events rep adds to the index's state of its
-// thread, and how many of them are thread.seen and usage.reported.
-func (r *Runner) sessionEvents(ctx context.Context, clock *hlc.Clock, rep SessionReport) (events []event.Event, seen, usage int, err error) {
-	add := func(p event.Payload) error {
-		e, err := event.New(clock, p.EventType(), "", p)
+// thread, and how many of them are thread.seen, segment.started and usage.reported.
+func (r *Runner) sessionEvents(ctx context.Context, clock *hlc.Clock, rep SessionReport, createdTickets map[string]string) (events []event.Event, seen, segsStarted, usage int, err error) {
+	add := func(taskID string, p event.Payload) (event.Event, error) {
+		e, err := event.New(clock, p.EventType(), taskID, p)
 		if err == nil {
 			events = append(events, e)
 		}
-		return err
+		return e, err
 	}
 
 	if next, changed, err := r.threadSeen(ctx, rep); err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	} else if changed {
-		if err := add(next); err != nil {
-			return nil, 0, 0, err
+		if _, err := add("", next); err != nil {
+			return nil, 0, 0, 0, err
 		}
 		seen++
 	}
 
 	boundaries, err := r.index.ThreadSegmentBoundaries(ctx, rep.Harness, rep.Session)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
+	}
+	if len(rep.BranchTimeline) >= 2 {
+		bfEvents, bfSegs, err := r.backfillBranchSegments(ctx, clock, rep, &boundaries, createdTickets)
+		if err != nil {
+			return nil, 0, 0, 0, err
+		}
+		events = append(events, bfEvents...)
+		segsStarted += bfSegs
 	}
 	have, err := r.index.ThreadUsage(ctx, rep.Harness, rep.Session)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 	want, err := partition(rep.Usage, boundaries)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 	folded := map[usageKey]index.UsageTotals{}
 	for _, u := range have {
@@ -457,16 +519,194 @@ func (r *Runner) sessionEvents(ctx context.Context, clock *hlc.Clock, rep Sessio
 		if f, ok := folded[k]; ok && sameTotals(f, w) {
 			continue
 		}
-		if err := add(event.UsageReportedData{
+		if _, err := add("", event.UsageReportedData{
 			Harness: rep.Harness, Session: rep.Session, Segment: w.Segment, Model: w.Model,
 			Input: w.Input, Output: w.Output, CacheRead: w.CacheRead, CacheWrite: w.CacheWrite,
 			CacheWrite1h: w.CacheWrite1h, RuntimeMs: w.RuntimeMs, CostUSD: w.CostUSD,
 		}); err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, 0, err
 		}
 		usage++
 	}
-	return events, seen, usage, nil
+	return events, seen, segsStarted, usage, nil
+}
+
+// backfillBranchSegments reconstructs mid-session branch moves from a
+// transcript's per-entry gitBranch timeline (e.g. Claude Code) by creating
+// backdated segment.started events whenever the branch changes to a direct
+// anchor (open PR head, configured ticket key, or directly bound branch).
+func (r *Runner) backfillBranchSegments(
+	ctx context.Context,
+	clock *hlc.Clock,
+	rep SessionReport,
+	boundaries *[]index.SegmentBoundary,
+	createdTickets map[string]string,
+) (events []event.Event, segsStarted int, err error) {
+	st, err := r.index.SessionState(ctx, rep.Harness, rep.Session)
+	if err != nil {
+		return nil, 0, err
+	}
+	// Respect explicit detach: never backfill over a detached session.
+	if st.Detached {
+		return nil, 0, nil
+	}
+	existingSegs, err := r.index.ThreadSegments(ctx, rep.Harness, rep.Session)
+	if err != nil {
+		return nil, 0, err
+	}
+	segTask := map[string]string{}
+	for _, s := range existingSegs {
+		segTask[s.ID] = s.Task
+	}
+
+	cfg := r.Config
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	ignored := cfg.Resolve.IgnoredBranches()
+	matcher := resolve.NewMatcher(cfg.Tickets.Prefixes)
+	autoCreate := cfg.Resolve.AutoCreateEnabled()
+	repo := r.sessionRepo(ctx, rep)
+	nowMs := time.Now().UTC().UnixMilli()
+
+	add := func(taskID string, p event.Payload) (event.Event, error) {
+		e, err := event.New(clock, p.EventType(), taskID, p)
+		if err == nil {
+			events = append(events, e)
+		}
+		return e, err
+	}
+
+	for _, bc := range rep.BranchTimeline {
+		if bc.At.IsZero() || bc.Branch == "" || config.BranchIgnored(bc.Branch, ignored) {
+			continue
+		}
+		atUTC := bc.At.UTC()
+		atMs := atUTC.UnixMilli()
+		if atMs > nowMs {
+			continue
+		}
+
+		// Resolve bc.Branch against direct anchors: PR head, ticket key, direct branch.
+		var taskID, via string
+		if repo != "" {
+			if c, ok, err := r.index.LatestOpenTaskByPRHead(ctx, repo, bc.Branch); err != nil {
+				return nil, 0, err
+			} else if ok {
+				taskID, via = c.ID, event.ViaPR
+			}
+		}
+		if taskID == "" {
+			if tk, ok := matcher.Find(bc.Branch); ok {
+				tkey := tk.Provider + ":" + strings.ToUpper(tk.Key)
+				if id, ok := createdTickets[tkey]; ok {
+					taskID, via = id, event.ViaTicket
+				} else {
+					found, err := r.index.TasksByTicketKey(ctx, tk.Provider, tk.Key)
+					if err != nil {
+						return nil, 0, err
+					}
+					for i := range found {
+						if !found[i].Closed {
+							taskID, via = found[i].ID, event.ViaTicket
+							break
+						}
+					}
+					if taskID == "" && autoCreate {
+						id := taskid.New()
+						if _, err := add(id, event.TaskCreatedData{Title: tk.Title()}); err != nil {
+							return nil, 0, err
+						}
+						if _, err := add(id, event.TicketLinkedData{Provider: tk.Provider, Key: tk.Key}); err != nil {
+							return nil, 0, err
+						}
+						createdTickets[tkey] = id
+						taskID, via = id, event.ViaTicket
+					}
+				}
+			}
+		}
+		if taskID == "" && repo != "" {
+			if c, ok, err := r.index.LatestOpenTaskByBranch(ctx, repo, bc.Branch); err != nil {
+				return nil, 0, err
+			} else if ok {
+				taskID, via = c.ID, event.ViaBranch
+			}
+		}
+		if taskID == "" {
+			continue
+		}
+
+		// Idempotency: skip if a boundary already exists at this exact
+		// effective_ms or if the active boundary at atMs is already on taskID.
+		bs := *boundaries
+		skip := false
+		var covering *index.SegmentBoundary
+		for i := range bs {
+			if bs[i].EffectiveMs == atMs {
+				skip = true
+				break
+			}
+			if bs[i].EffectiveMs <= atMs {
+				covering = &bs[i]
+			}
+		}
+		if skip {
+			continue
+		}
+		if covering != nil && !covering.Detached && segTask[covering.ID] == taskID {
+			continue
+		}
+
+		e, err := add(taskID, event.SegmentStartedData{
+			Harness: rep.Harness,
+			Session: rep.Session,
+			Via:     via,
+			At:      &atUTC,
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+		segsStarted++
+		segTask[e.ID] = taskID
+		*boundaries = append(*boundaries, index.SegmentBoundary{
+			ID:          e.ID,
+			HLC:         e.HLC,
+			EffectiveMs: atMs,
+			At:          atUTC.Format(time.RFC3339Nano),
+		})
+		sort.Slice(*boundaries, func(i, j int) bool {
+			if (*boundaries)[i].EffectiveMs != (*boundaries)[j].EffectiveMs {
+				return (*boundaries)[i].EffectiveMs < (*boundaries)[j].EffectiveMs
+			}
+			return (*boundaries)[i].HLC < (*boundaries)[j].HLC
+		})
+	}
+	return events, segsStarted, nil
+}
+
+func (r *Runner) sessionRepo(ctx context.Context, rep SessionReport) string {
+	if rep.Repo != "" {
+		return rep.Repo
+	}
+	if th, ok, err := r.index.Thread(ctx, rep.Harness, rep.Session); err == nil && ok && th.Repo != "" {
+		return th.Repo
+	}
+	if rep.Cwd == "" {
+		return ""
+	}
+	if r.repoCache == nil {
+		r.repoCache = map[string]string{}
+	}
+	if repo, ok := r.repoCache[rep.Cwd]; ok {
+		return repo
+	}
+	repo := ""
+	if info, err := gitrepo.Inspect(ctx, rep.Cwd); err == nil {
+		repo = info.Repo
+	}
+	r.repoCache[rep.Cwd] = repo
+	return repo
 }
 
 // threadSeen merges rep into the index's facts about its thread: the
@@ -496,13 +736,18 @@ type usageKey struct{ segment, model string }
 
 // partition sums points into cumulative totals per (segment, model): a
 // point belongs to the latest segment boundary (segment.started or
-// segment.detached, where ID == "") at or before it, by the wall time of
-// its HLC, and to "" before the first. Points are summed in time order so
-// the totals, costs included, are the same on every run. Harness costs are
-// dropped when the points span several segments.
+// segment.detached) at or before it, by effective_ms (at when set, else the
+// wall time of its HLC), breaking ties by HLC, and to "" before the first.
+// Points are summed in time order so the totals, costs included, are the
+// same on every run. Harness costs are dropped when the points span several
+// segments.
 func partition(points []UsagePoint, boundaries []index.SegmentBoundary) (map[usageKey]index.UsageTotals, error) {
 	starts := make([]int64, len(boundaries))
 	for i, b := range boundaries {
+		if b.EffectiveMs > 0 {
+			starts[i] = b.EffectiveMs
+			continue
+		}
 		ts, err := hlc.Parse(b.HLC)
 		if err != nil {
 			return nil, fmt.Errorf("segment %s: %w", b.ID, err)
@@ -516,7 +761,7 @@ func partition(points []UsagePoint, boundaries []index.SegmentBoundary) (map[usa
 	for _, p := range sorted {
 		seg := ""
 		at := p.At.UnixMilli()
-		// boundaries are sorted by HLC, so their wall times ascend.
+		// boundaries are sorted by (effective_ms, hlc), so starts ascend.
 		if i := sort.Search(len(starts), func(i int) bool { return starts[i] > at }); i > 0 {
 			seg = boundaries[i-1].ID
 		}

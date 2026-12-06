@@ -440,7 +440,7 @@ func TestCursorStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f, ok := c.File("codex", "/a"); !ok || f != (FileState{1, 2, 3}) {
+	if f, ok := c.File("codex", "/a"); !ok || f != (FileState{Size: 1, MtimeNs: 2, ParserVersion: 3}) {
 		t.Errorf("file = %+v, %v", f, ok)
 	}
 	if _, ok := c.File("other", "/a"); ok {

@@ -667,6 +667,11 @@ func provenanceNote(r resolve.Report) (tag string, weak bool) {
 			return "via ticket " + r.Ticket.Key, false
 		}
 		return "via ticket", false
+	case resolve.FromPR:
+		if r.Branch != "" {
+			return "via pr " + r.Branch, false
+		}
+		return "via pr", false
 	case resolve.FromBranch:
 		if r.Branch != "" {
 			return "via branch " + r.Branch, true
@@ -684,6 +689,11 @@ func provenanceNote(r resolve.Report) (tag string, weak bool) {
 				return "via ticket " + r.Ticket.Key, false
 			}
 			return "via ticket", false
+		case event.ViaPR:
+			if r.Branch != "" && !r.BranchIgnored {
+				return "via pr " + r.Branch, false
+			}
+			return "via pr", false
 		case event.ViaBranch:
 			if r.Branch != "" && !r.BranchIgnored {
 				return "via branch " + r.Branch, true

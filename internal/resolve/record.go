@@ -182,6 +182,8 @@ func segmentVia(src Source) string {
 	switch src {
 	case FromTicket:
 		return event.ViaTicket
+	case FromPR:
+		return event.ViaPR
 	case FromBranch, FromWorktree:
 		return event.ViaBranch
 	}
