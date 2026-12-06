@@ -16,6 +16,9 @@ import (
 // recorded, the task at a glance and the context line hooks inject.
 type Report struct {
 	Source Source `json:"source"`
+	// Via is the provenance of the active segment (explicit, triage,
+	// ticket, branch, pr) when known.
+	Via string `json:"via,omitempty"`
 	// Task is the resolved task; nil when unattached, or when a read-only
 	// resolve found a task to create (Create).
 	Task *TaskSummary `json:"task"`
@@ -60,7 +63,7 @@ type TaskSummary struct {
 // NewReport builds the report of res for the thread (harness, session),
 // reading the task from tasks and ix.
 func NewReport(ctx context.Context, tasks *task.Service, ix *index.Index, in Input, res Resolution, rec Recorded) (Report, error) {
-	r := Report{Source: res.Source, Ticket: res.Ticket, Create: res.Create, Recorded: rec}
+	r := Report{Source: res.Source, Via: res.Via, Ticket: res.Ticket, Create: res.Create, Recorded: rec}
 	if res.Git != nil {
 		r.Repo, r.Branch, r.Worktree = res.Git.Repo, res.Git.Branch, res.Git.Worktree
 	} else {

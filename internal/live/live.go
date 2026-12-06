@@ -72,6 +72,8 @@ type State struct {
 	Repo              string    `json:"repo,omitempty"`
 	Worktree          string    `json:"worktree,omitempty"`
 	Branch            string    `json:"branch,omitempty"`
+	ResolvedCwd       string    `json:"resolved_cwd,omitempty"`
+	ResolvedBranch    string    `json:"resolved_branch,omitempty"`
 	TranscriptPath    string    `json:"transcript_path,omitempty"`
 	TaskID            string    `json:"task_id,omitempty"`
 	TaskShortID       string    `json:"task_short_id,omitempty"`

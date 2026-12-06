@@ -19,10 +19,10 @@ The server starts even before `skein init`. Until then, every tool call fails wi
 
 ## The session id
 
-`start_task` and `switch_task` move *this* session onto a task, so they need its id. skein's `SessionStart` hook gives it to the agent after the task's context lines, or in the line for a session without a task:
+`start_task`, `switch_task` and `detach` act on *this* session, so they need its id. skein's `SessionStart` hook (and mid-session branch/worktree follow notices on `UserPromptSubmit`, [ADR 0037](adr/0037-mid-session-worktree-branch-follow-and-skill.md)) gives it to the agent after the task's context lines, or in the line for a session without a task:
 
 ```
-[skein] Task "BLA-733: export csv" (1v6r4xna) · BLA-733 · PR #88 (open)
+[skein] Task "BLA-733: export csv" (1v6r4xna) · BLA-733 · PR #88 (open) · via ticket BLA-733
         4 earlier threads · last: "pagination done, timezone bug left" · ~$3.10 so far
         session:0c1d2e3f-…
 
@@ -42,6 +42,7 @@ Every tool reads the latest log: each call folds what other processes and device
 | `start_task` | additive | Creates a task titled `title` (or after the `ticket`'s key), linked to `ticket` (`ticket_url` adds its URL), and moves `session` onto it, in one batch (retroactively claiming earlier unattached usage when the session has never had a segment and is not detached, [ADR 0036](adr/0036-retroactive-first-segment.md)). With a ticket, an open task already linked to it is reused (`created: false`) unless `force_new: true`. |
 | `link_ticket` | additive, idempotent | Links `ticket` to `task`; linking it again does nothing. A bare key takes its tracker from `[tickets] prefixes`. |
 | `switch_task` | additive, idempotent | Moves `session` onto the open `task` with a `segment.started` (retroactive when the session has never had a segment and is not detached, [ADR 0036](adr/0036-retroactive-first-segment.md)), so its usage counts toward it; returns the `previous` task. Already on it: nothing is written. |
+| `detach` | additive, idempotent | Detaches `session` from its current task with a `segment.detached` ([ADR 0035](adr/0035-branch-attribution-detach-reassign-and-cost-buckets.md), [ADR 0037](adr/0037-mid-session-worktree-branch-follow-and-skill.md)), keeping it untasked (acknowledged ad-hoc) across resumes and compaction; returns the `previous` task. Already detached: nothing is written. |
 | `resume_thread` | read-only | For `session` (or the most recent thread of `task`, one on this device first): `local: true` and a shell `command` when the thread ran on this device, `local: false` with handoff guidance when it ran on another. |
 
 Resume commands quote the working directory for POSIX shells:
