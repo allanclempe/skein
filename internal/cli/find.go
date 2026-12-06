@@ -89,6 +89,7 @@ turned off with [index] index_prompts = false in config.toml.`,
 	f.IntVarP(&so.Limit, "limit", "n", 0, "maximum results to return (default 20)")
 	cmd.MarkFlagsMutuallyExclusive("threads", "tasks", "unattached")
 	cmd.MarkFlagsMutuallyExclusive("all", "closed")
+	cmd.MarkFlagsMutuallyExclusive("unattached", "closed")
 	jsonFlag(cmd, &asJSON)
 	return cmd
 }

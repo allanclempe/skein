@@ -174,6 +174,7 @@ func (r *Runner) Run(ctx context.Context, sources []Source, opts Options) (Resul
 
 func (r *Runner) recordLocal(ctx context.Context, sessions []session) error {
 	indexPrompts := r.indexPromptsEnabled()
+	locals := make([]index.ThreadLocal, 0, len(sessions))
 	for _, s := range sessions {
 		if s.Digest == nil || s.Session == "" {
 			continue
@@ -184,12 +185,9 @@ func (r *Runner) recordLocal(ctx context.Context, sessions []session) error {
 				mtime = info.ModTime()
 			}
 		}
-		l := BuildThreadLocal(s.Harness, s.Session, s.Path, mtime, s.Digest, indexPrompts)
-		if err := r.index.PutThreadLocal(ctx, l); err != nil {
-			return err
-		}
+		locals = append(locals, BuildThreadLocal(s.Harness, s.Session, s.Path, mtime, s.Digest, indexPrompts))
 	}
-	return nil
+	return r.index.PutThreadLocals(ctx, locals)
 }
 
 // Report records reports as Run records what sources find, for a caller

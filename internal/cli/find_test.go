@@ -110,9 +110,15 @@ func TestFindEndToEndWithScanAndPruning(t *testing.T) {
 		t.Errorf("find no match = %+v", r)
 	}
 
-	// Mutually exclusive flags fail cleanly.
+	// Mutually exclusive flags and bad branch globs fail cleanly.
 	if r := run(t, home, "find", "--threads", "--tasks"); r.code == 0 {
 		t.Error("find --threads --tasks succeeded")
+	}
+	if r := run(t, home, "find", "--unattached", "--closed"); r.code == 0 {
+		t.Error("find --unattached --closed succeeded")
+	}
+	if r := run(t, home, "find", "--branch", "feat/[bad"); r.code == 0 {
+		t.Error("find --branch feat/[bad succeeded")
 	}
 
 	// Config opt-out ([index] index_prompts = false) clears prompts on scan.

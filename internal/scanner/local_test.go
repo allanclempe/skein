@@ -37,6 +37,13 @@ func TestDigestAddPrompt(t *testing.T) {
 	if got := len([]rune(d.Prompts[DigestPrompts-1])); got != digestPromptRunes {
 		t.Errorf("prompt runes = %d, want %d", got, digestPromptRunes)
 	}
+
+	// Secret straddling the 500-rune cap boundary is redacted before truncation.
+	var boundary Digest
+	boundary.AddPrompt(strings.Repeat("a ", 243) + "ghp_1234567890abcdef1234567890abcdef1234")
+	if len(boundary.Prompts) != 1 || strings.Contains(boundary.Prompts[0], "ghp_") || !strings.Contains(boundary.Prompts[0], "[REDACTED]") {
+		t.Errorf("boundary secret not redacted before cap: %q", boundary.Prompts)
+	}
 }
 
 func TestBuildThreadLocalRedactsAndRespectsFlag(t *testing.T) {
@@ -64,6 +71,13 @@ func TestBuildThreadLocalRedactsAndRespectsFlag(t *testing.T) {
 	}
 	if off.Title == "" {
 		t.Error("indexPrompts=false dropped harness title")
+	}
+
+	// Multiline PEM block is redacted before collapsing newlines.
+	pem := "check key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\n-----END RSA PRIVATE KEY-----\nplease"
+	gotPEM := sanitizeLocalText(pem, 160)
+	if strings.Contains(gotPEM, "MIIEp") || !strings.Contains(gotPEM, "[REDACTED PEM]") {
+		t.Errorf("multiline PEM leaked: %q", gotPEM)
 	}
 }
 

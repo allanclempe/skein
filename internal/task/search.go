@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -55,9 +56,10 @@ type SearchOptions struct {
 	// Scope chooses tasks + unattached threads (default), tasks, flat
 	// threads, or unattached threads only.
 	Scope SearchScope
-	// Status filters tasks (Open by default, Closed or All). In ScopeThreads,
-	// Closed keeps threads of closed tasks; Open and All include every
-	// thread so past sessions remain findable after their task closes.
+	// Status filters tasks (Open by default, Closed or All). When Closed in
+	// ScopeAll, only closed tasks are returned (unattached threads are skipped).
+	// In ScopeThreads, Closed keeps threads of closed tasks while Open and All
+	// include every thread so past sessions stay findable after their task closes.
 	Status Status
 	// IncludeDismissed includes dismissed threads (hidden by default).
 	IncludeDismissed bool
@@ -126,6 +128,15 @@ const searchTaskThreads = 3
 // redacted prompts in one ranked pass, or lists recent work newest first
 // when opts.Query is empty (ADR 0033).
 func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult, error) {
+	scope, err := ParseSearchScope(string(opts.Scope))
+	if err != nil {
+		return SearchResult{}, err
+	}
+	if opts.Branch != "" {
+		if err := config.ValidateGlobPattern(opts.Branch); err != nil {
+			return SearchResult{}, fmt.Errorf("invalid branch pattern %q: %w", opts.Branch, err)
+		}
+	}
 	if err := s.Sync(ctx); err != nil {
 		return SearchResult{}, err
 	}
@@ -134,7 +145,7 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult,
 	if limit <= 0 {
 		limit = index.DefaultSearchLimit
 	}
-	scopeName := string(opts.Scope)
+	scopeName := string(scope)
 	if scopeName == "" {
 		scopeName = "all"
 	}
@@ -159,33 +170,6 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult,
 	segTasks, err := s.index.SegmentTasks(ctx)
 	if err != nil {
 		return SearchResult{}, err
-	}
-	summaries, err := s.index.Summaries(ctx)
-	if err != nil {
-		return SearchResult{}, err
-	}
-	locals, err := s.index.ThreadLocals(ctx)
-	if err != nil {
-		return SearchResult{}, err
-	}
-	usageRows, err := s.usage(ctx, index.UsageFilter{})
-	if err != nil {
-		return SearchResult{}, err
-	}
-	taskCosts := sumBy(usageRows, func(r pricedRow) string { return r.Task })
-	threadCosts := sumBy(usageRows, threadKey)
-	taskThreadCosts := map[string]map[string]Spend{}
-	for _, r := range usageRows {
-		if r.Task == "" {
-			continue
-		}
-		if taskThreadCosts[r.Task] == nil {
-			taskThreadCosts[r.Task] = map[string]Spend{}
-		}
-		tk := threadKey(r)
-		sp := taskThreadCosts[r.Task][tk]
-		sp.Add(r.Spend)
-		taskThreadCosts[r.Task][tk] = sp
 	}
 
 	// Build threads per task from segTasks + threadByKey, newest first.
@@ -235,24 +219,25 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult,
 	isUnattached := func(k index.ThreadKey) bool {
 		return len(segTasks[k]) == 0
 	}
-
-	makeFoundThread := func(th index.Thread, forTask string, includeTaskRef bool, matchedPrompt string) FoundThread {
-		k := index.ThreadKey{Harness: th.Harness, Session: th.Session}
-		built := s.buildThread(th, forTask, summaries[k], locals[k])
-		if forTask != "" {
-			built.Cost = taskThreadCosts[forTask][th.Harness+"\x00"+th.Session]
-		} else {
-			built.Cost = threadCosts[th.Harness+"\x00"+th.Session]
+	eligibleThreads := func(taskID string) []index.Thread {
+		ths := threadsOfTask[taskID]
+		if !hasThreadFilter {
+			return ths
 		}
-		ft := FoundThread{Thread: built, MatchedPrompt: matchedPrompt}
-		if includeTaskRef && th.Task != "" {
-			if t, ok := taskByID[th.Task]; ok {
-				ft.Task = &TaskRef{ID: t.ID, ShortID: names.short[t.ID], Title: t.Title}
+		var out []index.Thread
+		for _, th := range ths {
+			if matchThreadFilter(th) {
+				out = append(out, th)
 			}
 		}
-		return ft
+		return out
 	}
-
+	taskEligible := func(t index.Task) bool {
+		if !keepTaskStatus(t) {
+			return false
+		}
+		return !hasThreadFilter || len(eligibleThreads(t.ID)) > 0
+	}
 	taskRecency := func(t index.Task) time.Time {
 		var latest time.Time
 		if created := toTask(t, names).CreatedAt; created != nil {
@@ -266,112 +251,100 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult,
 		return latest
 	}
 
-	buildFoundTask := func(t index.Task, matchedThreads map[index.ThreadKey]string) (FoundTask, bool, error) {
-		if !keepTaskStatus(t) {
-			return FoundTask{}, false, nil
+	includeTasks := scope == ScopeAll || scope == ScopeTasks
+	includeThreads := (scope == ScopeAll && opts.Status != Closed) ||
+		scope == ScopeThreads ||
+		(scope == ScopeUnattached && opts.Status != Closed)
+
+	threadEligible := func(th index.Thread) bool {
+		k := index.ThreadKey{Harness: th.Harness, Session: th.Session}
+		if th.Dismissed && !opts.IncludeDismissed {
+			return false
 		}
-		var eligible []index.Thread
-		for _, th := range threadsOfTask[t.ID] {
-			if matchThreadFilter(th) {
-				eligible = append(eligible, th)
+		if !matchThreadFilter(th) {
+			return false
+		}
+		if (scope == ScopeAll || scope == ScopeUnattached) && !isUnattached(k) {
+			return false
+		}
+		if scope == ScopeThreads && opts.Status == Closed {
+			if th.Task == "" {
+				return false
+			}
+			if t, ok := taskByID[th.Task]; !ok || !t.Closed {
+				return false
 			}
 		}
-		if hasThreadFilter && len(eligible) == 0 {
-			return FoundTask{}, false, nil
-		}
-		tickets, err := s.Tickets(ctx, t.ID)
-		if err != nil {
-			return FoundTask{}, false, err
-		}
-		if tickets == nil {
-			tickets = []string{}
-		}
-		// Promote any prompt/title-matched threads first while keeping newest
-		// order within each group.
-		var promoted, rest []index.Thread
-		for _, th := range eligible {
-			k := index.ThreadKey{Harness: th.Harness, Session: th.Session}
-			if _, ok := matchedThreads[k]; ok {
-				promoted = append(promoted, th)
-			} else {
-				rest = append(rest, th)
-			}
-		}
-		ordered := append(promoted, rest...)
-		maxThreads := max(searchTaskThreads, len(promoted))
-		if len(ordered) > maxThreads {
-			ordered = ordered[:maxThreads]
-		}
-		fts := make([]FoundThread, 0, len(ordered))
-		for _, th := range ordered {
-			k := index.ThreadKey{Harness: th.Harness, Session: th.Session}
-			fts = append(fts, makeFoundThread(th, t.ID, false, matchedThreads[k]))
-		}
-		tk := toTask(t, names)
-		return FoundTask{
-			Task:    tk,
-			State:   tk.State(),
-			Tickets: tickets,
-			Cost:    taskCosts[t.ID],
-			Threads: fts,
-		}, true, nil
+		return true
 	}
 
-	// Candidate ranking wrapper shared by both query and browse modes.
+	// Lazy per-thread local lookup cache so we never scan the whole
+	// thread_local table (with every prompt JSON) when only a few rows are
+	// needed.
+	localCache := map[index.ThreadKey]index.ThreadLocal{}
+	localOf := func(k index.ThreadKey) (index.ThreadLocal, error) {
+		if l, ok := localCache[k]; ok {
+			return l, nil
+		}
+		l, _, err := s.index.ThreadLocalOf(ctx, k.Harness, k.Session)
+		if err != nil {
+			return index.ThreadLocal{}, err
+		}
+		localCache[k] = l
+		return l, nil
+	}
+
+	// Lightweight candidates ranked and truncated to limit BEFORE hydrating
+	// tickets, costs, titles, and resume commands.
 	type candidate struct {
-		score   float64
-		recency time.Time
-		kindOrd int // 0 = task, 1 = thread
-		tieKey  string
-		hit     SearchHit
+		score          float64
+		recency        time.Time
+		kindOrd        int // 0 = task, 1 = thread
+		tieKey         string
+		taskID         string
+		threadKey      index.ThreadKey
+		matchedBy      []string
+		matchedThreads map[index.ThreadKey]string
+		snippet        string
 	}
 	var candidates []candidate
 
+	var summaries map[index.ThreadKey]string
+	loadSummaries := func() error {
+		if summaries != nil {
+			return nil
+		}
+		var err error
+		summaries, err = s.index.Summaries(ctx)
+		return err
+	}
+
 	if query == "" {
 		// Browse recent work newest first.
-		if opts.Scope == ScopeAll || opts.Scope == ScopeTasks {
+		if includeTasks {
 			for _, t := range allTasks {
-				ft, ok, err := buildFoundTask(t, nil)
-				if err != nil {
-					return SearchResult{}, err
-				}
-				if !ok {
+				if !taskEligible(t) {
 					continue
 				}
 				candidates = append(candidates, candidate{
 					recency: taskRecency(t),
 					kindOrd: 0,
 					tieKey:  t.ID,
-					hit:     SearchHit{Kind: "task", Task: &ft},
+					taskID:  t.ID,
 				})
 			}
 		}
-		if opts.Scope == ScopeAll || opts.Scope == ScopeThreads || opts.Scope == ScopeUnattached {
+		if includeThreads {
 			for _, th := range allThreads {
+				if !threadEligible(th) {
+					continue
+				}
 				k := index.ThreadKey{Harness: th.Harness, Session: th.Session}
-				if th.Dismissed && !opts.IncludeDismissed {
-					continue
-				}
-				if !matchThreadFilter(th) {
-					continue
-				}
-				if (opts.Scope == ScopeAll || opts.Scope == ScopeUnattached) && !isUnattached(k) {
-					continue
-				}
-				if opts.Scope == ScopeThreads && opts.Status == Closed {
-					if th.Task == "" {
-						continue
-					}
-					if t, ok := taskByID[th.Task]; !ok || !t.Closed {
-						continue
-					}
-				}
-				ft := makeFoundThread(th, "", true, "")
 				candidates = append(candidates, candidate{
-					recency: th.StartedAt,
-					kindOrd: 1,
-					tieKey:  th.Harness + "\x00" + th.Session,
-					hit:     SearchHit{Kind: "thread", Thread: &ft},
+					recency:   th.StartedAt,
+					kindOrd:   1,
+					tieKey:    th.Harness + "\x00" + th.Session,
+					threadKey: k,
 				})
 			}
 		}
@@ -407,7 +380,10 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult,
 		promptMatches := map[index.ThreadKey]*promptMatch{}
 		for _, ph := range promptHits {
 			k := index.ThreadKey{Harness: ph.Harness, Session: ph.Session}
-			loc := locals[k]
+			loc, err := localOf(k)
+			if err != nil {
+				return SearchResult{}, err
+			}
 			sources := map[string]bool{}
 			snippet := ""
 			if s.indexPromptsEnabled() {
@@ -429,7 +405,7 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult,
 			promptMatches[k] = &promptMatch{score: ph.Score, snippet: snippet, sources: sources}
 		}
 
-		if opts.Scope == ScopeAll || opts.Scope == ScopeTasks {
+		if includeTasks {
 			type taskMatch struct {
 				score          float64
 				sources        map[string]bool
@@ -453,6 +429,12 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult,
 				}
 			}
 			for k, pm := range promptMatches {
+				if hasThreadFilter {
+					th, ok := threadByKey[k]
+					if !ok || !matchThreadFilter(th) {
+						continue
+					}
+				}
 				for _, tid := range segTasks[k] {
 					for src := range pm.sources {
 						m := addTask(tid, pm.score, src)
@@ -462,27 +444,27 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult,
 			}
 			for tid, tm := range tMatches {
 				t, ok := taskByID[tid]
-				if !ok {
-					continue
-				}
-				ft, ok, err := buildFoundTask(t, tm.matchedThreads)
-				if err != nil {
-					return SearchResult{}, err
-				}
-				if !ok {
+				if !ok || !taskEligible(t) {
 					continue
 				}
 				candidates = append(candidates, candidate{
-					score:   tm.score,
-					recency: taskRecency(t),
-					kindOrd: 0,
-					tieKey:  t.ID,
-					hit:     SearchHit{Kind: "task", MatchedBy: orderedSources(tm.sources), Task: &ft},
+					score:          tm.score,
+					recency:        taskRecency(t),
+					kindOrd:        0,
+					tieKey:         t.ID,
+					taskID:         t.ID,
+					matchedBy:      orderedSources(tm.sources),
+					matchedThreads: tm.matchedThreads,
 				})
 			}
 		}
 
-		if opts.Scope == ScopeAll || opts.Scope == ScopeThreads || opts.Scope == ScopeUnattached {
+		if includeThreads {
+			if scope == ScopeThreads && len(ftsHits) > 0 {
+				if err := loadSummaries(); err != nil {
+					return SearchResult{}, err
+				}
+			}
 			type threadMatch struct {
 				score   float64
 				sources map[string]bool
@@ -507,7 +489,7 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult,
 			for _, h := range ftsHits {
 				if h.Task == "" {
 					addThread(index.ThreadKey{Harness: h.Harness, Session: h.Session}, h.Score, "summary", "")
-				} else if opts.Scope == ScopeThreads {
+				} else if scope == ScopeThreads {
 					// In flat thread mode, surface matching threads of matched tasks:
 					// prefer threads whose own summary matched, else every thread on the task
 					// (e.g. searching by ticket key BLA-733).
@@ -537,33 +519,17 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult,
 			}
 			for k, tm := range thMatches {
 				th, ok := threadByKey[k]
-				if !ok {
+				if !ok || !threadEligible(th) {
 					continue
 				}
-				if th.Dismissed && !opts.IncludeDismissed {
-					continue
-				}
-				if !matchThreadFilter(th) {
-					continue
-				}
-				if (opts.Scope == ScopeAll || opts.Scope == ScopeUnattached) && !isUnattached(k) {
-					continue
-				}
-				if opts.Scope == ScopeThreads && opts.Status == Closed {
-					if th.Task == "" {
-						continue
-					}
-					if t, ok := taskByID[th.Task]; !ok || !t.Closed {
-						continue
-					}
-				}
-				ft := makeFoundThread(th, "", true, tm.snippet)
 				candidates = append(candidates, candidate{
-					score:   tm.score,
-					recency: th.StartedAt,
-					kindOrd: 1,
-					tieKey:  th.Harness + "\x00" + th.Session,
-					hit:     SearchHit{Kind: "thread", MatchedBy: orderedSources(tm.sources), Thread: &ft},
+					score:     tm.score,
+					recency:   th.StartedAt,
+					kindOrd:   1,
+					tieKey:    th.Harness + "\x00" + th.Session,
+					threadKey: k,
+					matchedBy: orderedSources(tm.sources),
+					snippet:   tm.snippet,
 				})
 			}
 		}
@@ -591,8 +557,111 @@ func (s *Service) Search(ctx context.Context, opts SearchOptions) (SearchResult,
 	if len(candidates) > limit {
 		candidates = candidates[:limit]
 	}
+	if len(candidates) == 0 {
+		return out, nil
+	}
+
+	// Hydrate summaries, costs, tickets, and local titles only for the
+	// surviving candidates.
+	if err := loadSummaries(); err != nil {
+		return SearchResult{}, err
+	}
+	usageRows, err := s.usage(ctx, index.UsageFilter{})
+	if err != nil {
+		return SearchResult{}, err
+	}
+	taskCosts := sumBy(usageRows, func(r pricedRow) string { return r.Task })
+	threadCosts := sumBy(usageRows, threadKey)
+	taskThreadCosts := map[string]map[string]Spend{}
+	for _, r := range usageRows {
+		if r.Task == "" {
+			continue
+		}
+		if taskThreadCosts[r.Task] == nil {
+			taskThreadCosts[r.Task] = map[string]Spend{}
+		}
+		tk := threadKey(r)
+		sp := taskThreadCosts[r.Task][tk]
+		sp.Add(r.Spend)
+		taskThreadCosts[r.Task][tk] = sp
+	}
+
+	makeFoundThread := func(th index.Thread, forTask string, includeTaskRef bool, matchedPrompt string) (FoundThread, error) {
+		k := index.ThreadKey{Harness: th.Harness, Session: th.Session}
+		loc, err := localOf(k)
+		if err != nil {
+			return FoundThread{}, err
+		}
+		currentTask := forTask
+		if includeTaskRef {
+			currentTask = th.Task
+		}
+		built := s.buildThread(th, currentTask, summaries[k], loc)
+		if forTask != "" {
+			built.Cost = taskThreadCosts[forTask][th.Harness+"\x00"+th.Session]
+		} else {
+			built.Cost = threadCosts[th.Harness+"\x00"+th.Session]
+		}
+		ft := FoundThread{Thread: built, MatchedPrompt: matchedPrompt}
+		if includeTaskRef && th.Task != "" {
+			if t, ok := taskByID[th.Task]; ok {
+				ft.Task = &TaskRef{ID: t.ID, ShortID: names.short[t.ID], Title: t.Title}
+			}
+		}
+		return ft, nil
+	}
+
 	for _, c := range candidates {
-		out.Results = append(out.Results, c.hit)
+		if c.kindOrd == 0 {
+			t := taskByID[c.taskID]
+			tickets, err := s.Tickets(ctx, t.ID)
+			if err != nil {
+				return SearchResult{}, err
+			}
+			if tickets == nil {
+				tickets = []string{}
+			}
+			eligible := eligibleThreads(t.ID)
+			var promoted, rest []index.Thread
+			for _, th := range eligible {
+				k := index.ThreadKey{Harness: th.Harness, Session: th.Session}
+				if _, ok := c.matchedThreads[k]; ok {
+					promoted = append(promoted, th)
+				} else {
+					rest = append(rest, th)
+				}
+			}
+			ordered := append(promoted, rest...)
+			maxThreads := max(searchTaskThreads, len(promoted))
+			if len(ordered) > maxThreads {
+				ordered = ordered[:maxThreads]
+			}
+			fts := make([]FoundThread, 0, len(ordered))
+			for _, th := range ordered {
+				k := index.ThreadKey{Harness: th.Harness, Session: th.Session}
+				ft, err := makeFoundThread(th, t.ID, false, c.matchedThreads[k])
+				if err != nil {
+					return SearchResult{}, err
+				}
+				fts = append(fts, ft)
+			}
+			tk := toTask(t, names)
+			ft := FoundTask{
+				Task:    tk,
+				State:   tk.State(),
+				Tickets: tickets,
+				Cost:    taskCosts[t.ID],
+				Threads: fts,
+			}
+			out.Results = append(out.Results, SearchHit{Kind: "task", MatchedBy: c.matchedBy, Task: &ft})
+		} else {
+			th := threadByKey[c.threadKey]
+			ft, err := makeFoundThread(th, "", true, c.snippet)
+			if err != nil {
+				return SearchResult{}, err
+			}
+			out.Results = append(out.Results, SearchHit{Kind: "thread", MatchedBy: c.matchedBy, Thread: &ft})
+		}
 	}
 	return out, nil
 }

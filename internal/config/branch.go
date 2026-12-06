@@ -13,12 +13,21 @@ func ValidateBranchPattern(pattern string) error {
 	if strings.TrimSpace(pattern) == "" {
 		return errors.New("ignore_branches holds an empty branch name")
 	}
+	if err := ValidateGlobPattern(pattern); err != nil {
+		return fmt.Errorf("invalid ignore_branches pattern %q: %w", pattern, err)
+	}
+	return nil
+}
+
+// ValidateGlobPattern reports whether pattern is syntactically valid for
+// MatchBranch.
+func ValidateGlobPattern(pattern string) error {
 	for _, seg := range strings.Split(pattern, "/") {
 		if seg == "**" {
 			continue
 		}
 		if _, err := path.Match(seg, ""); err != nil {
-			return fmt.Errorf("invalid ignore_branches pattern %q: %w", pattern, err)
+			return err
 		}
 	}
 	return nil

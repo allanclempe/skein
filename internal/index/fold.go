@@ -85,6 +85,13 @@ func (ix *Index) init(ctx context.Context) error {
 		return err
 	}
 	if v != 0 {
+		ready, err := localSchemaReady(ctx, ix.db)
+		if err != nil {
+			return err
+		}
+		if ready {
+			return nil
+		}
 		return ix.inTx(ctx, func(tx *sql.Tx) error {
 			return initLocal(ctx, tx)
 		})

@@ -48,14 +48,19 @@ func BuildThreadLocal(harness, session, sourcePath string, mtime time.Time, d *D
 	return l
 }
 
-// sanitizeLocalText collapses whitespace to a single line, redacts
-// credentials, and caps the result at maxRunes.
+// sanitizeLocalText redacts credentials on the raw text first (preserving
+// newline boundaries for PEM blocks and quoted assignments), then collapses
+// whitespace to a single line and caps the result at maxRunes.
 func sanitizeLocalText(s string, maxRunes int) string {
-	s = strings.Join(strings.Fields(s), " ")
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
 	}
-	return capRunes(redact.Text(s), maxRunes)
+	s = strings.Join(strings.Fields(redact.Text(s)), " ")
+	if s == "" {
+		return ""
+	}
+	return capRunes(s, maxRunes)
 }
 
 // PruneDeletedPrompts removes locally indexed prompts that should no longer

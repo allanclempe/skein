@@ -84,6 +84,17 @@ func TestBestMatchedPrompt(t *testing.T) {
 	if got := bestMatchedPrompt(prompts, "nonexistent"); got != "" {
 		t.Errorf("no match = %q, want empty", got)
 	}
+
+	// CJK prefix (3 bytes/rune) and punctuation-heavy prefix keep the matched
+	// term inside the snippet window.
+	cjk := strings.Repeat("漢", 80) + " fix timezone bug " + strings.Repeat("a ", 80)
+	if got := bestMatchedPrompt([]string{cjk}, "timezone"); !strings.Contains(got, "timezone") {
+		t.Errorf("CJK snippet dropped matched term: %q", got)
+	}
+	punct := strings.Repeat(`{"k": "v"}, `, 14) + "fix timezone offset here " + strings.Repeat("z ", 50)
+	if got := bestMatchedPrompt([]string{punct}, "timezone"); !strings.Contains(got, "timezone") {
+		t.Errorf("punctuation snippet dropped matched term: %q", got)
+	}
 }
 
 func TestSearchUnifiedAndShowResume(t *testing.T) {
@@ -249,9 +260,11 @@ func TestSearchUnifiedAndShowResume(t *testing.T) {
 		t.Fatalf("Search(flaky, dismissed) = %+v, %v", flakyAll.Results, err)
 	}
 
-	// ScopeThreads finds threads flat (including by ticket key BLA-733 and on closed tasks).
+	// ScopeThreads finds threads flat (including by ticket key BLA-733 and on closed tasks),
+	// and reports Current: true when attached to its latest task.
 	byTicket, err := s.Search(ctx, SearchOptions{Query: "BLA-733", Scope: ScopeThreads})
 	if err != nil || len(byTicket.Results) != 1 || byTicket.Results[0].Thread.Session != "sess-t1" ||
+		!byTicket.Results[0].Thread.Current ||
 		byTicket.Results[0].Thread.Task == nil || byTicket.Results[0].Thread.Task.ID != t1.ID {
 		t.Fatalf("Search(BLA-733, threads) = %+v, %v", byTicket.Results, err)
 	}
@@ -281,7 +294,69 @@ func TestSearchUnifiedAndShowResume(t *testing.T) {
 		t.Fatalf("browse = %+v, %v", browse.Results, err)
 	}
 
-	// IndexPrompts = false disables prompt matching while keeping summary/title matches.
+	// IndexPrompts = false disables prompt matching while keeping summary/title matches,
+	// and never falls back to stored prompts for Thread.Title.
+	if _, err := st.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+		e, err := event.New(clock, event.ThreadSeen, "", event.ThreadSeenData{
+			Harness: event.HarnessClaude, Session: "sess-prompt-only", Cwd: "/home/me/app",
+			Branch: "main", StartedAt: base.Add(2 * time.Hour),
+		})
+		return []event.Event{e}, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ix.PutThreadLocal(ctx, index.ThreadLocal{
+		Harness: event.HarnessClaude, Session: "sess-prompt-only",
+		Prompts: []string{"secret prompt only title"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Closed status in default ScopeAll returns only closed tasks, never unattached threads.
+	closedBrowse, err := s.Search(ctx, SearchOptions{Status: Closed})
+	if err != nil || len(closedBrowse.Results) != 1 || closedBrowse.Results[0].Kind != "task" || closedBrowse.Results[0].Task.ID != t2.ID {
+		t.Fatalf("Search(Closed) = %+v, %v", closedBrowse.Results, err)
+	}
+	closedQuery, err := s.Search(ctx, SearchOptions{Query: "flaky", Status: Closed})
+	if err != nil || len(closedQuery.Results) != 0 {
+		t.Fatalf("Search(flaky, Closed) = %+v, %v", closedQuery.Results, err)
+	}
+
+	// Prompt rollup respects thread filters (claude prompt match must not surface task under --harness codex).
+	if _, err := st.Append(ctx, func(clock *hlc.Clock) ([]event.Event, error) {
+		e1, err := event.New(clock, event.ThreadSeen, "", event.ThreadSeenData{
+			Harness: event.HarnessCodex, Session: "sess-t1-codex", Cwd: "/home/me/app",
+			Branch: "feat/bla-733-csv", StartedAt: base.Add(10 * time.Minute),
+		})
+		if err != nil {
+			return nil, err
+		}
+		e2, err := event.New(clock, event.SegmentStarted, t1.ID, event.SegmentStartedData{
+			Harness: event.HarnessCodex, Session: "sess-t1-codex",
+		})
+		return []event.Event{e1, e2}, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	crossHarness, err := s.Search(ctx, SearchOptions{Query: "midnight", Harness: "codex"})
+	if err != nil || len(crossHarness.Results) != 0 {
+		t.Fatalf("Search(midnight, codex) leaked claude prompt match: %+v, %v", crossHarness.Results, err)
+	}
+
+	// Invalid branch glob or scope returns an error.
+	if _, err := s.Search(ctx, SearchOptions{Branch: "feat/[bad"}); err == nil {
+		t.Error("invalid branch glob succeeded")
+	}
+	if _, err := s.Search(ctx, SearchOptions{Scope: "bogus"}); err == nil {
+		t.Error("invalid scope succeeded")
+	}
+
 	off := false
 	s.IndexPrompts = &off
 	noPrompt, err := s.Search(ctx, SearchOptions{Query: "midnight"})
@@ -291,5 +366,12 @@ func TestSearchUnifiedAndShowResume(t *testing.T) {
 	stillSummary, err := s.Search(ctx, SearchOptions{Query: "flaky"})
 	if err != nil || len(stillSummary.Results) != 1 {
 		t.Fatalf("IndexPrompts=false broke summary search: %+v, %v", stillSummary.Results, err)
+	}
+	thPromptOnly, err := s.Thread(ctx, ThreadRef{Harness: event.HarnessClaude, Session: "sess-prompt-only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(thPromptOnly.Title, "secret prompt") {
+		t.Errorf("IndexPrompts=false leaked stored prompt into Title: %q", thPromptOnly.Title)
 	}
 }

@@ -50,6 +50,48 @@ CREATE VIRTUAL TABLE IF NOT EXISTS prompts_fts USING fts5(
 );
 `
 
+// localSchemaReady reports whether thread_local (with all current columns)
+// and prompts_fts already exist, using read-only queries so Index.Open on an
+// up-to-date database never takes a BEGIN IMMEDIATE write lock.
+func localSchemaReady(ctx context.Context, q queryer) (bool, error) {
+	var tables int
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master
+		WHERE type = 'table' AND name IN ('thread_local', 'prompts_fts')`).Scan(&tables); err != nil {
+		return false, err
+	}
+	if tables < 2 {
+		return false, nil
+	}
+	have, err := tableColumns(ctx, q, "thread_local")
+	if err != nil {
+		return false, err
+	}
+	return have["title"] && have["prompts_json"] && have["source_path"], nil
+}
+
+func tableColumns(ctx context.Context, q queryer, table string) (map[string]bool, error) {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return nil, err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid       int
+			name, typ string
+			notnull   int
+			dflt      sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		have[name] = true
+	}
+	return have, rows.Close()
+}
+
 // initLocal creates thread_local, adds any columns missing from an older
 // index, and ensures prompts_fts exists.
 func initLocal(ctx context.Context, q queryer) error {
@@ -66,26 +108,8 @@ func initLocal(ctx context.Context, q queryer) error {
 // ensureLocalColumns migrates an existing thread_local table created by an
 // earlier skein version.
 func ensureLocalColumns(ctx context.Context, q queryer) error {
-	rows, err := q.QueryContext(ctx, `PRAGMA table_info(thread_local)`)
+	have, err := tableColumns(ctx, q, "thread_local")
 	if err != nil {
-		return err
-	}
-	have := map[string]bool{}
-	for rows.Next() {
-		var (
-			cid       int
-			name, typ string
-			notnull   int
-			dflt      sql.NullString
-			pk        int
-		)
-		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		have[name] = true
-	}
-	if err := rows.Close(); err != nil {
 		return err
 	}
 	for _, col := range []struct {
@@ -104,22 +128,26 @@ func ensureLocalColumns(ctx context.Context, q queryer) error {
 	return nil
 }
 
-// rebuildPromptsFTS repopulates prompts_fts from thread_local inside tx.
+// rebuildPromptsFTS repopulates prompts_fts from thread_local inside tx,
+// keying every FTS5 row by thread_local.rowid so updates delete by rowid
+// in O(log N) rather than scanning UNINDEXED columns.
 func rebuildPromptsFTS(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM prompts_fts`); err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT harness, session, title, prompts_json FROM thread_local WHERE title <> '' OR prompts_json <> '[]'`)
+	rows, err := tx.QueryContext(ctx, `SELECT rowid, harness, session, title, prompts_json FROM thread_local WHERE title <> '' OR prompts_json <> '[]'`)
 	if err != nil {
 		return err
 	}
 	type doc struct {
+		rowid                            int64
 		harness, session, title, prompts string
 	}
 	var docs []doc
 	for rows.Next() {
+		var rowid int64
 		var harness, session, title, raw string
-		if err := rows.Scan(&harness, &session, &title, &raw); err != nil {
+		if err := rows.Scan(&rowid, &harness, &session, &title, &raw); err != nil {
 			rows.Close()
 			return err
 		}
@@ -129,14 +157,14 @@ func rebuildPromptsFTS(ctx context.Context, tx *sql.Tx) error {
 		if title == "" && joined == "" {
 			continue
 		}
-		docs = append(docs, doc{harness, session, title, joined})
+		docs = append(docs, doc{rowid, harness, session, title, joined})
 	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
 	for _, d := range docs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO prompts_fts (harness, session, title, prompts) VALUES (?1, ?2, ?3, ?4)`,
-			d.harness, d.session, d.title, d.prompts); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO prompts_fts (rowid, harness, session, title, prompts) VALUES (?1, ?2, ?3, ?4, ?5)`,
+			d.rowid, d.harness, d.session, d.title, d.prompts); err != nil {
 			return err
 		}
 	}
@@ -263,49 +291,77 @@ func (ix *Index) MarkAttachPrompted(ctx context.Context, harness, session string
 // PutThreadLocal records what was read from a thread's transcript,
 // keeping its attach_prompted_at, and refreshes prompts_fts for the thread.
 func (ix *Index) PutThreadLocal(ctx context.Context, l ThreadLocal) error {
-	files := l.Files
-	if files == nil {
-		files = []string{}
+	return ix.PutThreadLocals(ctx, []ThreadLocal{l})
+}
+
+// PutThreadLocals writes every entry of list into thread_local and
+// prompts_fts in a single transaction, deleting and inserting FTS5 entries
+// by thread_local.rowid in O(log N).
+func (ix *Index) PutThreadLocals(ctx context.Context, list []ThreadLocal) error {
+	if len(list) == 0 {
+		return nil
 	}
-	rawFiles, err := json.Marshal(files)
-	if err != nil {
-		return wrap("put thread local", err)
+	type prepared struct {
+		l          ThreadLocal
+		rawFiles   string
+		rawPrompts string
+		turns      any
+		mtime      string
+		joined     string
 	}
-	prompts := l.Prompts
-	if prompts == nil {
-		prompts = []string{}
-	}
-	rawPrompts, err := json.Marshal(prompts)
-	if err != nil {
-		return wrap("put thread local", err)
-	}
-	var turns any
-	if l.Turns != nil {
-		turns = *l.Turns
-	}
-	mtime := ""
-	if !l.SourceMtime.IsZero() {
-		mtime = l.SourceMtime.UTC().Format(time.RFC3339Nano)
-	}
-	joined := joinLines(prompts)
-	err = ix.inTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO thread_local
-				(harness, session, touched_files_json, turn_count, source_mtime, title, prompts_json, source_path)
-			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-			ON CONFLICT (harness, session) DO UPDATE SET touched_files_json = excluded.touched_files_json,
-				turn_count = excluded.turn_count, source_mtime = excluded.source_mtime,
-				title = excluded.title, prompts_json = excluded.prompts_json,
-				source_path = CASE WHEN excluded.source_path <> '' THEN excluded.source_path ELSE thread_local.source_path END`,
-			l.Harness, l.Session, string(rawFiles), turns, mtime, l.Title, string(rawPrompts), l.SourcePath); err != nil {
-			return err
+	rows := make([]prepared, 0, len(list))
+	for _, l := range list {
+		files := l.Files
+		if files == nil {
+			files = []string{}
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM prompts_fts WHERE harness = ?1 AND session = ?2`, l.Harness, l.Session); err != nil {
-			return err
+		rawFiles, err := json.Marshal(files)
+		if err != nil {
+			return wrap("put thread local", err)
 		}
-		if l.Title != "" || joined != "" {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO prompts_fts (harness, session, title, prompts) VALUES (?1, ?2, ?3, ?4)`,
-				l.Harness, l.Session, l.Title, joined); err != nil {
+		prompts := l.Prompts
+		if prompts == nil {
+			prompts = []string{}
+		}
+		rawPrompts, err := json.Marshal(prompts)
+		if err != nil {
+			return wrap("put thread local", err)
+		}
+		var turns any
+		if l.Turns != nil {
+			turns = *l.Turns
+		}
+		mtime := ""
+		if !l.SourceMtime.IsZero() {
+			mtime = l.SourceMtime.UTC().Format(time.RFC3339Nano)
+		}
+		rows = append(rows, prepared{
+			l: l, rawFiles: string(rawFiles), rawPrompts: string(rawPrompts),
+			turns: turns, mtime: mtime, joined: joinLines(prompts),
+		})
+	}
+	err := ix.inTx(ctx, func(tx *sql.Tx) error {
+		for _, r := range rows {
+			var rowid int64
+			if err := tx.QueryRowContext(ctx, `INSERT INTO thread_local
+					(harness, session, touched_files_json, turn_count, source_mtime, title, prompts_json, source_path)
+				VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+				ON CONFLICT (harness, session) DO UPDATE SET touched_files_json = excluded.touched_files_json,
+					turn_count = excluded.turn_count, source_mtime = excluded.source_mtime,
+					title = excluded.title, prompts_json = excluded.prompts_json,
+					source_path = CASE WHEN excluded.source_path <> '' THEN excluded.source_path ELSE thread_local.source_path END
+				RETURNING rowid`,
+				r.l.Harness, r.l.Session, r.rawFiles, r.turns, r.mtime, r.l.Title, r.rawPrompts, r.l.SourcePath).Scan(&rowid); err != nil {
 				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM prompts_fts WHERE rowid = ?1`, rowid); err != nil {
+				return err
+			}
+			if r.l.Title != "" || r.joined != "" {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO prompts_fts (rowid, harness, session, title, prompts) VALUES (?1, ?2, ?3, ?4, ?5)`,
+					rowid, r.l.Harness, r.l.Session, r.l.Title, r.joined); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -314,27 +370,31 @@ func (ix *Index) PutThreadLocal(ctx context.Context, l ThreadLocal) error {
 }
 
 // ClearThreadPrompts clears the indexed prompts of keys from thread_local
-// and refreshes prompts_fts (keeping any harness title). Used to prune
-// prompts whose source transcript was deleted from disk.
+// and refreshes prompts_fts by rowid (keeping any harness title). Used to
+// prune prompts whose source transcript was deleted from disk.
 func (ix *Index) ClearThreadPrompts(ctx context.Context, keys []ThreadKey) error {
 	if len(keys) == 0 {
 		return nil
 	}
 	err := ix.inTx(ctx, func(tx *sql.Tx) error {
 		for _, k := range keys {
-			if _, err := tx.ExecContext(ctx, `UPDATE thread_local SET prompts_json = '[]' WHERE harness = ?1 AND session = ?2`,
-				k.Harness, k.Session); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM prompts_fts WHERE harness = ?1 AND session = ?2`,
-				k.Harness, k.Session); err != nil {
-				return err
-			}
+			var rowid int64
 			var title string
-			err := tx.QueryRowContext(ctx, `SELECT title FROM thread_local WHERE harness = ?1 AND session = ?2`, k.Harness, k.Session).Scan(&title)
-			if err == nil && title != "" {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO prompts_fts (harness, session, title, prompts) VALUES (?1, ?2, ?3, '')`,
-					k.Harness, k.Session, title); err != nil {
+			err := tx.QueryRowContext(ctx, `UPDATE thread_local SET prompts_json = '[]'
+				WHERE harness = ?1 AND session = ?2 RETURNING rowid, title`,
+				k.Harness, k.Session).Scan(&rowid, &title)
+			if err == sql.ErrNoRows {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM prompts_fts WHERE rowid = ?1`, rowid); err != nil {
+				return err
+			}
+			if title != "" {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO prompts_fts (rowid, harness, session, title, prompts) VALUES (?1, ?2, ?3, ?4, '')`,
+					rowid, k.Harness, k.Session, title); err != nil {
 					return err
 				}
 			}

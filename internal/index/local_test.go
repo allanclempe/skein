@@ -193,4 +193,38 @@ func TestSearchAndPrunePrompts(t *testing.T) {
 	if err != nil || !ok || len(l.Files) != 1 || l.Files[0] != "x.go" || l.Title != "" || len(l.Prompts) != 0 {
 		t.Fatalf("migrated row = %+v, %v, %v", l, ok, err)
 	}
+
+	// Batch PutThreadLocals updates by rowid without leaving stale FTS entries.
+	if err := ix.PutThreadLocals(ctx, []ThreadLocal{
+		{Harness: "claude", Session: "b1", Title: "Alpha", Prompts: []string{"old phrase alpha"}},
+		{Harness: "codex", Session: "b2", Title: "Beta", Prompts: []string{"second phrase beta"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ix.PutThreadLocal(ctx, ThreadLocal{
+		Harness: "claude", Session: "b1", Title: "Alpha", Prompts: []string{"new phrase gamma"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if hits, err := ix.SearchPrompts(ctx, "old phrase", 10, true); err != nil || len(hits) != 0 {
+		t.Fatalf("stale prompt survived rowid update: %+v, %v", hits, err)
+	}
+	if hits, err := ix.SearchPrompts(ctx, "gamma", 10, true); err != nil || len(hits) != 1 || hits[0].Session != "b1" {
+		t.Fatalf("updated prompt missing: %+v, %v", hits, err)
+	}
+
+	// Open on an already-migrated DB takes no write lock (succeeds even
+	// while another connection holds a BEGIN IMMEDIATE write transaction).
+	tx, err := ix.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	openCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	ix2, err := Open(openCtx, path)
+	if err != nil {
+		t.Fatalf("Open blocked on write lock: %v", err)
+	}
+	ix2.Close()
 }

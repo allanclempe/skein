@@ -179,7 +179,7 @@ func (s *Service) buildThread(th index.Thread, task, summaryText string, local i
 	dev := s.store.Device()
 	isLocal := th.Device != "" && th.Device == dev
 	firstPrompt := ""
-	if len(local.Prompts) > 0 {
+	if s.indexPromptsEnabled() && len(local.Prompts) > 0 {
 		firstPrompt = local.Prompts[0]
 	}
 	t := Thread{

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/allanclempe/skein/internal/redact"
 )
 
 // StateFile is the scan cache's name in the data directory. It is local
@@ -102,15 +104,20 @@ func (d *Digest) SetPrompt(text string) {
 }
 
 // AddPrompt records a typed user prompt: the first one sets FirstPrompt,
-// and every distinct consecutive prompt is appended to Prompts up to
-// DigestPrompts (retaining index 0 plus the newest prompts past the cap).
+// and every distinct consecutive prompt is redacted and appended to Prompts
+// up to DigestPrompts (retaining index 0 plus the newest prompts past the
+// cap). Redacting before capping ensures a secret straddling the cap
+// boundary is never stored as an unredacted prefix.
 func (d *Digest) AddPrompt(text string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
 	d.SetPrompt(text)
-	capped := capRunes(text, digestPromptRunes)
+	capped := capRunes(strings.Join(strings.Fields(redact.Text(text)), " "), digestPromptRunes)
+	if capped == "" {
+		return
+	}
 	if n := len(d.Prompts); n > 0 && d.Prompts[n-1] == capped {
 		return
 	}

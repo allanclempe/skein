@@ -129,9 +129,10 @@ func bestMatchedPrompt(prompts []string, query string) string {
 	}
 	bestIdx := -1
 	bestHits := 0
-	bestPos := -1
+	bestRunePos := -1
 	for i, p := range prompts {
-		norm := normalizeForMatch(p)
+		clean := oneLine(p)
+		norm, runeMap := normalizeForMatch(clean)
 		hits := 0
 		firstPos := -1
 		for _, t := range terms {
@@ -144,29 +145,51 @@ func bestMatchedPrompt(prompts []string, query string) string {
 			}
 		}
 		if hits > 0 && (hits > bestHits || (hits == bestHits && i > bestIdx)) {
-			bestIdx, bestHits, bestPos = i, hits, firstPos
+			bestIdx, bestHits = i, hits
+			if firstPos >= 0 && firstPos < len(runeMap) {
+				bestRunePos = runeMap[firstPos]
+			} else {
+				bestRunePos = 0
+			}
 		}
 	}
 	if bestIdx < 0 {
 		return ""
 	}
-	return snippetAround(prompts[bestIdx], bestPos, maxPromptSnippetRunes)
+	return snippetAround(prompts[bestIdx], bestRunePos, maxPromptSnippetRunes)
 }
 
-func normalizeForMatch(s string) string {
+// normalizeForMatch lowercases s, replacing runs of non-letter/digit/mark
+// runes with a single space, and returns runeMap mapping each byte offset in
+// the normalized string back to its rune index in s.
+func normalizeForMatch(s string) (string, []int) {
 	var b strings.Builder
 	b.Grow(len(s))
-	space := false
-	for _, r := range strings.ToLower(s) {
+	runeMap := make([]int, 0, len(s))
+	space := true // suppress leading space
+	runeIdx := 0
+	for _, r := range s {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) {
-			b.WriteRune(r)
+			lr := unicode.ToLower(r)
+			n := utf8.RuneLen(lr)
+			b.WriteRune(lr)
+			for range n {
+				runeMap = append(runeMap, runeIdx)
+			}
 			space = false
 		} else if !space {
 			b.WriteByte(' ')
+			runeMap = append(runeMap, runeIdx)
 			space = true
 		}
+		runeIdx++
 	}
-	return strings.TrimSpace(b.String())
+	norm := b.String()
+	if strings.HasSuffix(norm, " ") {
+		norm = norm[:len(norm)-1]
+		runeMap = runeMap[:len(runeMap)-1]
+	}
+	return norm, runeMap
 }
 
 func matchTermPos(norm string, t queryTerm) int {
@@ -190,26 +213,25 @@ func matchTermPos(norm string, t queryTerm) int {
 	}
 }
 
-func snippetAround(s string, approxPos, maxRunes int) string {
+func snippetAround(s string, runePos, maxRunes int) string {
 	s = oneLine(s)
 	runes := []rune(s)
 	if len(runes) <= maxRunes {
 		return s
 	}
-	// Convert approximate byte offset in normalized text to a rough rune center.
-	if approxPos <= maxRunes/2 {
+	if runePos <= maxRunes/2 {
 		return clipTitle(s, maxRunes)
 	}
-	start := approxPos - maxRunes/3
+	start := runePos - maxRunes/3
 	if start+maxRunes > len(runes) {
 		start = len(runes) - maxRunes
 	}
 	if start < 0 {
 		start = 0
 	}
-	// Advance to a word boundary when near.
+	// Advance to a word boundary when near, without crossing runePos.
 	if start > 0 {
-		for k := start; k < len(runes) && k < start+16; k++ {
+		for k := start; k < runePos && k < start+16; k++ {
 			if runes[k] == ' ' {
 				start = k + 1
 				break
