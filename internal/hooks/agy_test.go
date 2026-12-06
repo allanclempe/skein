@@ -13,6 +13,8 @@ import (
 	"github.com/allanclempe/skein/internal/config"
 	"github.com/allanclempe/skein/internal/event"
 	"github.com/allanclempe/skein/internal/live"
+	"github.com/allanclempe/skein/internal/scanner"
+	"github.com/allanclempe/skein/internal/scanner/agy"
 )
 
 // agyHome isolates HOME and writes hooks (when not "") as the user's agy
@@ -488,11 +490,59 @@ func TestAgyReadSessionLenientWithCorruptSummaries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(app, "conversation_summaries.db"), []byte("corrupt"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	rep, err := ReadSession(context.Background(), event.HarnessAgy, "c1", transcript)
+	if _, err := ReadSession(context.Background(), event.HarnessAgy, "c1", transcript); err == nil {
+		t.Fatalf("strict ReadSession with corrupt summaries.db should fail")
+	}
+	rep, err := ReadTranscript(context.Background(), event.HarnessAgy, "c1", transcript)
 	if err != nil {
-		t.Fatalf("ReadSession with corrupt summaries.db failed: %v", err)
+		t.Fatalf("ReadTranscript with corrupt summaries.db failed: %v", err)
 	}
 	if len(rep.Turns) != 1 || rep.Turns[0].Prompt != "hello world" {
 		t.Errorf("turns = %+v, want 1 turn 'hello world'", rep.Turns)
+	}
+}
+
+func TestAgyRecordUsageHistoryOnlyNotCached(t *testing.T) {
+	f := newCaptureFixture(t)
+	app := t.TempDir()
+	logs := filepath.Join(app, "brain", "c-hist-only", ".system_generated", "logs")
+	if err := os.MkdirAll(logs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(logs, agy.FullTranscript)
+	if err := os.WriteFile(transcript, []byte(
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-05T10:00:00Z","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>"}`+"\n"+
+			`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-05T10:00:05Z","model":"gemini-4-neon-medium","input_tokens":100,"output_tokens":20}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "history.jsonl"), []byte(
+		`{"conversationId":"c-hist-only","workspace":"/work/app"}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	d, closeData, err := f.capture.Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeData()
+	res, err := RecordUsage(ctx, d, HookInput{
+		Harness:        event.HarnessAgy,
+		SessionID:      "c-hist-only",
+		TranscriptPath: transcript,
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("RecordUsage failed: %v", err)
+	}
+	if res.ThreadsSeen != 1 || res.UsageReported != 1 {
+		t.Errorf("RecordUsage = %+v, want 1 thread.seen and 1 usage.reported", res)
+	}
+	cache, err := scanner.LoadCursorStore(filepath.Join(d.Home, scanner.StateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cache.File(event.HarnessAgy, transcript); ok {
+		t.Errorf("history-only agy transcript was cached in scan-state.json; want uncached until conversation_summaries.db knows it")
 	}
 }

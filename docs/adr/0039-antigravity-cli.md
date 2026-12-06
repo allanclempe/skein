@@ -46,4 +46,5 @@ Work done in Google's Antigravity CLI (`agy`) needs the same end-to-end support 
 
 - Antigravity CLI conversations have full parity across `skein scan`, hooks, `skein ps`, `skein statusline`, `skein find` (including local prompt search), `skein log`, `skein cost` (three buckets with Gemini thinking-level pricing), `skein inbox`, `skein thread turns/split/detach/move`, `/skein` skill, and MCP tools.
 - Opening `conversation_summaries.db` with `mode=ro` on a WAL database when agy is not running may create `-wal`/`-shm` sidecar files, matching agy's own next open.
+- Because `conversation_summaries.db` and `raw_summary` are unpublished upstream formats, a future upstream schema change requires a parser update and a `ParserVersion` bump.
 - Antigravity IDE and desktop app conversations remain out of scope.

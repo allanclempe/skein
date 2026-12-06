@@ -198,7 +198,7 @@ pick a turn boundary for ` + "`skein thread split`" + `.`,
 			}
 			dev := d.store.Device()
 			isLocal := thread.Device != "" && thread.Device == dev
-			rep, err := hooks.ReadSession(ctx, th.Harness, th.Session, thread.Path)
+			rep, err := hooks.ReadTranscript(ctx, th.Harness, th.Session, thread.Path)
 			if err != nil {
 				if !isLocal && thread.Device != "" {
 					return fmt.Errorf("transcript for %s %s is not on this device (owned by %s): %w", th.Harness, th.Session, thread.Device, err)
@@ -451,14 +451,16 @@ func parseSplitAt(ctx context.Context, raw string, th task.ThreadRef, thread ind
 		if n < 1 {
 			return time.Time{}, nil, fmt.Errorf("turn %d must be >= 1", n)
 		}
-		rep, err := hooks.ReadSession(ctx, th.Harness, th.Session, thread.Path)
+		rep, err := hooks.ReadTranscript(ctx, th.Harness, th.Session, thread.Path)
 		if err != nil {
 			return time.Time{}, nil, fmt.Errorf("turn-based split requires local transcript for %s %s: %w", th.Harness, th.Session, err)
 		}
 		if n > len(rep.Turns) {
 			return time.Time{}, nil, fmt.Errorf("turn %d out of range (session has %d %s)", n, len(rep.Turns), plural(len(rep.Turns), "turn", "turns"))
 		}
-		return rep.Turns[n-1].At.UTC(), &rep, nil
+		// Return nil for localRep so split re-partitioning always runs strict
+		// ReadSession and never writes partial subagent usage.
+		return rep.Turns[n-1].At.UTC(), nil, nil
 	}
 	t, err := time.Parse(time.RFC3339Nano, raw)
 	if err != nil {

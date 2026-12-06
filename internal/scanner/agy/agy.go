@@ -186,12 +186,31 @@ func layout(path string) (id, brain, transcript string, err error) {
 }
 
 // ParseSession reads the conversation of the transcript at path (either
-// file of its logs directory), with the subagents it spawned, for hooks
-// that know the transcript. When agy's database cannot be read it reports
-// no session (ErrNoSession), so a worker records nothing it would cache
-// without the session's branch and subagents.
+// file of its logs directory), with the subagents it spawned, for callers
+// that need complete usage. When agy's database cannot be read it reports
+// no session (ErrNoSession), so nothing records partial subagent usage.
 func ParseSession(ctx context.Context, path string) (scanner.SessionReport, error) {
 	return parseSession(ctx, path, true)
+}
+
+// ParseSessionForWorker is ParseSession for the detached hook worker: when
+// agy's database is readable but does not have a row for the conversation
+// yet (cwd came only from history.jsonl), it returns the report together
+// with scanner.ErrNotYet so the worker records usage without caching the
+// transcript in scan-state.json.
+func ParseSessionForWorker(ctx context.Context, path string) (scanner.SessionReport, error) {
+	key, paths, convos, err := sessionGroup(ctx, path, true)
+	if err != nil {
+		return scanner.SessionReport{}, err
+	}
+	rep, err := parse(ctx, key, paths, convos)
+	if err != nil {
+		return scanner.SessionReport{}, err
+	}
+	if !convos[key].Known {
+		return rep, scanner.ErrNotYet
+	}
+	return rep, nil
 }
 
 // ParseTranscript is ParseSession for callers that want what the

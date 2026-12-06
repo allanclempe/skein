@@ -23,8 +23,11 @@ type transcripts struct {
 	version int
 	files   func(ctx context.Context, path string) ([]string, error)
 	parse   func(ctx context.Context, path string) (scanner.SessionReport, error)
-	// filesLenient and parseLenient, when non-nil, are used by ReadSession
-	// for read-only callers (such as turns/split) that do not cache results.
+	// parseWorker, when non-nil, is used by recordUsage and may return
+	// scanner.ErrNotYet alongside a report to skip caching the file.
+	parseWorker func(ctx context.Context, path string) (scanner.SessionReport, error)
+	// filesLenient and parseLenient, when non-nil, are used by ReadTranscript
+	// for read-only callers (such as turns/split lookup) that never write usage.
 	filesLenient func(ctx context.Context, path string) ([]string, error)
 	parseLenient func(ctx context.Context, path string) (scanner.SessionReport, error)
 	// noSession is the parse error of a transcript with nothing to record
@@ -57,6 +60,7 @@ var transcriptsOf = map[string]transcripts{
 		source: agy.Source{}.Name(), version: agy.ParserVersion,
 		files:        agy.SessionFiles,
 		parse:        agy.ParseSession,
+		parseWorker:  agy.ParseSessionForWorker,
 		filesLenient: agy.TranscriptFiles,
 		parseLenient: agy.ParseTranscript,
 		noSession:    agy.ErrNoSession,
@@ -182,12 +186,17 @@ func recordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 	}
 
 	var out UsageResult
-	rep, err := t.parse(ctx, transcript)
+	parseFn := t.parse
+	if t.parseWorker != nil {
+		parseFn = t.parseWorker
+	}
+	rep, err := parseFn(ctx, transcript)
+	notYet := errors.Is(err, scanner.ErrNotYet)
 	switch {
 	case errors.Is(err, t.noSession):
 		// Nothing to record yet; a later run sees the transcript grow.
 		return out, nil
-	case err != nil:
+	case err != nil && !notYet:
 		return out, err
 	}
 	for _, st := range states {
@@ -223,6 +232,9 @@ func recordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 	if out.SummaryDeferred = len(res.Deferred) > 0; out.SummaryDeferred {
 		return out, nil
 	}
+	if notYet {
+		return out, nil
+	}
 
 	if rep.Session != "" {
 		if h, err := d.Index.ThreadSegmentsHash(ctx, in.Harness, rep.Session); err == nil {
@@ -243,11 +255,21 @@ func recordUsage(ctx context.Context, d *Data, in HookInput, summarize scanner.S
 	return out, cache.Save()
 }
 
-// ReadSession parses the transcript of harness's session for its digest
-// and usage, as a worker does: path, else the transcript found by session
-// id where the harness allows it. ModTime is the latest modification time
-// of the session's files.
+// ReadSession parses the transcript of harness's session strictly for its
+// digest and usage (including subagents), as a worker or re-partitioner
+// needs. ModTime is the latest modification time of the session's files.
 func ReadSession(ctx context.Context, harness, session, path string) (scanner.SessionReport, error) {
+	return readSession(ctx, harness, session, path, false)
+}
+
+// ReadTranscript parses the transcript of harness's session leniently for
+// read-only callers (such as `skein thread turns` and turn-number lookup)
+// that only need turns and timestamps from the transcript itself.
+func ReadTranscript(ctx context.Context, harness, session, path string) (scanner.SessionReport, error) {
+	return readSession(ctx, harness, session, path, true)
+}
+
+func readSession(ctx context.Context, harness, session, path string, lenient bool) (scanner.SessionReport, error) {
 	t, ok := transcriptsOf[harness]
 	if !ok {
 		return scanner.SessionReport{}, fmt.Errorf("no transcript parser for harness %q", harness)
@@ -261,13 +283,14 @@ func ReadSession(ctx context.Context, harness, session, path string) (scanner.Se
 			return scanner.SessionReport{}, err
 		}
 	}
-	filesFn := t.files
-	if t.filesLenient != nil {
-		filesFn = t.filesLenient
-	}
-	parseFn := t.parse
-	if t.parseLenient != nil {
-		parseFn = t.parseLenient
+	filesFn, parseFn := t.files, t.parse
+	if lenient {
+		if t.filesLenient != nil {
+			filesFn = t.filesLenient
+		}
+		if t.parseLenient != nil {
+			parseFn = t.parseLenient
+		}
 	}
 	paths, err := filesFn(ctx, path)
 	if err != nil {
